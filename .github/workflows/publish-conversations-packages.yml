@@ -36,7 +36,7 @@ jobs:
 
       - name: Restore, build, and test the destination solution
         env:
-          NUGET_AUTH_TOKEN: ${{ github.token }}
+          NUGET_AUTH_TOKEN: ${{ secrets.NUGET_AUTH_TOKEN != '' && secrets.NUGET_AUTH_TOKEN || github.token }}
         run: |
           dotnet restore ForgeMission.Conversations.slnx --configfile nuget.config
           dotnet build ForgeMission.Conversations.slnx -c Release --no-restore

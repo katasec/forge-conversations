@@ -4,9 +4,7 @@ using System.Text;
 using ForgeMission.ConversationHost.Grains;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
-using ForgeMission.ClientRuntime;
 using ForgeMission.Core.Runtime;
-using ForgeMission.Core.Tools;
 using ForgeMission.Core.Experts;
 using ForgeMission.ConversationWorker.Messaging;
 using Microsoft.Extensions.AI;
@@ -422,7 +420,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
     }
 
     [Fact]
-    public async Task GenericHands_ConcurrentClaimsInvokeBobOnceAndAppendOneResult()
+    public async Task GenericHands_ConcurrentClaimsYieldOneWorkItemAndAppendOneCorrelatedResult()
     {
         await using var host = await fixture.StartHostAsync();
         var address = NewAddress();
@@ -447,28 +445,17 @@ public class ConversationGrainTests(AzuriteFixture fixture)
             ConversationContractsJsonContext.Default.MissionHandsWorkItem)!).Where(item => item.Request is not null).ToArray();
         Assert.Single(claimed);
 
-        var root = Path.Combine(Path.GetTempPath(), $"forge-claim-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(root);
-        try
-        {
-            await using var bob = ClientExecutionSession.CreateForMission(root, MissionExecutionProfile.ProjectWorkspace,
-                CapabilityAuthorizationPolicy.Default, AcceptingConfirmation.Instance, CancellationToken.None);
-            var execution = await bob.DispatchAsync("file", new WriteFileCapabilityRequest("effect.txt", "one"), CancellationToken.None);
-            Assert.False(execution.IsError, execution.Content);
-            var accepted = await grain.AcceptMissionHandsResultAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
-                new SubmitMissionToolResultRequest(address.ConversationId, attachment.AttachmentId, request.TurnAttemptId,
-                    ConversationDeterministicIds.ClientToolResult(request.ToolRequestId), request.ToolRequestId,
-                    MissionToolOutcome.Succeeded, execution.Content, null),
-                ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest)));
-            Assert.True(accepted.Accepted);
-            Assert.Equal("one", await File.ReadAllTextAsync(Path.Combine(root, "effect.txt")));
-            Assert.Single(DeserializeEvents(await grain.ReadAfterAsync(0)), @event => @event.Kind == ConversationEventKind.MissionHandsResult);
-        }
-        finally { Directory.Delete(root, recursive: true); }
+        var accepted = await grain.AcceptMissionHandsResultAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
+            new SubmitMissionToolResultRequest(address.ConversationId, attachment.AttachmentId, request.TurnAttemptId,
+                ConversationDeterministicIds.ClientToolResult(request.ToolRequestId), request.ToolRequestId,
+                MissionToolOutcome.Succeeded, "completed by attached client", null),
+            ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest)));
+        Assert.True(accepted.Accepted);
+        Assert.Single(DeserializeEvents(await grain.ReadAfterAsync(0)), @event => @event.Kind == ConversationEventKind.MissionHandsResult);
     }
 
     [Fact]
-    public async Task GenericHands_FreshAttachmentWaitsForOldBobDrainBeforeExactRedelivery()
+    public async Task GenericHands_FreshAttachmentWaitsForOldClaimReleaseBeforeExactRedelivery()
     {
         await using var host = await fixture.StartHostAsync();
         var address = NewAddress();
@@ -490,55 +477,32 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         Assert.NotNull(JsonSerializer.Deserialize(oldClaim.ResultJson,
             ConversationContractsJsonContext.Default.MissionHandsWorkItem)!.Request);
 
-        var root = Path.Combine(Path.GetTempPath(), $"forge-handoff-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(root);
-        var confirmation = new BlockingConfirmation();
-        var oldBob = ClientExecutionSession.CreateForMission(root, MissionExecutionProfile.ProjectWorkspace,
-            new CapabilityAuthorizationPolicy([new KeyValuePair<string, CapabilityAuthorizationRule>("file",
-                new CapabilityAuthorizationRule(AuthorizationOutcome.RequiresUserConfirmation))]), confirmation, CancellationToken.None);
-        var oldWork = oldBob.DispatchAsync("file", new WriteFileCapabilityRequest("handoff.txt", "old must not write"), CancellationToken.None);
-        await confirmation.Started.Task;
-        try
-        {
-            var freshAttachment = oldAttachment with { AttachmentId = Guid.NewGuid(), ApplicationSessionId = Guid.NewGuid() };
-            var attached = await grain.AttachMissionHandsAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
-                freshAttachment, ConversationContractsJsonContext.Default.AttachMissionHandsRequest)));
-            Assert.Equal(MissionHandsStatus.InFlight,
-                JsonSerializer.Deserialize(attached.ResultJson, ConversationContractsJsonContext.Default.MissionHandsResult)!.Status);
-            var held = await grain.ClaimMissionHandsWorkAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
-                new ClaimMissionHandsWorkRequest(address.ConversationId, freshAttachment.AttachmentId, freshAttachment.ApplicationSessionId),
-                ConversationContractsJsonContext.Default.ClaimMissionHandsWorkRequest)));
-            var heldItem = JsonSerializer.Deserialize(held.ResultJson, ConversationContractsJsonContext.Default.MissionHandsWorkItem)!;
-            Assert.Equal(MissionHandsStatus.InFlight, heldItem.Status);
-            Assert.Null(heldItem.Request);
-            Assert.False(File.Exists(Path.Combine(root, "handoff.txt")));
+        var freshAttachment = oldAttachment with { AttachmentId = Guid.NewGuid(), ApplicationSessionId = Guid.NewGuid() };
+        var attached = await grain.AttachMissionHandsAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
+            freshAttachment, ConversationContractsJsonContext.Default.AttachMissionHandsRequest)));
+        Assert.Equal(MissionHandsStatus.InFlight,
+            JsonSerializer.Deserialize(attached.ResultJson, ConversationContractsJsonContext.Default.MissionHandsResult)!.Status);
+        var held = await grain.ClaimMissionHandsWorkAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
+            new ClaimMissionHandsWorkRequest(address.ConversationId, freshAttachment.AttachmentId, freshAttachment.ApplicationSessionId),
+            ConversationContractsJsonContext.Default.ClaimMissionHandsWorkRequest)));
+        var heldItem = JsonSerializer.Deserialize(held.ResultJson, ConversationContractsJsonContext.Default.MissionHandsWorkItem)!;
+        Assert.Equal(MissionHandsStatus.InFlight, heldItem.Status);
+        Assert.Null(heldItem.Request);
 
-            await oldBob.DisposeAsync();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => oldWork);
-            Assert.True((await grain.DetachMissionHandsAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
-                new DetachMissionHandsRequest(address.ConversationId, oldAttachment.AttachmentId),
-                ConversationContractsJsonContext.Default.DetachMissionHandsRequest)))).Accepted);
+        Assert.True((await grain.DetachMissionHandsAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
+            new DetachMissionHandsRequest(address.ConversationId, oldAttachment.AttachmentId),
+            ConversationContractsJsonContext.Default.DetachMissionHandsRequest)))).Accepted);
 
-            var redelivered = await grain.ClaimMissionHandsWorkAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
-                new ClaimMissionHandsWorkRequest(address.ConversationId, freshAttachment.AttachmentId, freshAttachment.ApplicationSessionId),
-                ConversationContractsJsonContext.Default.ClaimMissionHandsWorkRequest)));
-            Assert.Equal(request.ToolRequestId,
-                JsonSerializer.Deserialize(redelivered.ResultJson, ConversationContractsJsonContext.Default.MissionHandsWorkItem)!.Request!.ToolRequestId);
-            await using var freshBob = ClientExecutionSession.CreateForMission(root, MissionExecutionProfile.ProjectWorkspace,
-                CapabilityAuthorizationPolicy.Default, AcceptingConfirmation.Instance, CancellationToken.None);
-            var result = await freshBob.DispatchAsync("file", new WriteFileCapabilityRequest("handoff.txt", "fresh only"), CancellationToken.None);
-            Assert.False(result.IsError, result.Content);
-            Assert.True((await grain.AcceptMissionHandsResultAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
-                new SubmitMissionToolResultRequest(address.ConversationId, freshAttachment.AttachmentId, request.TurnAttemptId,
-                    ConversationDeterministicIds.ClientToolResult(request.ToolRequestId), request.ToolRequestId,
-                    MissionToolOutcome.Succeeded, result.Content, null), ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest)))).Accepted);
-            Assert.Equal("fresh only", await File.ReadAllTextAsync(Path.Combine(root, "handoff.txt")));
-        }
-        finally
-        {
-            await oldBob.DisposeAsync();
-            Directory.Delete(root, recursive: true);
-        }
+        var redelivered = await grain.ClaimMissionHandsWorkAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
+            new ClaimMissionHandsWorkRequest(address.ConversationId, freshAttachment.AttachmentId, freshAttachment.ApplicationSessionId),
+            ConversationContractsJsonContext.Default.ClaimMissionHandsWorkRequest)));
+        Assert.Equal(request.ToolRequestId,
+            JsonSerializer.Deserialize(redelivered.ResultJson, ConversationContractsJsonContext.Default.MissionHandsWorkItem)!.Request!.ToolRequestId);
+        Assert.True((await grain.AcceptMissionHandsResultAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
+            new SubmitMissionToolResultRequest(address.ConversationId, freshAttachment.AttachmentId, request.TurnAttemptId,
+                ConversationDeterministicIds.ClientToolResult(request.ToolRequestId), request.ToolRequestId,
+                MissionToolOutcome.Succeeded, "completed after claim handoff", null),
+            ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest)))).Accepted);
     }
 
     [Fact]
@@ -665,23 +629,6 @@ public class ConversationGrainTests(AzuriteFixture fixture)
     }
 
     private static string Hash(string definition) => "sha256:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(definition))).ToLowerInvariant();
-
-    private sealed class AcceptingConfirmation : ICapabilityConfirmationHandler
-    {
-        public static readonly AcceptingConfirmation Instance = new();
-        public Task<bool> ConfirmAsync(CapabilityConfirmationRequest request, CancellationToken ct) => Task.FromResult(true);
-    }
-
-    private sealed class BlockingConfirmation : ICapabilityConfirmationHandler
-    {
-        public TaskCompletionSource<bool> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public async Task<bool> ConfirmAsync(CapabilityConfirmationRequest request, CancellationToken ct)
-        {
-            Started.TrySetResult(true);
-            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
-            return false;
-        }
-    }
 
     // ── 1. Ordered events, fresh-Host replay ────────────────────────────────────
 

@@ -38,7 +38,7 @@ For transport, storage, execution, or caller-policy behavior, compose with the H
 
 - [Conversation contracts and route messages](ConversationContracts.cs)
 - [JSON context](ConversationContractsJsonContext.cs) and [deterministic IDs](ConversationDeterministicIds.cs)
-- Boundary coverage: [serialization](../ForgeMission.ConversationHost.Tests/ConversationContractsRoundTripTests.cs) and [contract isolation](../ForgeMission.ConversationHost.Tests/ConversationContractsBoundaryTests.cs)
+- Boundary coverage: [serialization](../../tests/ForgeMission.ConversationHost.Tests/ConversationContractsRoundTripTests.cs) and [contract isolation](../../tests/ForgeMission.ConversationHost.Tests/ConversationContractsBoundaryTests.cs)
 
 ## Communicates with
 
@@ -58,5 +58,5 @@ flowchart LR
 
 ## Related documentation
 
-- [Durable conversations](../../docs/design/durable-conversations.md)
-- [Phase 43.23 completed ownership evidence](../../docs/phases/phase-43.23-domain-ownership_completed.md)
+- [Durable conversations](https://github.com/katasec/mission-control-language/blob/main/docs/design/durable-conversations.md)
+- [Phase 43.23 completed ownership evidence](https://github.com/katasec/mission-control-language/blob/main/docs/phases/phase-43.23-domain-ownership_completed.md)

@@ -1,17 +1,17 @@
 namespace ForgeMission.ConversationHost.Tests;
 
 /// <summary>
-/// Cheap, source-level project-boundary tests (Phase 43.16 Task 2). These read csproj files as
-/// plain text relative to the solution root — never load an assembly or walk a transitive
-/// dependency graph — so a later dependency change fails here at review time, before it can hide
-/// behind a runtime load that only fails deep in some other path.
+/// Cheap, source-level project-boundary tests. These read destination csproj files as plain text
+/// relative to the solution root — never load an assembly or walk a transitive dependency graph —
+/// so a later dependency change fails here at review time, before it can hide behind a runtime load
+/// that only fails deep in some other path.
 /// </summary>
 public class ConversationContractsBoundaryTests
 {
     private static string FindSolutionRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "ForgeMission.slnx")))
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "ForgeMission.Conversations.slnx")))
         {
             dir = dir.Parent;
         }
@@ -19,7 +19,7 @@ public class ConversationContractsBoundaryTests
         if (dir is null)
         {
             throw new InvalidOperationException(
-                $"Could not locate ForgeMission.slnx by walking up from '{AppContext.BaseDirectory}'.");
+                $"Could not locate ForgeMission.Conversations.slnx by walking up from '{AppContext.BaseDirectory}'.");
         }
 
         return dir.FullName;
@@ -28,7 +28,15 @@ public class ConversationContractsBoundaryTests
     private static string ReadCsproj(string projectFolder, string csprojFileName)
     {
         var solutionRoot = FindSolutionRoot();
-        var path = Path.Combine(solutionRoot, projectFolder, csprojFileName);
+        var path = Path.Combine(solutionRoot, "src", projectFolder, csprojFileName);
+        Assert.True(File.Exists(path), $"expected csproj at '{path}'");
+        return File.ReadAllText(path);
+    }
+
+    private static string ReadTestCsproj(string projectFolder, string csprojFileName)
+    {
+        var solutionRoot = FindSolutionRoot();
+        var path = Path.Combine(solutionRoot, "tests", projectFolder, csprojFileName);
         Assert.True(File.Exists(path), $"expected csproj at '{path}'");
         return File.ReadAllText(path);
     }
@@ -42,26 +50,15 @@ public class ConversationContractsBoundaryTests
         Assert.DoesNotContain("<PackageReference", text);
     }
 
-    // Application, Bob, Presentation, and Application Transport are the AOT-published/
-    // user-facing surfaces (Application and Transport may reference Contracts from Task 7 —
-    // never Host). Contracts itself must also stay clean of its own server-side dependencies, so
-    // it's included alongside them here. Host and its own test project are the only projects
-    // allowed to name Orleans/Azure SDK packages (checked positively below) — everything else in
-    // this list must not.
-    [Theory]
-    [InlineData("ForgeMission.Conversations.Contracts", "ForgeMission.Conversations.Contracts.csproj")]
-    [InlineData("ForgeMission.Application", "ForgeMission.Application.csproj")]
-    [InlineData("ForgeMission.Application.Host", "ForgeMission.Application.Host.csproj")]
-    [InlineData("ForgeMission.ClientRuntime", "ForgeMission.ClientRuntime.csproj")]
-    [InlineData("ForgeMission.Application.Transport", "ForgeMission.Application.Transport.csproj")]
-    [InlineData("ForgeMission.Presentation", "ForgeMission.Presentation.csproj")]
-    public void ClientFacingProjects_DoNotNameConversationHostOrleansOrAzureSdk(string projectFolder, string csprojFileName)
+    [Fact]
+    public void Contracts_DoesNotNameHostWorkerOrServerDependencies()
     {
-        var text = ReadCsproj(projectFolder, csprojFileName);
+        var text = ReadCsproj("ForgeMission.Conversations.Contracts", "ForgeMission.Conversations.Contracts.csproj");
 
         Assert.DoesNotContain("ConversationHost", text);
+        Assert.DoesNotContain("ConversationWorker", text);
         Assert.DoesNotContain("Orleans", text);
-        Assert.DoesNotContain("Azure.", text); // Azure SDK package names (Azure.Storage.*, Azure.Messaging.ServiceBus, ...)
+        Assert.DoesNotContain("Azure.", text);
     }
 
     [Fact]
@@ -118,7 +115,7 @@ public class ConversationContractsBoundaryTests
     [Fact]
     public void ConversationHostTests_NamesTestcontainersAzuriteAndDirectSshNetPinOnly_NoAzureOrleansOrAuditSuppression()
     {
-        var text = ReadCsproj("ForgeMission.ConversationHost.Tests", "ForgeMission.ConversationHost.Tests.csproj");
+        var text = ReadTestCsproj("ForgeMission.ConversationHost.Tests", "ForgeMission.ConversationHost.Tests.csproj");
 
         Assert.Contains("""<PackageReference Include="Testcontainers.Azurite" Version="4.13.0" />""", text);
         // Testcontainers.Azurite transitively pulls a vulnerable SSH.NET; a direct pin to the
@@ -132,5 +129,17 @@ public class ConversationContractsBoundaryTests
         // Testcontainers.Azurite is the only allowed Azure-named package reference here — "Azure."
         // (with the trailing dot) matches an actual Azure SDK package name, not "Azurite".
         Assert.DoesNotContain("Azure.", text);
+    }
+
+    [Fact]
+    public void ConversationHostTests_ReferencesOnlyDestinationProjects()
+    {
+        var text = ReadTestCsproj("ForgeMission.ConversationHost.Tests", "ForgeMission.ConversationHost.Tests.csproj");
+
+        Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(text, "<ProjectReference").Count);
+        Assert.Contains("ForgeMission.Conversations.Contracts.csproj", text);
+        Assert.Contains("ForgeMission.ConversationHost.csproj", text);
+        Assert.Contains("ForgeMission.ConversationWorker.csproj", text);
+        Assert.DoesNotContain("ClientRuntime", text);
     }
 }

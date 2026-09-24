@@ -5,7 +5,7 @@ namespace ForgeMission.Conversations.Contracts;
 
 // Durable conversation wire contracts (Phase 43.16 Task 2). Data and project-seam only: no
 // endpoint, grain, queue, or MCL-execution behaviour lives here. Shared by ConversationHost (the
-// server/Silo) and, from Task 7, ForgeMission.ClientRuntime — so every type here must stay
+// server/Silo) and client runtimes — so every type here must stay
 // AOT-safe and free of any Host/Orleans/Azure/provider dependency. See
 // docs/design/durable-conversations.md and docs/phases/phase-43.16-janus-desktop-local-poc.md.
 

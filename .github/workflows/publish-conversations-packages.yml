@@ -1,0 +1,141 @@
+name: Publish Conversations packages
+
+on:
+  pull_request:
+    paths:
+      - 'ForgeMission.Conversations.slnx'
+      - 'Directory.Build.props'
+      - 'LICENSE.md'
+      - 'README.md'
+      - 'nuget.config'
+      - 'src/**'
+      - 'tests/**'
+      - 'eng/verify-conversations-packages.sh'
+      - '.github/workflows/publish-conversations-packages.yml'
+  push:
+    tags:
+      - forge-conversations-v0.1.0
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  verify:
+    name: Verify Conversations packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore, build, and test the destination solution
+        env:
+          NUGET_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          dotnet restore ForgeMission.Conversations.slnx --configfile nuget.config
+          dotnet build ForgeMission.Conversations.slnx -c Release --no-restore
+          dotnet test ForgeMission.Conversations.slnx -c Release --no-build --no-restore
+
+      - name: Pack both packages with source provenance
+        run: |
+          dotnet pack src/ForgeMission.Conversations.Contracts/ForgeMission.Conversations.Contracts.csproj -c Release --no-build --output artifacts/packages -p:ContinuousIntegrationBuild=true -p:RepositoryCommit="${GITHUB_SHA}"
+          dotnet pack src/ForgeMission.ConversationPresentation/ForgeMission.ConversationPresentation.csproj -c Release --no-build --output artifacts/packages -p:ContinuousIntegrationBuild=true -p:RepositoryCommit="${GITHUB_SHA}"
+          bash ./eng/verify-conversations-packages.sh artifacts/packages "${GITHUB_SHA}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conversations-packages
+          path: |
+            artifacts/packages/*.nupkg
+            artifacts/packages/*.snupkg
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: verify
+    name: Publish Conversations packages 0.1.0
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require the exact release ref already merged into the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "forge-conversations-v0.1.0" ]]; then
+            echo "Only forge-conversations-v0.1.0 may publish these packages." >&2
+            exit 1
+          fi
+          git fetch origin "${DEFAULT_BRANCH}" --depth=1
+          git merge-base --is-ancestor "${GITHUB_SHA}" "origin/${DEFAULT_BRANCH}"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: conversations-packages
+          path: artifacts/packages
+
+      - name: Re-audit the release artifacts
+        run: bash ./eng/verify-conversations-packages.sh artifacts/packages "${GITHUB_SHA}"
+
+      - name: Refuse to overwrite immutable package versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for package in Katasec.Forge.Conversations.Contracts Katasec.Forge.ConversationPresentation; do
+            endpoint="/orgs/${GITHUB_REPOSITORY_OWNER}/packages/nuget/${package}/versions?per_page=100"
+            error_file="${RUNNER_TEMP}/${package}-versions.err"
+            if gh api --paginate --slurp "$endpoint" > "${RUNNER_TEMP}/${package}-versions.json" 2> "$error_file"; then
+              if jq -e '[.[].[] | select(.name == "0.1.0")] | length > 0' "${RUNNER_TEMP}/${package}-versions.json" > /dev/null; then
+                echo "${package} 0.1.0 is already published." >&2
+                exit 1
+              fi
+            elif ! grep -Fq "404" "$error_file"; then
+              cat "$error_file" >&2
+              exit 1
+            fi
+          done
+
+      - name: Publish private packages
+        env:
+          NUGET_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          dotnet nuget push artifacts/packages/Katasec.Forge.Conversations.Contracts.0.1.0.nupkg --source "https://nuget.pkg.github.com/${GITHUB_REPOSITORY_OWNER}/index.json" --api-key "${NUGET_AUTH_TOKEN}"
+          dotnet nuget push artifacts/packages/Katasec.Forge.ConversationPresentation.0.1.0.nupkg --source "https://nuget.pkg.github.com/${GITHUB_REPOSITORY_OWNER}/index.json" --api-key "${NUGET_AUTH_TOKEN}"
+
+      - name: Verify private repository-associated package visibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for package in Katasec.Forge.Conversations.Contracts Katasec.Forge.ConversationPresentation; do
+            package_endpoint="/orgs/${GITHUB_REPOSITORY_OWNER}/packages/nuget/${package}"
+            versions_endpoint="${package_endpoint}/versions?per_page=100"
+            api_error="${RUNNER_TEMP}/${package}-visibility.err"
+            for attempt in {1..12}; do
+              if gh api "${package_endpoint}" > "${RUNNER_TEMP}/${package}.json" 2> "$api_error" \
+                && jq -e --arg repository "${GITHUB_REPOSITORY}" '.visibility == "private" and .repository.full_name == $repository' "${RUNNER_TEMP}/${package}.json" > /dev/null \
+                && gh api --paginate --slurp "${versions_endpoint}" > "${RUNNER_TEMP}/${package}-versions.json" 2>> "$api_error" \
+                && jq -e '[.[].[] | select(.name == "0.1.0")] | length == 1' "${RUNNER_TEMP}/${package}-versions.json" > /dev/null; then
+                break
+              fi
+              if (( attempt == 12 )); then
+                echo "${package} 0.1.0 did not become private, repository-associated, and version-visible." >&2
+                cat "$api_error" >&2 || true
+                exit 1
+              fi
+              sleep 5
+            done
+          done

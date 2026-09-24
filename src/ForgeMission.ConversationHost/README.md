@@ -38,7 +38,7 @@ For mission execution, caller identity, billing, or local tools, compose with th
 - [Service composition and health entry point](Program.cs)
 - [Transport-neutral handlers and HTTP/SSE route projection](Api/ConversationApiEndpoints.cs)
 - [Canonical conversation owner](Grains/ConversationGrain.cs) and [run state machine](Grains/MissionRunGrain.cs)
-- Boundary coverage: [API routes](../ForgeMission.ConversationHost.Tests/ConversationApiTests.cs), [grain recovery](../ForgeMission.ConversationHost.Tests/ConversationGrainTests.cs), and [persistence](../ForgeMission.ConversationHost.Tests/ConversationPersistenceTests.cs)
+- Boundary coverage: [API routes](../../tests/ForgeMission.ConversationHost.Tests/ConversationApiTests.cs), [grain recovery](../../tests/ForgeMission.ConversationHost.Tests/ConversationGrainTests.cs), and [persistence](../../tests/ForgeMission.ConversationHost.Tests/ConversationPersistenceTests.cs)
 
 ## Communicates with
 
@@ -62,6 +62,6 @@ flowchart LR
 
 ## Related documentation
 
-- [Durable conversations](../../docs/design/durable-conversations.md)
-- [Security architecture](../../docs/design/security-architecture.md)
-- [Phase 43.23 completed ownership evidence](../../docs/phases/phase-43.23-domain-ownership_completed.md)
+- [Durable conversations](https://github.com/katasec/mission-control-language/blob/main/docs/design/durable-conversations.md)
+- [Security architecture](https://github.com/katasec/mission-control-language/blob/main/docs/design/security-architecture.md)
+- [Phase 43.23 completed ownership evidence](https://github.com/katasec/mission-control-language/blob/main/docs/phases/phase-43.23-domain-ownership_completed.md)

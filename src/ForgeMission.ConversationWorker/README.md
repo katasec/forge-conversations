@@ -38,7 +38,7 @@ For durable state, user-facing transport, or local tool authority, compose with 
 - [Worker composition](Program.cs)
 - [Command-to-progress orchestration](Messaging/MissionCommandProcessor.cs)
 - [Generic executor](Messaging/GenericDurableMissionExecutor.cs) and [command processing](Messaging/MissionCommandProcessor.cs)
-- Boundary coverage: [generic command processing](../ForgeMission.ConversationWorker.Tests/GenericDurableMissionProcessorTests.cs)
+- Boundary coverage: [generic command processing](../../tests/ForgeMission.ConversationWorker.Tests/GenericDurableMissionProcessorTests.cs)
 
 ## Communicates with
 
@@ -58,6 +58,6 @@ flowchart LR
 
 ## Related documentation
 
-- [Durable conversations](../../docs/design/durable-conversations.md)
-- [Forge architecture](../../docs/design/forge-architecture.md)
-- [Phase 43.23 completed ownership evidence](../../docs/phases/phase-43.23-domain-ownership_completed.md)
+- [Durable conversations](https://github.com/katasec/mission-control-language/blob/main/docs/design/durable-conversations.md)
+- [Forge architecture](https://github.com/katasec/mission-control-language/blob/main/docs/design/forge-architecture.md)
+- [Phase 43.23 completed ownership evidence](https://github.com/katasec/mission-control-language/blob/main/docs/phases/phase-43.23-domain-ownership_completed.md)

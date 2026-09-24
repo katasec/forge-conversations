@@ -33,8 +33,8 @@ A change belongs here only if it advances the shared activity projection or its 
 
 - [`ConversationActivityState`](ConversationActivityState.cs) is the single input to the renderer.
 - [`ConversationActivity`](ConversationActivity.razor) renders the fixed state vocabulary.
-- [`RoomConversation`](../ForgeUI/Shared/RoomConversation.razor) and [`ConversationTranscriptView`](../ForgeMission.Presentation/Components/ConversationTranscriptView.razor) map their own facts into this state.
-- [`ConversationActivityTests`](../ForgeMission.Tests/Presentation/ConversationActivityTests.cs) prove shared rendering and no Forge-assembly dependency.
+- Consumer-owned Rooms and Desktop transcript surfaces map their own facts into this state.
+- Consumer tests prove shared rendering and no Forge-assembly dependency.
 
 ## Communicates with
 
@@ -55,6 +55,6 @@ flowchart LR
 
 ## Related documentation
 
-- [Shared conversation activity surface](../../docs/phases/phase-43.18-shared-conversation-activity.md)
-- [Desktop interaction principles](../../docs/design/desktop-interaction-principles.md)
-- [UI design system](../../docs/design/ui-design-system.md)
+- [Shared conversation activity surface](https://github.com/katasec/mission-control-language/blob/main/docs/phases/phase-43.18-shared-conversation-activity.md)
+- [Desktop interaction principles](https://github.com/katasec/mission-control-language/blob/main/docs/design/desktop-interaction-principles.md)
+- [UI design system](https://github.com/katasec/mission-control-language/blob/main/docs/design/ui-design-system.md)

@@ -1,0 +1,8 @@
+src/**/bin/
+src/**/obj/
+tests/**/bin/
+tests/**/obj/
+artifacts/
+
+# macOS
+.DS_Store

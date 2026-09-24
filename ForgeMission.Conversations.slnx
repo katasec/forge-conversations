@@ -1,0 +1,8 @@
+<Solution>
+  <Project Path="src/ForgeMission.Conversations.Contracts/ForgeMission.Conversations.Contracts.csproj" />
+  <Project Path="src/ForgeMission.ConversationPresentation/ForgeMission.ConversationPresentation.csproj" />
+  <Project Path="src/ForgeMission.ConversationHost/ForgeMission.ConversationHost.csproj" />
+  <Project Path="tests/ForgeMission.ConversationHost.Tests/ForgeMission.ConversationHost.Tests.csproj" />
+  <Project Path="src/ForgeMission.ConversationWorker/ForgeMission.ConversationWorker.csproj" />
+  <Project Path="tests/ForgeMission.ConversationWorker.Tests/ForgeMission.ConversationWorker.Tests.csproj" />
+</Solution>

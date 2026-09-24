@@ -1,5 +1,5 @@
 # forge-conversations
 
-Private Phase 49 repository reservation.
+`forge-conversations` owns durable conversation admission, canonical state, dispatch, the versioned conversation contract, and shared activity presentation.
 
-This initial commit establishes `main` solely because an empty GitHub repository has no base branch for pull requests. It intentionally contains no product source, package, workflow, deployment configuration, contract, or extraction work. Phase 49 coordination and rollback evidence remain in `mission-control-language`.
+It deliberately does not own Application or Project state, Desktop supervision, runtime orchestration, Rooms, or ForgeUI. Those products consume its stable packages and deployed Host/Worker services.

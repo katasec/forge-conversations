@@ -12,8 +12,8 @@ public sealed class ConversationServiceBusOptions
 {
     public string? FullyQualifiedNamespace { get; set; }
 
-    public string MissionCommandQueueName { get; set; } = "mission-command";
-    public string ProgressQueueName { get; set; } = "conversation-progress";
+    public string MissionCommandQueueName { get; set; } = "private-mission-command";
+    public string ProgressQueueName { get; set; } = "private-conversation-progress";
 
     public string? MissionCommandSendConnectionString { get; set; }
     public string? MissionCommandListenConnectionString { get; set; }

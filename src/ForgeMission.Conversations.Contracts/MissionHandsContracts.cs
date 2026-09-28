@@ -122,8 +122,7 @@ public sealed record MissionToolRequest(
     string AgentLocation,
     string ProviderToolCallId,
     string ToolName,
-    JsonElement Arguments,
-    string OpaqueContinuation);
+    JsonElement Arguments);
 
 public sealed record MissionHandsAttachment(
     Guid ConversationId,

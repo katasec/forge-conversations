@@ -77,7 +77,7 @@ public class ConversationContractsRoundTripTests
                 Guid.NewGuid(), 1, conversationId, runId, 10, kind, ConversationParticipant.Forge,
                 null, null, null, null, null, null, null, null, occurredAt,
                 new MissionToolRequest(Guid.NewGuid(), conversationId, Guid.NewGuid(), "root", "agent", "call", "read",
-                    SampleJson("{}"), "opaque")),
+                    SampleJson("{}"))),
 
             ConversationEventKind.MissionHandsAwaiting => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 11, kind, ConversationParticipant.Forge,

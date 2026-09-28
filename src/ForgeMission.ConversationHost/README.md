@@ -57,7 +57,7 @@ flowchart LR
 - Host independently validates a generic immutable package before queueing it and again at the grain boundary; malformed or inconsistent content cannot reach forge-runner/provider execution.
 - Mission Conversation turn/attempt IDs, retry/cancel order, evaluation trace origins, and directory repair are Host-owned durable facts. The directory is metadata over canonical checkpoints, not a Project store or transcript copy.
 - An evaluation records its declared profile only as provenance, then dispatches an immutable `NoHands` launch with no attachment or local capability declaration.
-- A forge-runner hands pause becomes one canonical `MissionHandsRequested` fact. After the exact correlated result is committed, Host dispatches its one deterministic generic continuation.
+- A forge-runner hands pause becomes one canonical `MissionHandsRequested` fact. After the exact correlated result is committed, Host dispatches its one deterministic generic continuation. The runner's saved continuation arrives on the internal progress fact and is kept only in the Host checkpoint; it never appears in a client-facing event, snapshot, or hands work item, and leaves only on the internal resume command.
 - Current routes are an adapter projection, not the semantic definition of the shared messages. Tier-1 callers must supply identity through their own boundary; the current local API has a development tenant seam.
 
 ## Related documentation

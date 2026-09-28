@@ -295,6 +295,36 @@ public class ConversationContractsRoundTripTests
     public void ReadConversationEventsRequest_RoundTrips()
         => AssertRoundTrips(new ReadConversationEventsRequest(Guid.NewGuid(), 42));
 
+    [Fact]
+    public void ListProjectRunsRequest_RoundTrips()
+    {
+        AssertRoundTrips(new ListProjectRunsRequest(Guid.NewGuid(), 40, 12));
+        AssertRoundTrips(new ListProjectRunsRequest(Guid.NewGuid(), null, null));
+    }
+
+    [Fact]
+    public void GetProjectRunRequest_RoundTrips()
+        => AssertRoundTrips(new GetProjectRunRequest(Guid.NewGuid(), Guid.NewGuid()));
+
+    [Fact]
+    public void ListProjectRunEventsRequest_RoundTrips()
+    {
+        AssertRoundTrips(new ListProjectRunEventsRequest(Guid.NewGuid(), Guid.NewGuid(), 3, 9));
+        AssertRoundTrips(new ListProjectRunEventsRequest(Guid.NewGuid(), Guid.NewGuid(), 0, null));
+    }
+
+    [Fact]
+    public void GetProjectCommandRequest_RoundTrips()
+        => AssertRoundTrips(new GetProjectCommandRequest(Guid.NewGuid(), Guid.NewGuid()));
+
+    [Fact]
+    public void Query_names_are_distinct_from_command_names()
+    {
+        Assert.Equal(9, ConversationQueryNames.All.Count);
+        Assert.Equal(ConversationQueryNames.All.Count, ConversationQueryNames.All.Distinct().Count());
+        Assert.Empty(ConversationQueryNames.All.Intersect(ConversationMessageNames.All));
+    }
+
     public static IEnumerable<object[]> AllParticipants()
         => Enum.GetValues<ConversationParticipant>().Select(v => new object[] { v });
 

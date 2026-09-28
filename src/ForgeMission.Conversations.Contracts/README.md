@@ -38,6 +38,7 @@ For transport, storage, execution, or caller-policy behavior, compose with the H
 ## Use these pieces
 
 - [Conversation contracts and route messages](ConversationContracts.cs)
+- [Edge message names: 17 bus commands, 9 direct queries, bus properties, member header, reply](ConversationMessages.cs)
 - [JSON context](ConversationContractsJsonContext.cs) and [deterministic IDs](ConversationDeterministicIds.cs)
 - Boundary coverage: [serialization](../../tests/ForgeMission.ConversationHost.Tests/ConversationContractsRoundTripTests.cs) and [contract isolation](../../tests/ForgeMission.ConversationHost.Tests/ConversationContractsBoundaryTests.cs)
 

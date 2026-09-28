@@ -402,6 +402,24 @@ public sealed record ProjectCommandReceipt(
     Guid ContainerId, Guid RunId, string Mission, string Input, string ProjectGoal,
     long AcceptedSequence, ConversationRunStatus Status);
 
+// --- Project Mission queries (Phase 52.1 Task 7) --------------------------------------------
+// The edge's public query messages. The Host's own read routes stay direct HTTP; these name the
+// same reads as messages so the edge never takes identity or a mission from a URL.
+
+/// <summary>Reads one page of a Project container's run history (<see cref="ProjectRunPage"/>).
+/// Both cursor values null reads the newest page.</summary>
+public sealed record ListProjectRunsRequest(Guid ContainerId, long? Anchor, long? Before);
+
+/// <summary>Reads one run of a Project container (<see cref="ProjectRunDetail"/>).</summary>
+public sealed record GetProjectRunRequest(Guid ContainerId, Guid RunId);
+
+/// <summary>Reads one page of a Project run's events after <see cref="After"/>, optionally bounded
+/// by <see cref="Through"/> (<see cref="ProjectRunEventPage"/>).</summary>
+public sealed record ListProjectRunEventsRequest(Guid ContainerId, Guid RunId, long After, long? Through);
+
+/// <summary>Reads the receipt of one Project command (<see cref="ProjectCommandReceipt"/>).</summary>
+public sealed record GetProjectCommandRequest(Guid ContainerId, Guid CommandId);
+
 // --- Phase 45 Mission Conversation contracts -----------------------------------------------
 
 public sealed record CreateMissionConversationRequest(Guid ProjectId, Guid CommandId, DurableMissionLaunch Launch);

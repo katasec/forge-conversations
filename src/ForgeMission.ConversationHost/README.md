@@ -51,8 +51,8 @@ flowchart LR
   Host -->|conversation-reply| Edge
   Edge -->|queries + SSE, X-Forge-Member-Id| Host
   Host -->|ordered events| Store[Conversation Table / Blob]
-  Host -->|mission-command queue| Runner[forge-runner]
-  Runner -->|conversation-progress queue| Host
+  Host -->|private-mission-command queue| Runner[forge-runner]
+  Runner -->|private-conversation-progress queue| Host
 ```
 
 ## Important flows and constraints
@@ -66,7 +66,7 @@ flowchart LR
 - Current routes are an adapter projection, not the semantic definition of the shared messages.
 - Identity (Phase 52.1): every HTTP (query) route requires `X-Forge-Member-Id`, and every ingress message requires `member_id`; only the trusted edge sets either, and the Host has internal ingress only. A missing or malformed member is rejected before any grain call. Another member's id reads as not found, never forbidden. Pre-52.1 `dev`-tenant data is unreachable.
 - Commands vs queries: the 17 commands arrive on `conversation-ingress` (edge-facing namespace, `ConversationIngress:FullyQualifiedNamespace`, managed identity) and are answered on the session-enabled `conversation-reply` queue (`SessionId` = the request's `ReplyToSessionId`, `CorrelationId` = its `MessageId`) with a `ConversationReply` wrapping the unchanged response DTO. That setting is required: ingress is the only command path, so the Host fails startup without it. Poison (no member, unknown name, bad body) is dead-lettered after a 400 reply; a storage/Orleans failure is abandoned for broker retry, and grain idempotency makes the redelivery repeat the same acceptance. There are no HTTP command routes (Phase 52.1 Task 7 removed them); ForgeAPI is the only sender. Queries (conversation, events, run history, command receipt, directory, evaluation, hands work poll) stay direct HTTP.
-- Every `mission-command` carries `MemberId`, stamped from the owner at dispatch, so forge-runner settles each run segment to the member.
+- Every `private-mission-command` message carries `MemberId`, stamped from the owner at dispatch, so forge-runner settles each run segment to the member.
 
 ## Related documentation
 

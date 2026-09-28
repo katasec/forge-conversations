@@ -14,8 +14,8 @@ verify_package() {
   local package_id=$1
   local assembly_name=$2
   local expected_dependency=${3:-}
-  local nupkg="$package_directory/$package_id.0.2.0.nupkg"
-  local snupkg="$package_directory/$package_id.0.2.0.snupkg"
+  local nupkg="$package_directory/$package_id.0.3.0.nupkg"
+  local snupkg="$package_directory/$package_id.0.3.0.snupkg"
   local contents nuspec_path nuspec dependencies
 
   [[ -f "$nupkg" ]] || { echo "Missing package: $nupkg" >&2; exit 1; }
@@ -35,7 +35,7 @@ verify_package() {
   [[ -n "$nuspec_path" ]] || { echo "Missing nuspec in $nupkg" >&2; exit 1; }
   nuspec=$(unzip -p "$nupkg" "$nuspec_path")
   grep -F "<id>$package_id</id>" <<<"$nuspec" >/dev/null
-  grep -F '<version>0.2.0</version>' <<<"$nuspec" >/dev/null
+  grep -F '<version>0.3.0</version>' <<<"$nuspec" >/dev/null
   grep -F '<repository ' <<<"$nuspec" | grep -F 'type="git"' | grep -F "url=\"$repository_url\"" | grep -F "commit=\"$repository_commit\"" >/dev/null
 
   dependencies=$(grep '<dependency ' <<<"$nuspec" || true)

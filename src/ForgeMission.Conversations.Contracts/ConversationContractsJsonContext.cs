@@ -85,5 +85,6 @@ namespace ForgeMission.Conversations.Contracts;
 [JsonSerializable(typeof(StartEvaluationResponse))]
 [JsonSerializable(typeof(GetEvaluationRequest))]
 [JsonSerializable(typeof(GetEvaluationResponse))]
+[JsonSerializable(typeof(ConversationReply))]
 [JsonSerializable(typeof(JsonElement))]
 public partial class ConversationContractsJsonContext : JsonSerializerContext;

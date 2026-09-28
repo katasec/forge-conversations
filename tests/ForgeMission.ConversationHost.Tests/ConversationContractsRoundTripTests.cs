@@ -167,6 +167,37 @@ public class ConversationContractsRoundTripTests
             null));
 
     [Fact]
+    public void ConversationCommand_MemberId_RoundTripsAndIsOmittedWhenAbsent()
+    {
+        var member = Guid.NewGuid();
+        var owned = new ConversationCommand(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.StartMission,
+            "Durable", "goal", [], null, MemberId: member);
+        AssertRoundTrips(owned);
+        var json = JsonSerializer.Serialize(owned, ConversationContractsJsonContext.Default.ConversationCommand);
+        Assert.Contains($"\"memberId\":\"{member}\"", json);
+        Assert.Equal(member, JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.ConversationCommand)!.MemberId);
+
+        // A historic body (no memberId) still deserializes; the runner logs its segment unsettled.
+        var historic = JsonSerializer.Serialize(owned with { MemberId = null }, ConversationContractsJsonContext.Default.ConversationCommand);
+        Assert.DoesNotContain("memberId", historic);
+        Assert.Null(JsonSerializer.Deserialize(historic, ConversationContractsJsonContext.Default.ConversationCommand)!.MemberId);
+    }
+
+    [Fact]
+    public void ConversationReply_RoundTripsBodyAndError()
+    {
+        AssertRoundTrips(new ConversationReply(202, "{\"conversationId\":\"x\"}", null));
+        AssertRoundTrips(new ConversationReply(404, null, new ConversationApiError("notFound", "Conversation not found.")));
+    }
+
+    [Fact]
+    public void ConversationMessageNames_ListsSeventeenDistinctCommands()
+    {
+        Assert.Equal(17, ConversationMessageNames.All.Count);
+        Assert.Equal(17, ConversationMessageNames.All.Distinct().Count());
+    }
+
+    [Fact]
     public void ConversationCommand_ContinueAfterTool_RoundTrips()
         => AssertRoundTrips(new ConversationCommand(
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.ContinueAfterTool,

@@ -109,6 +109,7 @@ public sealed class AzuriteFixture : IAsyncLifetime
 
         builder.Services.AddSingleton<IConversationEventNotifier, ConversationEventHub>();
         builder.Services.AddSingleton<ConversationSseWriter>();
+        builder.Services.AddSingleton<ConversationCommandMessages>();
 
         builder.UseOrleans(siloBuilder =>
         {
@@ -215,6 +216,9 @@ public sealed class ConversationHostInstance(WebApplication app, Uri baseAddress
         app.Services.GetRequiredService<IProjectMissionConversationDirectoryStore>();
 
     public IConversationArtifactStore ArtifactStore => app.Services.GetRequiredService<IConversationArtifactStore>();
+
+    /// <summary>The command reply builder both transports share (Phase 52.1).</summary>
+    public ConversationCommandMessages Commands => app.Services.GetRequiredService<ConversationCommandMessages>();
 
     public FakeConversationCommandDispatcher Dispatcher => app.Services.GetRequiredService<FakeConversationCommandDispatcher>();
 

@@ -1,0 +1,73 @@
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+using Azure.Messaging.ServiceBus;
+using ForgeMission.ConversationHost.Messaging.Ingress;
+using ForgeMission.Conversations.Contracts;
+
+namespace ForgeMission.ConversationHost.Tests;
+
+/// <summary>Records every reply the ingress handler sends, in place of the <c>conversation-reply</c> queue.</summary>
+public sealed class RecordingReplySender : IConversationReplySender
+{
+    private readonly List<(string Session, string Correlation, ConversationReply Reply)> _sent = [];
+    private readonly object _gate = new();
+
+    public IReadOnlyList<(string Session, string Correlation, ConversationReply Reply)> Sent
+    {
+        get { lock (_gate) return [.. _sent]; }
+    }
+
+    public Task SendAsync(string replySessionId, string correlationId, ConversationReply reply, CancellationToken ct)
+    {
+        lock (_gate) _sent.Add((replySessionId, correlationId, reply));
+        return Task.CompletedTask;
+    }
+}
+
+/// <summary>
+/// An in-memory <c>conversation-ingress</c> → <c>conversation-reply</c> round trip: builds the
+/// message exactly as the trusted edge will (message name and member as application properties,
+/// a per-request reply session, the request DTO as the body), runs the real
+/// <see cref="ConversationIngressHandler"/> against a live test Host, and returns the correlated reply.
+/// </summary>
+public sealed class InMemoryIngress(ConversationHostInstance host)
+{
+    public RecordingReplySender Replies { get; } = new();
+
+    private ConversationIngressHandler Handler => new(host.Commands, Replies);
+
+    public async Task<ConversationReply> SendAsync<T>(string messageName, T body, JsonTypeInfo<T> type, Guid? member = null)
+    {
+        var (result, reply) = await SendRawAsync(
+            Message(BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(body, type)), messageName, member ?? TestMembers.Owner));
+        Assert.Equal(ConversationIngressOutcome.Replied, result.Outcome);
+        return reply!;
+    }
+
+    /// <summary>Handles <paramref name="message"/> and returns the reply correlated to it, if any.</summary>
+    public async Task<(ConversationIngressResult Result, ConversationReply? Reply)> SendRawAsync(ServiceBusReceivedMessage message)
+    {
+        var result = await Handler.HandleAsync(message, CancellationToken.None);
+        var replies = Replies.Sent.Where(r => r.Correlation == message.MessageId).ToList();
+        if (replies.Count == 0)
+            return (result, null);
+        var (session, _, reply) = Assert.Single(replies);
+        Assert.Equal(message.ReplyToSessionId, session);
+        return (result, reply);
+    }
+
+    public static ServiceBusReceivedMessage Message(BinaryData body, string? messageName, Guid? member, string? replySession = "")
+    {
+        var properties = new Dictionary<string, object>();
+        if (messageName is not null) properties[ConversationBusProperties.MessageName] = messageName;
+        if (member is { } m) properties[ConversationBusProperties.MemberId] = m.ToString();
+        return ServiceBusModelFactory.ServiceBusReceivedMessage(
+            body: body,
+            messageId: Guid.NewGuid().ToString("N"),
+            replyToSessionId: replySession == "" ? Guid.NewGuid().ToString("N") : replySession,
+            properties: properties);
+    }
+
+    public static T Body<T>(ConversationReply reply, JsonTypeInfo<T> type) =>
+        JsonSerializer.Deserialize(reply.BodyJson ?? throw new InvalidOperationException($"Reply {reply.Status} has no body: {reply.Error}"), type)!;
+}

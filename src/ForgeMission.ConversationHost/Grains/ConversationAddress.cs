@@ -22,6 +22,19 @@ public sealed record ConversationAddress
         ConversationId = conversationId;
     }
 
+    /// <summary>The conversation's owner (Phase 52.1): a cloud conversation's tenant is the
+    /// platform member that created it, written as <c>MemberId:N</c>, so every grain, Table
+    /// partition, and blob path is already scoped by <c>(MemberId, id)</c>. Null for a tenant that
+    /// is not a member (only historic <c>dev</c> data), which no route can reach any more.</summary>
+    public Guid? MemberId => Guid.TryParseExact(TenantId, "N", out var member) ? member : null;
+
+    /// <summary>The address of <paramref name="conversationId"/> as owned by <paramref name="memberId"/>.</summary>
+    public static ConversationAddress ForMember(Guid memberId, Guid conversationId) =>
+        new(MemberTenant(memberId), conversationId);
+
+    /// <summary>The tenant string for a member: <c>MemberId:N</c>.</summary>
+    public static string MemberTenant(Guid memberId) => memberId.ToString("N");
+
     /// <summary>Canonical grain/Table partition key: <c>v1|{TenantId}|{ConversationId:N}</c>.
     /// This is also the <c>IConversationGrain</c> string key.</summary>
     public string PartitionKey => $"v1|{TenantId}|{ConversationId:N}";

@@ -51,53 +51,12 @@ public static class ConversationApiEndpoints
     /// <summary>Maps every Desktop-facing route. Each one requires the platform-resolved member in
     /// <see cref="ConversationMemberHeader.Name"/> (Phase 52.1): the Host has internal ingress only,
     /// and the trusted edge is the only caller that sets it. A missing or malformed member is
-    /// rejected before any grain call. Commands render the same <see cref="ConversationCommandMessages"/>
-    /// reply the <c>conversation-ingress</c> consumer sends; queries stay direct HTTP reads.</summary>
+    /// rejected before any grain call. Only queries are HTTP: the 17 commands arrive on
+    /// <c>conversation-ingress</c> (Phase 52.1 Task 7 removed their HTTP routes).</summary>
     public static void MapConversationApi(this WebApplication app)
     {
         var api = app.MapGroup("").AddEndpointFilter(RequireMemberAsync);
-        MapCommandRoutes(api);
         MapQueryRoutes(api);
-    }
-
-    /// <summary>The 17 command routes. They stay until the edge sends every command over
-    /// <c>conversation-ingress</c> (Phase 52.1 Task 7 deletes them).</summary>
-    private static void MapCommandRoutes(RouteGroupBuilder api)
-    {
-        api.MapPost("/conversations", (StartConversationRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.StartConversationAsync(MemberOf(http), request)));
-        api.MapPost("/conversations/{conversationId}/commands", (string conversationId, SubmitConversationCommandRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.SubmitConversationCommandAsync(MemberOf(http), request), LegacyRouteError(conversationId, request.ConversationId)));
-        api.MapPost("/conversations/{conversationId}/tool-results", (string conversationId, SubmitToolResultRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.SubmitToolResultAsync(MemberOf(http), request), LegacyRouteError(conversationId, request.ConversationId)));
-        api.MapPost("/conversations/project-mission", (CreateProjectMissionContainerRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.CreateProjectMissionContainerAsync(MemberOf(http), request)));
-        api.MapPost("/conversations/{containerId}/mission-runs", (string containerId, StartProjectMissionRunRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.StartProjectMissionRunAsync(MemberOf(http), request), ProjectRouteError(containerId, request.ContainerId, "containerId")));
-        api.MapPost("/mission-conversations", (CreateMissionConversationRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.CreateMissionConversationAsync(MemberOf(http), request)));
-        api.MapPost("/mission-conversations/{conversationId}/turns", (string conversationId, SubmitMissionTurnRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.SubmitMissionTurnAsync(MemberOf(http), request), TurnRouteError(conversationId, request.ConversationId)));
-        api.MapPost("/mission-conversations/{conversationId}/turns/retry", (string conversationId, RetryMissionTurnRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.RetryMissionTurnAsync(MemberOf(http), request), TurnRouteError(conversationId, request.ConversationId)));
-        api.MapPost("/mission-conversations/{conversationId}/turns/cancel", (string conversationId, CancelMissionTurnRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.CancelMissionTurnAsync(MemberOf(http), request), TurnRouteError(conversationId, request.ConversationId)));
-        api.MapPost("/evaluations", (StartEvaluationRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.StartEvaluationAsync(MemberOf(http), request)));
-        api.MapPost("/mission-hands/attach", (AttachMissionHandsRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.AttachMissionHandsAsync(MemberOf(http), request)));
-        api.MapPost("/mission-hands/detach", (DetachMissionHandsRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.DetachMissionHandsAsync(MemberOf(http), request)));
-        api.MapPost("/mission-hands/result", (SubmitMissionToolResultRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.SubmitMissionHandsResultAsync(MemberOf(http), request)));
-        api.MapPost("/mission-hands/claim", (ClaimMissionHandsWorkRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.ClaimMissionHandsWorkAsync(MemberOf(http), request)));
-        api.MapPost("/mission-hands/confirmation", (BeginMissionHandsConfirmationRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.BeginMissionHandsConfirmationAsync(MemberOf(http), request)));
-        api.MapPost("/mission-hands/cancel", (CancelMissionHandsAttemptRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.CancelMissionHandsAttemptAsync(MemberOf(http), request)));
-        api.MapPost("/mission-hands/recover", (RecoverMissionHandsInFlightRequest request, HttpContext http, ConversationCommandMessages commands) =>
-            RenderAsync(() => commands.RecoverMissionHandsInFlightAsync(MemberOf(http), request)));
     }
 
     /// <summary>The 8 query routes plus the event stream: direct reads, every one scoped to the
@@ -515,76 +474,6 @@ public static class ConversationApiEndpoints
 
         await sseWriter.WriteAsync(response, ConversationAddress.ForMember(memberId, id), afterSequence, ct);
         return Results.Empty;
-    }
-
-    // ══════════════════════════════════ HTTP command rendering ══════════════════════════════════
-
-    /// <summary>Renders a command's transport-neutral reply as HTTP: the unchanged response DTO
-    /// with its status (plus <c>Location</c>/<c>Retry-After</c> where the route documents them), or
-    /// the error in the route's established shape. A route-shape error (malformed route id, route/body
-    /// disagreement) is returned before the command runs. Storage/Orleans unavailability is 503.</summary>
-    private static async Task<IResult> RenderAsync(Func<Task<ConversationCommandReply>> command, IResult? routeError = null)
-    {
-        if (routeError is not null)
-            return routeError;
-        try
-        {
-            return ToHttp(await command());
-        }
-        catch (Exception ex) when (IsUnavailable(ex))
-        {
-            return ProjectError("serviceUnavailable", "The Conversation service is temporarily unavailable.", StatusCodes.Status503ServiceUnavailable);
-        }
-    }
-
-    private static IResult ToHttp(ConversationCommandReply command)
-    {
-        var reply = command.Reply;
-        if (reply.BodyJson is { } body)
-            return new JsonBodyResult(reply.Status, body, command.Location, command.RetryAfter);
-
-        var error = reply.Error ?? new ConversationApiError("serviceUnavailable", "The command produced no reply.");
-        if (!command.PlainTextErrors)
-            return ProjectError(error.Code, error.Message, reply.Status);
-        return reply.Status == StatusCodes.Status404NotFound
-            ? Results.NotFound()
-            : Results.Text(error.Message, "text/plain", statusCode: reply.Status);
-    }
-
-    /// <summary>True for the transient failures a caller may retry: storage, Orleans timeout, or an
-    /// outbound HTTP failure. The ingress consumer abandons on the same set.</summary>
-    internal static bool IsUnavailable(Exception ex) => ex is RequestFailedException or TimeoutException or HttpRequestException;
-
-    private static IResult? LegacyRouteError(string raw, Guid bodyId)
-    {
-        if (!TryParseRouteId(raw, out var routeId))
-            return BadRequest("conversationId must be a valid, non-empty GUID.");
-        return bodyId == routeId ? null : BadRequest("Route conversationId and request body ConversationId must agree.");
-    }
-
-    private static IResult? ProjectRouteError(string raw, Guid bodyId, string name)
-    {
-        if (!TryParseRouteId(raw, out var routeId))
-            return ProjectError("invalidRequest", $"{name} must be a valid, non-empty GUID.", StatusCodes.Status400BadRequest);
-        return bodyId == routeId ? null
-            : ProjectError("invalidRequest", "Route containerId and request body ContainerId must agree.", StatusCodes.Status400BadRequest);
-    }
-
-    private static IResult? TurnRouteError(string raw, Guid bodyId) =>
-        TryParseRouteId(raw, out var id) && bodyId == id ? null : ProjectError("invalidRequest", "conversationId is invalid.", 400);
-
-    private sealed class JsonBodyResult(int status, string json, string? location, bool retryAfter) : IResult
-    {
-        public Task ExecuteAsync(HttpContext httpContext)
-        {
-            httpContext.Response.StatusCode = status;
-            if (location is not null)
-                httpContext.Response.Headers["Location"] = location;
-            if (retryAfter)
-                httpContext.Response.Headers["Retry-After"] = "1";
-            httpContext.Response.ContentType = "application/json; charset=utf-8";
-            return httpContext.Response.WriteAsync(json, httpContext.RequestAborted);
-        }
     }
 
     // ═══════════════════════════════════════ Member identity ═══════════════════════════════════════

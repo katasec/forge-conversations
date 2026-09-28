@@ -59,8 +59,8 @@ builder.Services.AddHostedService<ConversationProgressDeadLetterConsumer>();
 builder.Services.AddSingleton<IConversationEventNotifier, ConversationEventHub>();
 builder.Services.AddSingleton<ConversationSseWriter>();
 
-// Phase 52.1: the 17 commands share one reply builder across HTTP and conversation-ingress.
-// Ingress is registered only when the edge-facing namespace is configured.
+// Phase 52.1: the 17 commands arrive only on conversation-ingress and are answered on
+// conversation-reply. The edge-facing namespace is required; startup fails without it.
 builder.Services.AddSingleton<ConversationCommandMessages>();
 builder.AddConversationIngress();
 

@@ -4,8 +4,8 @@ namespace ForgeMission.ConversationHost.Messaging.Ingress;
 /// Bound from the "ConversationIngress" section (Phase 52.1). The ingress and reply queues live in
 /// the edge-facing namespace, separate from the internal-work namespace in
 /// <see cref="ConversationServiceBusOptions"/>. Managed identity only: there is no connection
-/// string, because only the cloud edge sends commands. With no namespace the consumer is not
-/// registered and the Host serves HTTP only.
+/// string, because only the cloud edge sends commands. The namespace is required; the queue
+/// names are the shared convention.
 /// </summary>
 public sealed class ConversationIngressOptions
 {

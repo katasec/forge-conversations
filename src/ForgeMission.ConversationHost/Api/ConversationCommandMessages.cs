@@ -8,19 +8,10 @@ using Orleans;
 
 namespace ForgeMission.ConversationHost.Api;
 
-/// <summary>A command's transport-neutral reply plus the HTTP-only presentation hints the
-/// temporary HTTP command routes still honour. The ingress consumer sends only <see cref="Reply"/>.</summary>
-/// <param name="Location">The <c>Location</c> header of a 201/202 HTTP answer.</param>
-/// <param name="RetryAfter">Whether the HTTP answer carries <c>Retry-After: 1</c>.</param>
-/// <param name="PlainTextErrors">Whether the route's established HTTP error shape is plain text
-/// (the three legacy <c>/conversations</c> routes) rather than <see cref="ConversationApiError"/> JSON.</param>
-public sealed record ConversationCommandReply(
-    ConversationReply Reply, string? Location = null, bool RetryAfter = false, bool PlainTextErrors = false);
-
 /// <summary>
 /// The one place each of the 17 Conversation commands is validated, applied, and answered
-/// (Phase 52.1). Both transports use it: the <c>conversation-ingress</c> consumer and, until the
-/// edge moves every command onto the bus, the HTTP command routes. Every command runs as the
+/// (Phase 52.1). Commands arrive only over <c>conversation-ingress</c>; each answer is the
+/// <see cref="ConversationReply"/> sent on <c>conversation-reply</c>. Every command runs as the
 /// platform member the trusted edge resolved; a conversation another member owns is not found.
 /// Response bodies are the existing Contracts DTOs, unchanged.
 /// </summary>
@@ -31,7 +22,7 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
     /// <summary>Deserializes <paramref name="body"/> as the request <paramref name="messageName"/>
     /// names and applies it. Null when the name is not a command; throws <see cref="JsonException"/>
     /// for a body that is not that request.</summary>
-    public Task<ConversationCommandReply>? DispatchAsync(string messageName, Guid memberId, BinaryData body) => messageName switch
+    public Task<ConversationReply>? DispatchAsync(string messageName, Guid memberId, BinaryData body) => messageName switch
     {
         ConversationMessageNames.StartConversation => StartConversationAsync(memberId, Read(body, Json.StartConversationRequest)),
         ConversationMessageNames.SubmitConversationCommand => SubmitConversationCommandAsync(memberId, Read(body, Json.SubmitConversationCommandRequest)),
@@ -55,58 +46,58 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
 
     // ═══════════════════════════════ Legacy conversation commands ═══════════════════════════════
 
-    public async Task<ConversationCommandReply> StartConversationAsync(Guid memberId, StartConversationRequest request)
+    public async Task<ConversationReply> StartConversationAsync(Guid memberId, StartConversationRequest request)
     {
         var result = await ConversationApiEndpoints.HandleStartConversationAsync(memberId, request, grains);
         return result.Outcome switch
         {
             ConversationCommandOutcome.Accepted => Body(201, new StartConversationResponse(
                     result.Acceptance!.ConversationId, result.Acceptance.RunId!.Value, result.Acceptance.AcceptedSequence, result.Acceptance.Status),
-                Json.StartConversationResponse, ConversationLocation(result.Acceptance.ConversationId)) with { PlainTextErrors = true },
+                Json.StartConversationResponse),
             _ => LegacyError(result),
         };
     }
 
-    public async Task<ConversationCommandReply> SubmitConversationCommandAsync(Guid memberId, SubmitConversationCommandRequest request)
+    public async Task<ConversationReply> SubmitConversationCommandAsync(Guid memberId, SubmitConversationCommandRequest request)
     {
         var result = await ConversationApiEndpoints.HandleSubmitCommandAsync(memberId, request, grains);
         return result.Outcome switch
         {
             ConversationCommandOutcome.Accepted => Body(202, new SubmitConversationCommandResponse(
                     result.Acceptance!.ConversationId, result.Acceptance.RunId!.Value, result.Acceptance.AcceptedSequence, result.Acceptance.Status),
-                Json.SubmitConversationCommandResponse, ConversationLocation(result.Acceptance.ConversationId), retryAfter: true) with { PlainTextErrors = true },
+                Json.SubmitConversationCommandResponse),
             _ => LegacyError(result),
         };
     }
 
-    public async Task<ConversationCommandReply> SubmitToolResultAsync(Guid memberId, SubmitToolResultRequest request)
+    public async Task<ConversationReply> SubmitToolResultAsync(Guid memberId, SubmitToolResultRequest request)
     {
         var result = await ConversationApiEndpoints.HandleSubmitToolResultAsync(memberId, request, grains);
         return result.Outcome switch
         {
             ConversationCommandOutcome.Accepted => Body(202, new SubmitToolResultResponse(
                     result.Acceptance!.ConversationId, result.Acceptance.RunId!.Value, result.Acceptance.AcceptedSequence, result.Acceptance.Status),
-                Json.SubmitToolResultResponse, ConversationLocation(result.Acceptance.ConversationId), retryAfter: true) with { PlainTextErrors = true },
+                Json.SubmitToolResultResponse),
             _ => LegacyError(result),
         };
     }
 
     // ═══════════════════════════════════ Project Mission runs ═══════════════════════════════════
 
-    public async Task<ConversationCommandReply> CreateProjectMissionContainerAsync(Guid memberId, CreateProjectMissionContainerRequest request)
+    public async Task<ConversationReply> CreateProjectMissionContainerAsync(Guid memberId, CreateProjectMissionContainerRequest request)
     {
         var result = await ConversationApiEndpoints.HandleCreateProjectMissionContainerAsync(memberId, request, grains);
         return result.Outcome switch
         {
             ConversationCommandOutcome.Accepted => Body(201, new CreateProjectMissionContainerResponse(
                     result.Acceptance!.ConversationId, result.Acceptance.AcceptedSequence),
-                Json.CreateProjectMissionContainerResponse, ConversationLocation(result.Acceptance.ConversationId)),
+                Json.CreateProjectMissionContainerResponse),
             ConversationCommandOutcome.Invalid => Error(400, "invalidRequest", result.Reason ?? "Invalid Project Mission create."),
             _ => Error(409, "commandConflict", result.Reason ?? "Project Mission create conflicts."),
         };
     }
 
-    public async Task<ConversationCommandReply> StartProjectMissionRunAsync(Guid memberId, StartProjectMissionRunRequest request)
+    public async Task<ConversationReply> StartProjectMissionRunAsync(Guid memberId, StartProjectMissionRunRequest request)
     {
         if (RejectProjectMissionRun(request) is { } rejected)
             return rejected;
@@ -116,7 +107,7 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
         {
             ConversationCommandOutcome.Accepted => Body(202, new StartProjectMissionRunResponse(
                     result.Acceptance!.ConversationId, result.Acceptance.RunId!.Value, result.Acceptance.AcceptedSequence, result.Acceptance.Status),
-                Json.StartProjectMissionRunResponse, ConversationLocation(result.Acceptance.ConversationId), retryAfter: true),
+                Json.StartProjectMissionRunResponse),
             ConversationCommandOutcome.Invalid => Error(400, "invalidRequest", result.Reason ?? "Invalid Project Mission run."),
             ConversationCommandOutcome.NotFound => Error(404, "notFound", "The Project Mission container was not found."),
             // Kept apart from Conflict: a surface must tell "one run at a time" from a contradictory request.
@@ -127,7 +118,7 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
 
     /// <summary>The Project run checks whose error codes a surface distinguishes (an unknown
     /// mission is not the same failure as a malformed package or oversized input).</summary>
-    private static ConversationCommandReply? RejectProjectMissionRun(StartProjectMissionRunRequest request)
+    private static ConversationReply? RejectProjectMissionRun(StartProjectMissionRunRequest request)
     {
         string? packageReason = null;
         if (request.Launch is null && !ProjectMissionNames.IsKnown(request.Mission))
@@ -142,7 +133,7 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
 
     // ═════════════════════════════════ Mission Conversations ═════════════════════════════════
 
-    public async Task<ConversationCommandReply> CreateMissionConversationAsync(Guid memberId, CreateMissionConversationRequest request)
+    public async Task<ConversationReply> CreateMissionConversationAsync(Guid memberId, CreateMissionConversationRequest request)
     {
         var result = await ConversationApiEndpoints.HandleCreateMissionConversationAsync(memberId, request, grains);
         if (result.Outcome != ConversationCommandOutcome.Accepted)
@@ -156,10 +147,10 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
             snapshot.LastSequence, snapshot.UpdatedAtUtc);
         await directory.UpsertAsync(ConversationAddress.MemberTenant(memberId), summary, CancellationToken.None);
         return Body(201, new CreateMissionConversationResponse(summary.ConversationId, summary.LastSequence, summary.Launch),
-            Json.CreateMissionConversationResponse, ConversationLocation(summary.ConversationId));
+            Json.CreateMissionConversationResponse);
     }
 
-    public async Task<ConversationCommandReply> SubmitMissionTurnAsync(Guid memberId, SubmitMissionTurnRequest request)
+    public async Task<ConversationReply> SubmitMissionTurnAsync(Guid memberId, SubmitMissionTurnRequest request)
     {
         if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
             return notFound;
@@ -175,7 +166,7 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
         };
     }
 
-    public async Task<ConversationCommandReply> RetryMissionTurnAsync(Guid memberId, RetryMissionTurnRequest request)
+    public async Task<ConversationReply> RetryMissionTurnAsync(Guid memberId, RetryMissionTurnRequest request)
     {
         if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
             return notFound;
@@ -187,7 +178,7 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
             : Error(409, "commandConflict", result.Reason ?? "Retry conflicts.");
     }
 
-    public async Task<ConversationCommandReply> CancelMissionTurnAsync(Guid memberId, CancelMissionTurnRequest request)
+    public async Task<ConversationReply> CancelMissionTurnAsync(Guid memberId, CancelMissionTurnRequest request)
     {
         if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
             return notFound;
@@ -197,49 +188,49 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
         return result.Outcome == ConversationCommandOutcome.Accepted
             ? Body(202, new CancelMissionTurnResponse(request.ConversationId, request.TurnId, request.TurnAttemptId,
                     result.Acceptance!.AcceptedSequence, result.Acceptance.Status),
-                Json.CancelMissionTurnResponse, ConversationLocation(request.ConversationId))
+                Json.CancelMissionTurnResponse)
             : Error(409, "commandConflict", result.Reason ?? "Cancel conflicts.");
     }
 
-    public async Task<ConversationCommandReply> StartEvaluationAsync(Guid memberId, StartEvaluationRequest request)
+    public async Task<ConversationReply> StartEvaluationAsync(Guid memberId, StartEvaluationRequest request)
     {
         var result = await ConversationApiEndpoints.HandleStartEvaluationAsync(memberId, request, grains);
         if (result.Outcome != ConversationCommandOutcome.Accepted)
             return Error(400, "invalidRequest", result.Reason ?? "Evaluation rejected.");
         var projection = await ConversationApiEndpoints.EvaluationProjectionAsync(memberId, request.EvaluationResultId, grains);
-        return Body(202, new StartEvaluationResponse(projection), Json.StartEvaluationResponse, $"/evaluations/{request.EvaluationResultId}");
+        return Body(202, new StartEvaluationResponse(projection), Json.StartEvaluationResponse);
     }
 
     // ═══════════════════════════════════════ Mission hands ═══════════════════════════════════════
 
-    public Task<ConversationCommandReply> AttachMissionHandsAsync(Guid memberId, AttachMissionHandsRequest request) =>
+    public Task<ConversationReply> AttachMissionHandsAsync(Guid memberId, AttachMissionHandsRequest request) =>
         HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleAttachMissionHandsAsync(memberId, request, grains));
 
-    public Task<ConversationCommandReply> DetachMissionHandsAsync(Guid memberId, DetachMissionHandsRequest request) =>
+    public Task<ConversationReply> DetachMissionHandsAsync(Guid memberId, DetachMissionHandsRequest request) =>
         HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleDetachMissionHandsAsync(memberId, request, grains));
 
-    public Task<ConversationCommandReply> SubmitMissionHandsResultAsync(Guid memberId, SubmitMissionToolResultRequest request) =>
+    public Task<ConversationReply> SubmitMissionHandsResultAsync(Guid memberId, SubmitMissionToolResultRequest request) =>
         HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleSubmitMissionHandsResultAsync(memberId, request, grains));
 
-    public Task<ConversationCommandReply> BeginMissionHandsConfirmationAsync(Guid memberId, BeginMissionHandsConfirmationRequest request) =>
+    public Task<ConversationReply> BeginMissionHandsConfirmationAsync(Guid memberId, BeginMissionHandsConfirmationRequest request) =>
         HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleBeginMissionHandsConfirmationAsync(memberId, request, grains));
 
-    public Task<ConversationCommandReply> CancelMissionHandsAttemptAsync(Guid memberId, CancelMissionHandsAttemptRequest request) =>
+    public Task<ConversationReply> CancelMissionHandsAttemptAsync(Guid memberId, CancelMissionHandsAttemptRequest request) =>
         HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleCancelMissionHandsAttemptAsync(memberId, request, grains));
 
-    public Task<ConversationCommandReply> RecoverMissionHandsInFlightAsync(Guid memberId, RecoverMissionHandsInFlightRequest request) =>
+    public Task<ConversationReply> RecoverMissionHandsInFlightAsync(Guid memberId, RecoverMissionHandsInFlightRequest request) =>
         HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleRecoverMissionHandsInFlightAsync(memberId, request, grains));
 
     /// <summary>A claim answers with the work item, even when it carries no payload: a missing or
     /// stale lease is an ordinary result the Application rejects before Bob admission.</summary>
-    public async Task<ConversationCommandReply> ClaimMissionHandsWorkAsync(Guid memberId, ClaimMissionHandsWorkRequest request)
+    public async Task<ConversationReply> ClaimMissionHandsWorkAsync(Guid memberId, ClaimMissionHandsWorkRequest request)
     {
         if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
             return notFound;
         return Body(200, await ConversationApiEndpoints.HandleClaimMissionHandsWorkAsync(memberId, request, grains), Json.MissionHandsWorkItem);
     }
 
-    private async Task<ConversationCommandReply> HandsAsync(Guid memberId, Guid conversationId, Func<Task<MissionHandsResult>> operation)
+    private async Task<ConversationReply> HandsAsync(Guid memberId, Guid conversationId, Func<Task<MissionHandsResult>> operation)
     {
         if (await NotOwnedAsync(memberId, conversationId) is { } notFound)
             return notFound;
@@ -253,7 +244,7 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
 
     /// <summary>Not found when <paramref name="conversationId"/> has no conversation owned by
     /// <paramref name="memberId"/>. An empty id is left to the handler's own validation.</summary>
-    private async Task<ConversationCommandReply?> NotOwnedAsync(Guid memberId, Guid conversationId)
+    private async Task<ConversationReply?> NotOwnedAsync(Guid memberId, Guid conversationId)
     {
         if (conversationId == Guid.Empty)
             return null;
@@ -265,24 +256,22 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
     private IConversationGrain Grain(Guid memberId, Guid conversationId) =>
         ConversationApiEndpoints.MemberGrain(memberId, conversationId, grains);
 
-    private static ConversationCommandReply TurnAccepted(Guid conversationId, ConversationCommandAcceptance acceptance) =>
+    private static ConversationReply TurnAccepted(Guid conversationId, ConversationCommandAcceptance acceptance) =>
         Body(202, new SubmitMissionTurnResponse(conversationId, acceptance.TurnId!.Value, acceptance.RunId!.Value,
-            acceptance.AcceptedSequence, acceptance.Status), Json.SubmitMissionTurnResponse, ConversationLocation(conversationId));
+            acceptance.AcceptedSequence, acceptance.Status), Json.SubmitMissionTurnResponse);
 
-    private static ConversationCommandReply LegacyError(ConversationCommandOutcomeResult result) => result.Outcome switch
+    private static ConversationReply LegacyError(ConversationCommandOutcomeResult result) => result.Outcome switch
     {
         ConversationCommandOutcome.Invalid => Error(400, "invalidRequest", result.Reason ?? "Bad request."),
         ConversationCommandOutcome.NotFound => Error(404, "notFound", "Conversation not found."),
         _ => Error(409, "commandConflict", result.Reason ?? "Conflict."),
-    } with { PlainTextErrors = true };
+    };
 
-    private static string ConversationLocation(Guid conversationId) => $"/conversations/{conversationId}";
+    private static ConversationReply Body<T>(int status, T body, JsonTypeInfo<T> type) =>
+        new(status, JsonSerializer.Serialize(body, type), null);
 
-    private static ConversationCommandReply Body<T>(int status, T body, JsonTypeInfo<T> type, string? location = null, bool retryAfter = false) =>
-        new(new ConversationReply(status, JsonSerializer.Serialize(body, type), null), location, retryAfter);
-
-    private static ConversationCommandReply Error(int status, string code, string message) =>
-        new(new ConversationReply(status, null, new ConversationApiError(code, message)));
+    private static ConversationReply Error(int status, string code, string message) =>
+        new(status, null, new ConversationApiError(code, message));
 
     private static T Read<T>(BinaryData body, JsonTypeInfo<T> type) =>
         JsonSerializer.Deserialize(body.ToMemory().Span, type) ?? throw new JsonException("The message body is null.");

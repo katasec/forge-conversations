@@ -39,7 +39,7 @@ public sealed class ConversationIngressHandler(ConversationCommandMessages comma
             return await RejectAsync(message, "missingMember", "memberRequired", "The trusted edge must set member_id.", ct);
 
         var name = message.ApplicationProperties.TryGetValue(ConversationBusProperties.MessageName, out var raw) ? raw as string : null;
-        Task<ConversationCommandReply>? command;
+        Task<ConversationReply>? command;
         try
         {
             command = name is null ? null : commands.DispatchAsync(name, member, message.Body);
@@ -52,7 +52,7 @@ public sealed class ConversationIngressHandler(ConversationCommandMessages comma
         if (command is null)
             return await RejectAsync(message, "unknownMessage", "unknownMessage", "The message name is not a Conversation command.", ct);
 
-        var reply = (await command).Reply;
+        var reply = await command;
         await replies.SendAsync(message.ReplyToSessionId, message.MessageId, reply, ct);
         return new ConversationIngressResult(ConversationIngressOutcome.Replied, null);
     }

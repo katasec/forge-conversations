@@ -20,16 +20,14 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         var create = new CreateProjectMissionContainerRequest(projectId,
             ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "Ship the feature");
 
-        var createResponse = await client.PostAsJsonAsync("/conversations/project-mission", create,
-            ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
+        var createResponse = await host.SendCommandAsync(ConversationMessageNames.CreateProjectMissionContainer, create, ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
         Assert.Equal(HttpStatusCode.Created, createResponse.StatusCode);
         var container = await createResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateProjectMissionContainerResponse);
         Assert.NotNull(container);
 
         var commandId = Guid.NewGuid();
         var start = new StartProjectMissionRunRequest(container!.ContainerId, commandId, ProjectMissionNames.Janus, "Implement the history view");
-        var startResponse = await client.PostAsJsonAsync($"/conversations/{container.ContainerId}/mission-runs", start,
-            ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
+        var startResponse = await host.SendCommandAsync(ConversationMessageNames.StartProjectMissionRun, start, ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
         Assert.Equal(HttpStatusCode.Accepted, startResponse.StatusCode);
         var accepted = await startResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartProjectMissionRunResponse);
         Assert.NotNull(accepted);
@@ -68,13 +66,10 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         var projectId = Guid.NewGuid();
         var create = new CreateProjectMissionContainerRequest(projectId,
             ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "Goal");
-        var createResponse = await client.PostAsJsonAsync("/conversations/project-mission", create,
-            ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
+        var createResponse = await host.SendCommandAsync(ConversationMessageNames.CreateProjectMissionContainer, create, ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
         var container = await createResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateProjectMissionContainerResponse);
 
-        var response = await client.PostAsJsonAsync($"/conversations/{container!.ContainerId}/mission-runs",
-            new StartProjectMissionRunRequest(container.ContainerId, Guid.NewGuid(), "Other", "input"),
-            ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
+        var response = await host.SendCommandAsync(ConversationMessageNames.StartProjectMissionRun, new StartProjectMissionRunRequest(container!.ContainerId, Guid.NewGuid(), "Other", "input"), ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         var error = await response.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.ConversationApiError);
         Assert.Equal("unknownMission", error!.Code);
@@ -89,8 +84,7 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         var projectId = Guid.NewGuid();
         var create = new CreateProjectMissionContainerRequest(projectId,
             ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "Goal");
-        var createResponse = await client.PostAsJsonAsync("/conversations/project-mission", create,
-            ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
+        var createResponse = await host.SendCommandAsync(ConversationMessageNames.CreateProjectMissionContainer, create, ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
         var container = await createResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateProjectMissionContainerResponse);
         var address = TestMembers.Address(container!.ContainerId);
         var grain = host.GetConversationGrain(address);
@@ -98,9 +92,7 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         for (var i = 0; i < 11; i++)
         {
             var commandId = Guid.NewGuid();
-            var response = await client.PostAsJsonAsync($"/conversations/{container.ContainerId}/mission-runs",
-                new StartProjectMissionRunRequest(container.ContainerId, commandId, ProjectMissionNames.Naive, $"task {i}"),
-                ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
+            var response = await host.SendCommandAsync(ConversationMessageNames.StartProjectMissionRun, new StartProjectMissionRunRequest(container.ContainerId, commandId, ProjectMissionNames.Naive, $"task {i}"), ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
             var accepted = await response.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartProjectMissionRunResponse);
             var completed = new ConversationProgress(Guid.NewGuid(), container.ContainerId, accepted!.RunId,
                 ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, null, null, null, null, null,
@@ -153,24 +145,27 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
     }
 
     [Fact]
-    public async Task StorageFailureOnProjectStartReturnsTypedServiceUnavailable()
+    public async Task StorageFailureOnProjectStartIsAbandonedForBrokerRetryWithoutAReply()
     {
         await using var host = await fixture.StartHostAsync(_ => new UnavailableEventStore());
-        using var client = TestMembers.Client(host);
         var projectId = Guid.NewGuid();
         var create = new CreateProjectMissionContainerRequest(projectId,
             ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "Goal");
-        var createResponse = await client.PostAsJsonAsync("/conversations/project-mission", create,
+        var createResponse = await host.SendCommandAsync(ConversationMessageNames.CreateProjectMissionContainer, create,
             ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
         var container = await createResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateProjectMissionContainerResponse);
 
-        var response = await client.PostAsJsonAsync($"/conversations/{container!.ContainerId}/mission-runs",
-            new StartProjectMissionRunRequest(container.ContainerId, Guid.NewGuid(), ProjectMissionNames.Janus, "input"),
-            ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
+        // The failure reaches the consumer, which abandons the message for redelivery; the edge
+        // gets no reply and answers its caller 503 when its wait ends.
+        var bus = new InMemoryIngress(host);
+        var start = InMemoryIngress.Message(BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(
+                new StartProjectMissionRunRequest(container!.ContainerId, Guid.NewGuid(), ProjectMissionNames.Janus, "input"),
+                ConversationContractsJsonContext.Default.StartProjectMissionRunRequest)),
+            ConversationMessageNames.StartProjectMissionRun, TestMembers.Owner);
 
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
-        var error = await response.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.ConversationApiError);
-        Assert.Equal("serviceUnavailable", error!.Code);
+        await Assert.ThrowsAsync<RequestFailedException>(() => bus.SendRawAsync(start));
+        Assert.Empty(bus.Replies.Sent);
+        Assert.Empty(host.Dispatcher.Sent);
     }
 
     private sealed class UnavailableEventStore : IConversationEventStore

@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using ForgeMission.ConversationHost.Api;
 using ForgeMission.ConversationHost.Grains;
+using ForgeMission.ConversationHost.Messaging.Ingress;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
 using ForgeMission.Core.Runtime;
@@ -12,9 +13,10 @@ using ForgeMission.Core.Runtime;
 namespace ForgeMission.ConversationHost.Tests;
 
 /// <summary>
-/// Real-Kestrel HTTP/SSE integration tests against the additive Task 6 Conversation API — a real
-/// <see cref="HttpClient"/> against <see cref="ConversationHostInstance.BaseAddress"/>, never an
-/// endpoint delegate invoked directly.
+/// Integration tests against a live test Host: commands through the real
+/// <c>conversation-ingress</c> handler (<see cref="CommandBus"/>, since the Host has no HTTP command
+/// routes), queries and SSE through a real <see cref="HttpClient"/> against
+/// <see cref="ConversationHostInstance.BaseAddress"/>.
 /// </summary>
 [Collection("Azurite")]
 public class ConversationApiTests(AzuriteFixture fixture)
@@ -35,15 +37,13 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var commandId = Guid.NewGuid();
         var request = new StartConversationRequest(commandId, "Janus", "goal text", []);
 
-        var response = await client.PostAsJsonAsync("/conversations", request, ConversationContractsJsonContext.Default.StartConversationRequest);
+        var response = await host.SendCommandAsync(ConversationMessageNames.StartConversation, request, ConversationContractsJsonContext.Default.StartConversationRequest);
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
-        Assert.NotNull(response.Headers.Location);
 
         var body = await response.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartConversationResponse);
         Assert.NotNull(body);
         Assert.Equal(2, body!.AcceptedSequence);
         Assert.Equal(ConversationRunStatus.Queued, body.Status);
-        Assert.Contains($"/conversations/{body.ConversationId}", response.Headers.Location!.ToString());
 
         // Deterministic, not random: derivable from the CommandId alone.
         Assert.Equal(ConversationDeterministicIds.Conversation(commandId), body.ConversationId);
@@ -61,7 +61,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
 
         // Exact retry of the same request: same deterministic conversation/run, original
         // acceptance, no additional durable event.
-        var retryResponse = await client.PostAsJsonAsync("/conversations", request, ConversationContractsJsonContext.Default.StartConversationRequest);
+        var retryResponse = await host.SendCommandAsync(ConversationMessageNames.StartConversation, request, ConversationContractsJsonContext.Default.StartConversationRequest);
         Assert.Equal(HttpStatusCode.Created, retryResponse.StatusCode);
         var retryBody = await retryResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartConversationResponse);
         Assert.Equal(body.ConversationId, retryBody!.ConversationId);
@@ -71,6 +71,30 @@ public class ConversationApiTests(AzuriteFixture fixture)
 
         var grain = host.GetConversationGrain(TestMembers.Address(body.ConversationId));
         Assert.Equal(2, (await grain.ReadAfterAsync(0)).EventJson.Length);
+    }
+
+    [Fact]
+    public async Task CommandsHaveNoHttpRoutes()
+    {
+        await using var host = await fixture.StartHostAsync();
+        using var client = CreateClient(host);
+        var id = Guid.NewGuid();
+        string[] retired =
+        [
+            "/conversations", $"/conversations/{id}/commands", $"/conversations/{id}/tool-results",
+            "/conversations/project-mission", $"/conversations/{id}/mission-runs", "/mission-conversations",
+            $"/mission-conversations/{id}/turns", $"/mission-conversations/{id}/turns/retry",
+            $"/mission-conversations/{id}/turns/cancel", "/evaluations", "/mission-hands/attach", "/mission-hands/detach",
+            "/mission-hands/result", "/mission-hands/claim", "/mission-hands/confirmation", "/mission-hands/cancel",
+            "/mission-hands/recover",
+        ];
+
+        foreach (var route in retired)
+        {
+            var response = await client.PostAsync(route, new StringContent("{}", Encoding.UTF8, "application/json"));
+            Assert.True(response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed, $"{route} → {response.StatusCode}");
+        }
+        Assert.Empty(host.Dispatcher.Sent);
     }
 
     [Fact]
@@ -92,9 +116,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         using var client = CreateClient(host);
         var projectId = Guid.NewGuid();
-        var created = await client.PostAsJsonAsync("/conversations/project-mission",
-            new CreateProjectMissionContainerRequest(projectId, ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "goal"),
-            ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
+        var created = await host.SendCommandAsync(ConversationMessageNames.CreateProjectMissionContainer, new CreateProjectMissionContainerRequest(projectId, ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "goal"), ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
         var container = await created.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateProjectMissionContainerResponse);
         Assert.NotNull(container);
 
@@ -106,9 +128,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var package = new DurableMissionPackage(1, DurableMissionPackageValidator.ComputeHash(packageInput), source, "Durable", "task", [resolved]);
         var launch = new DurableMissionLaunch(Guid.NewGuid(), 1, "sha256:definition", "definition", MissionHandsProfile.NoHands, package);
 
-        var response = await client.PostAsJsonAsync($"/conversations/{container!.ContainerId}/mission-runs",
-            new StartProjectMissionRunRequest(container.ContainerId, Guid.NewGuid(), "Durable", "input", launch),
-            ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
+        var response = await host.SendCommandAsync(ConversationMessageNames.StartProjectMissionRun, new StartProjectMissionRunRequest(container.ContainerId, Guid.NewGuid(), "Durable", "input", launch), ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Empty(host.Dispatcher.Sent);
@@ -120,9 +140,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         using var client = CreateClient(host);
         var projectId = Guid.NewGuid();
-        var created = await client.PostAsJsonAsync("/conversations/project-mission",
-            new CreateProjectMissionContainerRequest(projectId, ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "goal"),
-            ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
+        var created = await host.SendCommandAsync(ConversationMessageNames.CreateProjectMissionContainer, new CreateProjectMissionContainerRequest(projectId, ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "goal"), ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
         var container = await created.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateProjectMissionContainerResponse);
         const string source = "mission Durable(task) = {\n Researcher\n}\n";
         const string expert = "---\nname: Researcher\nkind: llm\ninput: task\noutput: answer\n---\n{{task}}";
@@ -130,8 +148,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var input = new DurableMissionPackageInput(1, "", source, "Durable", "task", [new DurableResolvedExpertInput(resolved.Name, resolved.LockSource, resolved.LockPath, resolved.LockHash, resolved.ExpertMarkdown)]);
         var package = new DurableMissionPackage(1, DurableMissionPackageValidator.ComputeHash(input), source, "Durable", "task", [resolved]);
         var launch = new DurableMissionLaunch(Guid.NewGuid(), 1, "sha256:x", null!, MissionHandsProfile.NoHands, package);
-        var response = await client.PostAsJsonAsync($"/conversations/{container!.ContainerId}/mission-runs",
-            new StartProjectMissionRunRequest(container.ContainerId, Guid.NewGuid(), "Durable", "input", launch), ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
+        var response = await host.SendCommandAsync(ConversationMessageNames.StartProjectMissionRun, new StartProjectMissionRunRequest(container!.ContainerId, Guid.NewGuid(), "Durable", "input", launch), ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Empty(host.Dispatcher.Sent);
     }
@@ -142,9 +159,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         using var client = CreateClient(host);
         var projectId = Guid.NewGuid();
-        var created = await client.PostAsJsonAsync("/conversations/project-mission",
-            new CreateProjectMissionContainerRequest(projectId, ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "goal"),
-            ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
+        var created = await host.SendCommandAsync(ConversationMessageNames.CreateProjectMissionContainer, new CreateProjectMissionContainerRequest(projectId, ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "goal"), ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
         var container = await created.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateProjectMissionContainerResponse);
         Assert.NotNull(container);
         const string expert = "---\nname: Researcher\nkind: llm\ninput: task\noutput: answer\n---\n{{task}}";
@@ -157,9 +172,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var launch = new DurableMissionLaunch(Guid.NewGuid(), 1, Hash(definition), definition, MissionHandsProfile.NoHands, package);
         var commandId = Guid.NewGuid();
 
-        var response = await client.PostAsJsonAsync($"/conversations/{container!.ContainerId}/mission-runs",
-            new StartProjectMissionRunRequest(container.ContainerId, commandId, "Durable", "input", launch),
-            ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
+        var response = await host.SendCommandAsync(ConversationMessageNames.StartProjectMissionRun, new StartProjectMissionRunRequest(container.ContainerId, commandId, "Durable", "input", launch), ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         var dispatch = Assert.Single(host.Dispatcher.Sent).Command;
@@ -177,9 +190,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         using var client = CreateClient(host);
         var projectId = Guid.NewGuid();
-        var created = await client.PostAsJsonAsync("/conversations/project-mission",
-            new CreateProjectMissionContainerRequest(projectId, ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "goal"),
-            ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
+        var created = await host.SendCommandAsync(ConversationMessageNames.CreateProjectMissionContainer, new CreateProjectMissionContainerRequest(projectId, ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "goal"), ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
         var container = await created.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateProjectMissionContainerResponse);
         const string source = "mission Durable(task) = {\n Researcher\n}\n";
         var expert = "---\nname: Researcher\nkind: llm\ninput: task\noutput: answer\n---\n" + new string('x', 8_100);
@@ -190,9 +201,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         const string definition = "approved";
         var launch = new DurableMissionLaunch(Guid.NewGuid(), 1, Hash(definition), definition, MissionHandsProfile.NoHands, package);
 
-        var response = await client.PostAsJsonAsync($"/conversations/{container!.ContainerId}/mission-runs",
-            new StartProjectMissionRunRequest(container.ContainerId, Guid.NewGuid(), "Durable", new string('i', 4_096), launch),
-            ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
+        var response = await host.SendCommandAsync(ConversationMessageNames.StartProjectMissionRun, new StartProjectMissionRunRequest(container!.ContainerId, Guid.NewGuid(), "Durable", new string('i', 4_096), launch), ConversationContractsJsonContext.Default.StartProjectMissionRunRequest);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Empty(host.Dispatcher.Sent);
@@ -212,7 +221,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         const string definition = "approved";
         var launch = new DurableMissionLaunch(Guid.NewGuid(), 1, Hash(definition), definition, MissionHandsProfile.NoHands, package);
         var create = new CreateMissionConversationRequest(project, Guid.NewGuid(), launch);
-        var created = await client.PostAsJsonAsync("/mission-conversations", create, ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
+        var created = await host.SendCommandAsync(ConversationMessageNames.CreateMissionConversation, create, ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
         Assert.Equal(HttpStatusCode.Created, created.StatusCode);
         var value = (await created.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateMissionConversationResponse))!;
         Assert.Equal(0, value.AcceptedSequence);
@@ -221,16 +230,15 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var other = await client.GetFromJsonAsync($"/mission-conversations/{Guid.NewGuid()}", ConversationContractsJsonContext.Default.ListMissionConversationsResponse);
         Assert.Empty(other!.Conversations);
         var turn = new SubmitMissionTurnRequest(value.ConversationId, Guid.NewGuid(), "hello");
-        var submitted = await client.PostAsJsonAsync($"/mission-conversations/{value.ConversationId}/turns", turn, ConversationContractsJsonContext.Default.SubmitMissionTurnRequest);
+        var submitted = await host.SendCommandAsync(ConversationMessageNames.SubmitMissionTurn, turn, ConversationContractsJsonContext.Default.SubmitMissionTurnRequest);
         Assert.Equal(HttpStatusCode.Accepted, submitted.StatusCode);
         var accepted = (await submitted.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.SubmitMissionTurnResponse))!;
         Assert.NotEqual(turn.CommandId, accepted.TurnId); // Host allocates durable turn identity.
-        var duplicateSubmit = await client.PostAsJsonAsync($"/mission-conversations/{value.ConversationId}/turns", turn,
-            ConversationContractsJsonContext.Default.SubmitMissionTurnRequest);
+        var duplicateSubmit = await host.SendCommandAsync(ConversationMessageNames.SubmitMissionTurn, turn, ConversationContractsJsonContext.Default.SubmitMissionTurnRequest);
         var duplicateAccepted = (await duplicateSubmit.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.SubmitMissionTurnResponse))!;
         Assert.Equal(accepted, duplicateAccepted);
         var retry = new RetryMissionTurnRequest(value.ConversationId, accepted.TurnId, Guid.NewGuid());
-        var blocked = await client.PostAsJsonAsync($"/mission-conversations/{value.ConversationId}/turns/retry", retry, ConversationContractsJsonContext.Default.RetryMissionTurnRequest);
+        var blocked = await host.SendCommandAsync(ConversationMessageNames.RetryMissionTurn, retry, ConversationContractsJsonContext.Default.RetryMissionTurnRequest);
         Assert.Equal(HttpStatusCode.Conflict, blocked.StatusCode);
 
         var grain = host.GetConversationGrain(TestMembers.Address(value.ConversationId));
@@ -240,8 +248,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         Assert.Equal(ConversationProgressOutcome.Appended,
             (await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(completed)))).Outcome);
 
-        var retried = await client.PostAsJsonAsync($"/mission-conversations/{value.ConversationId}/turns/retry", retry,
-            ConversationContractsJsonContext.Default.RetryMissionTurnRequest);
+        var retried = await host.SendCommandAsync(ConversationMessageNames.RetryMissionTurn, retry, ConversationContractsJsonContext.Default.RetryMissionTurnRequest);
         Assert.Equal(HttpStatusCode.Accepted, retried.StatusCode);
         var retryAccepted = (await retried.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.SubmitMissionTurnResponse))!;
         Assert.Equal(accepted.TurnId, retryAccepted.TurnId);
@@ -252,8 +259,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
             (await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(retryCompleted)))).Outcome);
         var beforeCancel = (await grain.ReadAfterAsync(0)).EventJson.Length;
         var cancel = new CancelMissionTurnRequest(value.ConversationId, accepted.TurnId, retryAccepted.TurnAttemptId, Guid.NewGuid());
-        var cancelled = await client.PostAsJsonAsync($"/mission-conversations/{value.ConversationId}/turns/cancel", cancel,
-            ConversationContractsJsonContext.Default.CancelMissionTurnRequest);
+        var cancelled = await host.SendCommandAsync(ConversationMessageNames.CancelMissionTurn, cancel, ConversationContractsJsonContext.Default.CancelMissionTurnRequest);
         Assert.Equal(HttpStatusCode.Accepted, cancelled.StatusCode);
         var cancelResult = (await cancelled.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CancelMissionTurnResponse))!;
         Assert.Equal(ConversationRunStatus.Completed, cancelResult.Status);
@@ -267,8 +273,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         using var client = CreateClient(host);
         var project = Guid.NewGuid();
         var request = NewMissionConversation(project, MissionHandsProfile.NoHands);
-        var created = await client.PostAsJsonAsync("/mission-conversations", request,
-            ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
+        var created = await host.SendCommandAsync(ConversationMessageNames.CreateMissionConversation, request, ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
         var value = (await created.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateMissionConversationResponse))!;
         await host.MissionConversationDirectory.RemoveAsync(TestMembers.Tenant, project, value.ConversationId, CancellationToken.None);
 
@@ -276,8 +281,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
             ConversationContractsJsonContext.Default.ListMissionConversationsResponse);
         Assert.Empty(missing!.Conversations);
 
-        var retried = await client.PostAsJsonAsync("/mission-conversations", request,
-            ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
+        var retried = await host.SendCommandAsync(ConversationMessageNames.CreateMissionConversation, request, ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
         Assert.Equal(HttpStatusCode.Created, retried.StatusCode);
         var repaired = await client.GetFromJsonAsync($"/mission-conversations/{project}",
             ConversationContractsJsonContext.Default.ListMissionConversationsResponse);
@@ -290,13 +294,11 @@ public class ConversationApiTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         using var client = CreateClient(host);
         var request = NewMissionConversation(Guid.NewGuid(), MissionHandsProfile.NoHands);
-        var first = await client.PostAsJsonAsync("/mission-conversations", request,
-            ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
+        var first = await host.SendCommandAsync(ConversationMessageNames.CreateMissionConversation, request, ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
         Assert.Equal(HttpStatusCode.Created, first.StatusCode);
 
         var substituted = request with { Launch = request.Launch with { Profile = MissionHandsProfile.ProjectWorkspace } };
-        var retry = await client.PostAsJsonAsync("/mission-conversations", substituted,
-            ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
+        var retry = await host.SendCommandAsync(ConversationMessageNames.CreateMissionConversation, substituted, ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
         Assert.Equal(HttpStatusCode.Conflict, retry.StatusCode);
     }
 
@@ -307,8 +309,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         using var client = CreateClient(host);
         var project = Guid.NewGuid();
         var request = NewMissionConversation(project, MissionHandsProfile.NoHands);
-        var first = await client.PostAsJsonAsync("/mission-conversations", request,
-            ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
+        var first = await host.SendCommandAsync(ConversationMessageNames.CreateMissionConversation, request, ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
         Assert.Equal(HttpStatusCode.Created, first.StatusCode);
         var created = (await first.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateMissionConversationResponse))!;
 
@@ -321,8 +322,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
                 "experts/Researcher/expert.md").Launch,
         };
         Assert.NotSame(request.Launch.Package!.ResolvedExperts, rebuilt.Launch.Package!.ResolvedExperts);
-        var idempotent = await client.PostAsJsonAsync("/mission-conversations", rebuilt,
-            ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
+        var idempotent = await host.SendCommandAsync(ConversationMessageNames.CreateMissionConversation, rebuilt, ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
         Assert.Equal(HttpStatusCode.Created, idempotent.StatusCode);
         var repeated = (await idempotent.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateMissionConversationResponse))!;
         Assert.Equal(created.ConversationId, repeated.ConversationId);
@@ -338,8 +338,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         Assert.Equal(request.Launch.DefinitionHash, repackaged.Launch.DefinitionHash);
         Assert.Equal(request.Launch.Profile, repackaged.Launch.Profile);
         Assert.NotEqual(request.Launch.Package.PackageHash, repackaged.Launch.Package!.PackageHash);
-        var conflict = await client.PostAsJsonAsync("/mission-conversations", repackaged,
-            ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
+        var conflict = await host.SendCommandAsync(ConversationMessageNames.CreateMissionConversation, repackaged, ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
         Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
 
         var listed = await client.GetFromJsonAsync($"/mission-conversations/{project}",
@@ -358,11 +357,11 @@ public class ConversationApiTests(AzuriteFixture fixture)
             1, launch.DefinitionHash, launch, "evaluate this");
 
         var mismatched = request with { DefinitionHash = Hash("different") };
-        var refused = await client.PostAsJsonAsync("/evaluations", mismatched, ConversationContractsJsonContext.Default.StartEvaluationRequest);
+        var refused = await host.SendCommandAsync(ConversationMessageNames.StartEvaluation, mismatched, ConversationContractsJsonContext.Default.StartEvaluationRequest);
         Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
         Assert.Empty(host.Dispatcher.Sent);
 
-        var started = await client.PostAsJsonAsync("/evaluations", request, ConversationContractsJsonContext.Default.StartEvaluationRequest);
+        var started = await host.SendCommandAsync(ConversationMessageNames.StartEvaluation, request, ConversationContractsJsonContext.Default.StartEvaluationRequest);
         Assert.Equal(HttpStatusCode.Accepted, started.StatusCode);
         var pending = (await started.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartEvaluationResponse))!.Projection;
         Assert.False(pending.IsTerminal);
@@ -424,8 +423,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var capabilities = new[] { new ConversationCapabilityDeclaration("read_file", "Reads a file", schemaDoc.RootElement) };
         var startRequest = new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", capabilities);
 
-        var startResponse = await client.PostAsJsonAsync(
-            "/conversations", startRequest, ConversationContractsJsonContext.Default.StartConversationRequest);
+        var startResponse = await host.SendCommandAsync(ConversationMessageNames.StartConversation, startRequest, ConversationContractsJsonContext.Default.StartConversationRequest);
         var startBody = await startResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartConversationResponse);
 
         // Terminate the first run — Task 6 adds no completion route, so this goes straight through
@@ -440,13 +438,9 @@ public class ConversationApiTests(AzuriteFixture fixture)
         Assert.Equal(ConversationProgressOutcome.Appended, completeAcceptance.Outcome);
 
         var followupRequest = new SubmitConversationCommandRequest(startBody.ConversationId, Guid.NewGuid(), "follow-up text");
-        var followupResponse = await client.PostAsJsonAsync(
-            $"/conversations/{startBody.ConversationId}/commands", followupRequest,
-            ConversationContractsJsonContext.Default.SubmitConversationCommandRequest);
+        var followupResponse = await host.SendCommandAsync(ConversationMessageNames.SubmitConversationCommand, followupRequest, ConversationContractsJsonContext.Default.SubmitConversationCommandRequest);
 
         Assert.Equal(HttpStatusCode.Accepted, followupResponse.StatusCode);
-        Assert.Contains($"/conversations/{startBody.ConversationId}", followupResponse.Headers.Location?.ToString() ?? "");
-        Assert.Equal(TimeSpan.FromSeconds(1), followupResponse.Headers.RetryAfter?.Delta);
         var followupBody = await followupResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.SubmitConversationCommandResponse);
         Assert.NotNull(followupBody);
         Assert.NotEqual(startBody.RunId, followupBody!.RunId);
@@ -468,8 +462,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         using var client = CreateClient(host);
 
         var startRequest = new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []);
-        var startResponse = await client.PostAsJsonAsync(
-            "/conversations", startRequest, ConversationContractsJsonContext.Default.StartConversationRequest);
+        var startResponse = await host.SendCommandAsync(ConversationMessageNames.StartConversation, startRequest, ConversationContractsJsonContext.Default.StartConversationRequest);
         var startBody = await startResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartConversationResponse);
 
         var address = TestMembers.Address(startBody!.ConversationId);
@@ -486,20 +479,14 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var commandId = Guid.NewGuid();
         var toolResultRequest = new SubmitToolResultRequest(startBody.ConversationId, commandId, toolRequestId, "file contents", false);
 
-        var firstResponse = await client.PostAsJsonAsync(
-            $"/conversations/{startBody.ConversationId}/tool-results", toolResultRequest,
-            ConversationContractsJsonContext.Default.SubmitToolResultRequest);
+        var firstResponse = await host.SendCommandAsync(ConversationMessageNames.SubmitToolResult, toolResultRequest, ConversationContractsJsonContext.Default.SubmitToolResultRequest);
         Assert.Equal(HttpStatusCode.Accepted, firstResponse.StatusCode);
-        Assert.Contains($"/conversations/{startBody.ConversationId}", firstResponse.Headers.Location?.ToString() ?? "");
-        Assert.Equal(TimeSpan.FromSeconds(1), firstResponse.Headers.RetryAfter?.Delta);
         var firstBody = await firstResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.SubmitToolResultResponse);
         Assert.NotNull(firstBody);
         Assert.Equal(ConversationRunStatus.WaitingForTool, firstBody!.Status);
 
         // Exact duplicate retry: original acceptance, no new event/dispatch.
-        var duplicateResponse = await client.PostAsJsonAsync(
-            $"/conversations/{startBody.ConversationId}/tool-results", toolResultRequest,
-            ConversationContractsJsonContext.Default.SubmitToolResultRequest);
+        var duplicateResponse = await host.SendCommandAsync(ConversationMessageNames.SubmitToolResult, toolResultRequest, ConversationContractsJsonContext.Default.SubmitToolResultRequest);
         Assert.Equal(HttpStatusCode.Accepted, duplicateResponse.StatusCode);
         var duplicateBody = await duplicateResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.SubmitToolResultResponse);
         Assert.Equal(firstBody.AcceptedSequence, duplicateBody!.AcceptedSequence);
@@ -512,9 +499,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
 
         // Same CommandId, different content: 409, no state advance.
         var mismatchRequest = new SubmitToolResultRequest(startBody.ConversationId, commandId, toolRequestId, "different content", false);
-        var mismatchResponse = await client.PostAsJsonAsync(
-            $"/conversations/{startBody.ConversationId}/tool-results", mismatchRequest,
-            ConversationContractsJsonContext.Default.SubmitToolResultRequest);
+        var mismatchResponse = await host.SendCommandAsync(ConversationMessageNames.SubmitToolResult, mismatchRequest, ConversationContractsJsonContext.Default.SubmitToolResultRequest);
         Assert.Equal(HttpStatusCode.Conflict, mismatchResponse.StatusCode);
 
         var eventsAfterMismatch = await grain.ReadAfterAsync(0);
@@ -529,30 +514,25 @@ public class ConversationApiTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         using var client = CreateClient(host);
 
-        // 400: malformed JSON body.
-        var malformedResponse = await client.PostAsync(
-            "/conversations", new StringContent("{not valid json", Encoding.UTF8, "application/json"));
-        Assert.Equal(HttpStatusCode.BadRequest, malformedResponse.StatusCode);
+        // 400: malformed JSON body — the edge gets a 400 reply and the message is dead-lettered.
+        var (malformed, malformedReply) = await new InMemoryIngress(host).SendRawAsync(InMemoryIngress.Message(
+            BinaryData.FromString("{not valid json"), ConversationMessageNames.StartConversation, TestMembers.Owner));
+        Assert.Equal(ConversationIngressOutcome.DeadLettered, malformed.Outcome);
+        Assert.Equal(400, malformedReply!.Status);
 
         // 400: empty required field.
-        var emptyFieldResponse = await client.PostAsJsonAsync(
-            "/conversations", new StartConversationRequest(Guid.Empty, "Janus", "goal", []),
-            ConversationContractsJsonContext.Default.StartConversationRequest);
+        var emptyFieldResponse = await host.SendCommandAsync(ConversationMessageNames.StartConversation, new StartConversationRequest(Guid.Empty, "Janus", "goal", []), ConversationContractsJsonContext.Default.StartConversationRequest);
         Assert.Equal(HttpStatusCode.BadRequest, emptyFieldResponse.StatusCode);
 
         // 400: unsupported mission.
-        var wrongMissionResponse = await client.PostAsJsonAsync(
-            "/conversations", new StartConversationRequest(Guid.NewGuid(), "NotJanus", "goal", []),
-            ConversationContractsJsonContext.Default.StartConversationRequest);
+        var wrongMissionResponse = await host.SendCommandAsync(ConversationMessageNames.StartConversation, new StartConversationRequest(Guid.NewGuid(), "NotJanus", "goal", []), ConversationContractsJsonContext.Default.StartConversationRequest);
         Assert.Equal(HttpStatusCode.BadRequest, wrongMissionResponse.StatusCode);
 
         // 400: invalid route GUID.
         var badRouteResponse = await client.GetAsync("/conversations/not-a-guid");
         Assert.Equal(HttpStatusCode.BadRequest, badRouteResponse.StatusCode);
 
-        var validStartResponse = await client.PostAsJsonAsync(
-            "/conversations", new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []),
-            ConversationContractsJsonContext.Default.StartConversationRequest);
+        var validStartResponse = await host.SendCommandAsync(ConversationMessageNames.StartConversation, new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), ConversationContractsJsonContext.Default.StartConversationRequest);
         var validStartBody = await validStartResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartConversationResponse);
 
         // 400: negative / non-numeric `after`.
@@ -565,39 +545,18 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var unknownId = Guid.NewGuid();
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync($"/conversations/{unknownId}")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync($"/conversations/{unknownId}/events")).StatusCode);
-        var unknownFollowupResponse = await client.PostAsJsonAsync(
-            $"/conversations/{unknownId}/commands", new SubmitConversationCommandRequest(unknownId, Guid.NewGuid(), "text"),
-            ConversationContractsJsonContext.Default.SubmitConversationCommandRequest);
+        var unknownFollowupResponse = await host.SendCommandAsync(ConversationMessageNames.SubmitConversationCommand, new SubmitConversationCommandRequest(unknownId, Guid.NewGuid(), "text"), ConversationContractsJsonContext.Default.SubmitConversationCommandRequest);
         Assert.Equal(HttpStatusCode.NotFound, unknownFollowupResponse.StatusCode);
-        var unknownToolResultResponse = await client.PostAsJsonAsync(
-            $"/conversations/{unknownId}/tool-results", new SubmitToolResultRequest(unknownId, Guid.NewGuid(), Guid.NewGuid(), "content", false),
-            ConversationContractsJsonContext.Default.SubmitToolResultRequest);
+        var unknownToolResultResponse = await host.SendCommandAsync(ConversationMessageNames.SubmitToolResult, new SubmitToolResultRequest(unknownId, Guid.NewGuid(), Guid.NewGuid(), "content", false), ConversationContractsJsonContext.Default.SubmitToolResultRequest);
         Assert.Equal(HttpStatusCode.NotFound, unknownToolResultResponse.StatusCode);
 
-        // 400: route conversationId and request body ConversationId disagree.
-        var mismatchedBodyResponse = await client.PostAsJsonAsync(
-            $"/conversations/{validStartBody.ConversationId}/commands",
-            new SubmitConversationCommandRequest(Guid.NewGuid(), Guid.NewGuid(), "text"),
-            ConversationContractsJsonContext.Default.SubmitConversationCommandRequest);
-        Assert.Equal(HttpStatusCode.BadRequest, mismatchedBodyResponse.StatusCode);
-        var mismatchedToolResultBodyResponse = await client.PostAsJsonAsync(
-            $"/conversations/{validStartBody.ConversationId}/tool-results",
-            new SubmitToolResultRequest(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "content", false),
-            ConversationContractsJsonContext.Default.SubmitToolResultRequest);
-        Assert.Equal(HttpStatusCode.BadRequest, mismatchedToolResultBodyResponse.StatusCode);
-
         // 409: an active run already exists (follow-up while the first run is still Queued).
-        var activeFollowupResponse = await client.PostAsJsonAsync(
-            $"/conversations/{validStartBody.ConversationId}/commands",
-            new SubmitConversationCommandRequest(validStartBody.ConversationId, Guid.NewGuid(), "text"),
-            ConversationContractsJsonContext.Default.SubmitConversationCommandRequest);
+        var activeFollowupResponse = await host.SendCommandAsync(ConversationMessageNames.SubmitConversationCommand, new SubmitConversationCommandRequest(validStartBody.ConversationId, Guid.NewGuid(), "text"), ConversationContractsJsonContext.Default.SubmitConversationCommandRequest);
         Assert.Equal(HttpStatusCode.Conflict, activeFollowupResponse.StatusCode);
 
         // 400: over-limit start-command / tool-result payloads (Invalid outcome), no state advance.
         var oversizedGoal = new string('x', 40_000);
-        var oversizedStartResponse = await client.PostAsJsonAsync(
-            "/conversations", new StartConversationRequest(Guid.NewGuid(), "Janus", oversizedGoal, []),
-            ConversationContractsJsonContext.Default.StartConversationRequest);
+        var oversizedStartResponse = await host.SendCommandAsync(ConversationMessageNames.StartConversation, new StartConversationRequest(Guid.NewGuid(), "Janus", oversizedGoal, []), ConversationContractsJsonContext.Default.StartConversationRequest);
         Assert.Equal(HttpStatusCode.BadRequest, oversizedStartResponse.StatusCode);
 
         var oversizedToolRequestId = Guid.NewGuid();
@@ -612,10 +571,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var eventsBeforeOversizedToolResult = await validGrain.ReadAfterAsync(0);
 
         var oversizedContent = new string('y', 60_000);
-        var oversizedToolResultResponse = await client.PostAsJsonAsync(
-            $"/conversations/{validStartBody.ConversationId}/tool-results",
-            new SubmitToolResultRequest(validStartBody.ConversationId, Guid.NewGuid(), oversizedToolRequestId, oversizedContent, false),
-            ConversationContractsJsonContext.Default.SubmitToolResultRequest);
+        var oversizedToolResultResponse = await host.SendCommandAsync(ConversationMessageNames.SubmitToolResult, new SubmitToolResultRequest(validStartBody.ConversationId, Guid.NewGuid(), oversizedToolRequestId, oversizedContent, false), ConversationContractsJsonContext.Default.SubmitToolResultRequest);
         Assert.Equal(HttpStatusCode.BadRequest, oversizedToolResultResponse.StatusCode);
 
         var eventsAfterOversizedToolResult = await validGrain.ReadAfterAsync(0);
@@ -724,9 +680,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         using var client = CreateClient(host);
 
-        var startResponse = await client.PostAsJsonAsync(
-            "/conversations", new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []),
-            ConversationContractsJsonContext.Default.StartConversationRequest);
+        var startResponse = await host.SendCommandAsync(ConversationMessageNames.StartConversation, new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), ConversationContractsJsonContext.Default.StartConversationRequest);
         var startBody = await startResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartConversationResponse);
         var address = TestMembers.Address(startBody!.ConversationId);
 
@@ -788,9 +742,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
 
         using var client = CreateClient(host);
 
-        var startResponse = await client.PostAsJsonAsync(
-            "/conversations", new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []),
-            ConversationContractsJsonContext.Default.StartConversationRequest);
+        var startResponse = await host.SendCommandAsync(ConversationMessageNames.StartConversation, new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), ConversationContractsJsonContext.Default.StartConversationRequest);
         var startBody = await startResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartConversationResponse);
         capturedAddress = TestMembers.Address(startBody!.ConversationId);
         runId = startBody.RunId;

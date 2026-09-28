@@ -71,3 +71,24 @@ public sealed class InMemoryIngress(ConversationHostInstance host)
     public static T Body<T>(ConversationReply reply, JsonTypeInfo<T> type) =>
         JsonSerializer.Deserialize(reply.BodyJson ?? throw new InvalidOperationException($"Reply {reply.Status} has no body: {reply.Error}"), type)!;
 }
+
+/// <summary>
+/// Commands as the edge sees them: sent through the real <see cref="ConversationIngressHandler"/>
+/// and rendered the way ForgeAPI renders the reply (the Host has no HTTP command routes), so a
+/// test keeps asserting a status code and a typed body.
+/// </summary>
+public static class CommandBus
+{
+    public static async Task<HttpResponseMessage> SendCommandAsync<T>(
+        this ConversationHostInstance host, string messageName, T body, JsonTypeInfo<T> type, Guid? member = null) =>
+        AsHttp(await new InMemoryIngress(host).SendAsync(messageName, body, type, member));
+
+    public static HttpResponseMessage AsHttp(ConversationReply reply)
+    {
+        var json = reply.BodyJson ?? JsonSerializer.Serialize(reply.Error!, ConversationContractsJsonContext.Default.ConversationApiError);
+        return new HttpResponseMessage((System.Net.HttpStatusCode)reply.Status)
+        {
+            Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json"),
+        };
+    }
+}

@@ -82,11 +82,6 @@ public class OwnerScopingTests(AzuriteFixture fixture)
         await AssertNotFoundAsync(bus, ConversationMessageNames.RecoverMissionHandsInFlight,
             new RecoverMissionHandsInFlightRequest(owned.MissionConversation, owned.Attachment, owned.Session), Json.RecoverMissionHandsInFlightRequest);
 
-        // The same holds on the remaining HTTP command routes.
-        var httpTurn = await other.PostAsJsonAsync($"/mission-conversations/{owned.MissionConversation}/turns",
-            new SubmitMissionTurnRequest(owned.MissionConversation, Guid.NewGuid(), "hi"), Json.SubmitMissionTurnRequest);
-        Assert.Equal(HttpStatusCode.NotFound, httpTurn.StatusCode);
-
         Assert.Equal(owned.DispatchedBefore, host.Dispatcher.Sent.Count); // Nothing the second member sent reached mission-command.
     }
 
@@ -125,13 +120,11 @@ public class OwnerScopingTests(AzuriteFixture fixture)
 
         foreach (var client in new[] { anonymous, malformed })
         {
-            var start = await client.PostAsJsonAsync("/conversations",
-                new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), Json.StartConversationRequest);
-            Assert.Equal(HttpStatusCode.BadRequest, start.StatusCode);
-            Assert.Equal("memberRequired", (await start.Content.ReadFromJsonAsync(Json.ConversationApiError))!.Code);
-
+            // Commands without a member are covered on the bus (ConversationIngressTests); every
+            // remaining HTTP route is a query.
             var read = await client.GetAsync($"/conversations/{Guid.NewGuid()}");
             Assert.Equal(HttpStatusCode.BadRequest, read.StatusCode);
+            Assert.Equal("memberRequired", (await read.Content.ReadFromJsonAsync(Json.ConversationApiError))!.Code);
         }
 
         Assert.Empty(host.Dispatcher.Sent);

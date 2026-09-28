@@ -37,6 +37,32 @@ public static class ConversationMessageNames
     ];
 }
 
+/// <summary>
+/// The query messages a trusted edge serves as <c>POST /api/{MessageName}</c> (Phase 52.1 Task 7).
+/// Unlike commands they do not travel over the bus: the edge reads them directly from the Host's
+/// HTTP read routes as the platform-resolved member. <see cref="StreamConversationEvents"/> is the
+/// event stream, carried by <see cref="ReadConversationEventsRequest"/> and answered as SSE.
+/// </summary>
+public static class ConversationQueryNames
+{
+    public const string GetConversation = nameof(GetConversation);
+    public const string ListMissionConversations = nameof(ListMissionConversations);
+    public const string GetEvaluation = nameof(GetEvaluation);
+    public const string GetMissionHandsWork = nameof(GetMissionHandsWork);
+    public const string ListProjectRuns = nameof(ListProjectRuns);
+    public const string GetProjectRun = nameof(GetProjectRun);
+    public const string ListProjectRunEvents = nameof(ListProjectRunEvents);
+    public const string GetProjectCommand = nameof(GetProjectCommand);
+    public const string StreamConversationEvents = nameof(StreamConversationEvents);
+
+    /// <summary>Every query message name, in declaration order.</summary>
+    public static IReadOnlyList<string> All { get; } =
+    [
+        GetConversation, ListMissionConversations, GetEvaluation, GetMissionHandsWork, ListProjectRuns,
+        GetProjectRun, ListProjectRunEvents, GetProjectCommand, StreamConversationEvents,
+    ];
+}
+
 /// <summary>Application-property names on a <c>conversation-ingress</c> message. Only the trusted
 /// edge sets <see cref="MemberId"/>, after resolving the caller's platform key.</summary>
 public static class ConversationBusProperties

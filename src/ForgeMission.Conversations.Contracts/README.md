@@ -21,6 +21,7 @@ Durable conversation facts need stable identities and shapes without coupling ev
 - Versioned conversation commands, event/snapshot/projection records, JSON source generation, and deterministic IDs.
 - Additive generic mission-hands launch, attachment, request, and typed-result records. They contain no Project root, credential, Bob handle, or Worker transcript.
 - The additive immutable durable-package and generic Mission Hands vocabulary; package content has no provider or credential fields.
+- The Phase 52.1 command-bus vocabulary: `ConversationMessageNames` (the 17 commands), `ConversationBusProperties`, `ConversationMemberHeader`, `ConversationReply`, and `ConversationCommand.MemberId` (the owner forge-runner settles to).
 - Additive Mission Conversation turn and hidden Evaluation messages. They carry immutable package values and IDs only; no Project path, attachment, capability authority, credential, or local root crosses this vocabulary.
 
 ## Does not own
@@ -46,8 +47,8 @@ For transport, storage, execution, or caller-policy behavior, compose with the H
 flowchart LR
   Caller[Application / adapter] -->|typed command or query| Contracts
   Contracts -->|shared messages| Host[Conversation Host]
-  Host -->|mission-command| Worker[Conversation Worker]
-  Worker -->|conversation-progress| Host
+  Host -->|mission-command| Runner[forge-runner]
+  Runner -->|conversation-progress| Host
 ```
 
 ## Important flows and constraints

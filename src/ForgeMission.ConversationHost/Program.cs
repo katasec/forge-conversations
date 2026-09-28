@@ -5,6 +5,7 @@ using Azure.Storage.Blobs;
 using ForgeMission.ConversationHost.Api;
 using ForgeMission.ConversationHost.Grains;
 using ForgeMission.ConversationHost.Messaging;
+using ForgeMission.ConversationHost.Messaging.Ingress;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
 using Orleans.Configuration;
@@ -57,6 +58,11 @@ builder.Services.AddHostedService<ConversationProgressDeadLetterConsumer>();
 
 builder.Services.AddSingleton<IConversationEventNotifier, ConversationEventHub>();
 builder.Services.AddSingleton<ConversationSseWriter>();
+
+// Phase 52.1: the 17 commands share one reply builder across HTTP and conversation-ingress.
+// Ingress is registered only when the edge-facing namespace is configured.
+builder.Services.AddSingleton<ConversationCommandMessages>();
+builder.AddConversationIngress();
 
 builder.UseOrleans(siloBuilder =>
 {

@@ -15,7 +15,7 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
     public async Task CreateStartAndReadHistory_UsesTypedContractsAndExactEvents()
     {
         await using var host = await fixture.StartHostAsync();
-        using var client = new HttpClient { BaseAddress = host.BaseAddress };
+        using var client = TestMembers.Client(host);
         var projectId = Guid.NewGuid();
         var create = new CreateProjectMissionContainerRequest(projectId,
             ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "Ship the feature");
@@ -64,7 +64,7 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
     public async Task StartRejectsUnknownMissionWithTypedErrorWithoutAppending()
     {
         await using var host = await fixture.StartHostAsync();
-        using var client = new HttpClient { BaseAddress = host.BaseAddress };
+        using var client = TestMembers.Client(host);
         var projectId = Guid.NewGuid();
         var create = new CreateProjectMissionContainerRequest(projectId,
             ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "Goal");
@@ -78,21 +78,21 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         var error = await response.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.ConversationApiError);
         Assert.Equal("unknownMission", error!.Code);
-        Assert.Empty((await host.GetConversationGrain(new ConversationAddress("dev", container.ContainerId)).ReadAfterAsync(0)).EventJson);
+        Assert.Empty((await host.GetConversationGrain(TestMembers.Address(container.ContainerId)).ReadAfterAsync(0)).EventJson);
     }
 
     [Fact]
     public async Task HistoryAdvance_IsBoundedAndResumesAcrossCalls()
     {
         await using var host = await fixture.StartHostAsync();
-        using var client = new HttpClient { BaseAddress = host.BaseAddress };
+        using var client = TestMembers.Client(host);
         var projectId = Guid.NewGuid();
         var create = new CreateProjectMissionContainerRequest(projectId,
             ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "Goal");
         var createResponse = await client.PostAsJsonAsync("/conversations/project-mission", create,
             ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
         var container = await createResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateProjectMissionContainerResponse);
-        var address = new ConversationAddress("dev", container!.ContainerId);
+        var address = TestMembers.Address(container!.ContainerId);
         var grain = host.GetConversationGrain(address);
 
         for (var i = 0; i < 11; i++)
@@ -126,12 +126,12 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var projectId = Guid.NewGuid();
         var outcome = await ForgeMission.ConversationHost.Api.ConversationApiEndpoints.HandleCreateProjectMissionContainerAsync(
-            new CreateProjectMissionContainerRequest(projectId, Guid.NewGuid(), "Goal"), host.GrainFactory);
+            TestMembers.Owner, new CreateProjectMissionContainerRequest(projectId, Guid.NewGuid(), "Goal"), host.GrainFactory);
 
         Assert.Equal(ConversationCommandOutcome.Invalid, outcome.Outcome);
         var expectedContainer = ConversationDeterministicIds.Conversation(
             ConversationDeterministicIds.ProjectMissionContainerCreate(projectId));
-        Assert.Empty((await host.GetConversationGrain(new ConversationAddress("dev", expectedContainer)).ReadAfterAsync(0)).EventJson);
+        Assert.Empty((await host.GetConversationGrain(TestMembers.Address(expectedContainer)).ReadAfterAsync(0)).EventJson);
     }
 
     [Fact]
@@ -140,7 +140,7 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var projectId = Guid.NewGuid();
         var createCommand = ConversationDeterministicIds.ProjectMissionContainerCreate(projectId);
-        var address = new ConversationAddress("dev", ConversationDeterministicIds.Conversation(createCommand));
+        var address = TestMembers.Address(ConversationDeterministicIds.Conversation(createCommand));
         var grain = host.GetConversationGrain(address);
         await grain.AcceptProjectMissionContainerCreateAsync(
             new ConversationProjectMissionCreateInput(createCommand, projectId, "Goal"));
@@ -156,7 +156,7 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
     public async Task StorageFailureOnProjectStartReturnsTypedServiceUnavailable()
     {
         await using var host = await fixture.StartHostAsync(_ => new UnavailableEventStore());
-        using var client = new HttpClient { BaseAddress = host.BaseAddress };
+        using var client = TestMembers.Client(host);
         var projectId = Guid.NewGuid();
         var create = new CreateProjectMissionContainerRequest(projectId,
             ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "Goal");

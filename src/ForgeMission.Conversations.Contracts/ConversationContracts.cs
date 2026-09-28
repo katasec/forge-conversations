@@ -210,6 +210,9 @@ public sealed record ConversationSnapshot(
 /// <param name="ProjectGoal">The pinned Project goal for an active Project Mission child run.
 /// Historic Project Control bodies may carry it for deserialization; active generic MissionRun
 /// commands carrying it are rejected.</param>
+/// <param name="MemberId">The platform member that owns the conversation (Phase 52.1). Set by the
+/// Host from the conversation's owner; forge-runner settles each command's run segment to it. Null
+/// only on historic bodies, which the runner logs as unsettled.</param>
 public sealed record ConversationCommand(
     Guid CommandId,
     Guid ConversationId,
@@ -223,7 +226,8 @@ public sealed record ConversationCommand(
     DurableMissionLaunch? Launch = null,
     string? OpaqueContinuation = null,
     string? ProviderToolCallId = null,
-    Guid? TurnId = null);
+    Guid? TurnId = null,
+    Guid? MemberId = null);
 
 /// <summary>
 /// Progress queue body sent from the Worker to the Conversation service over the

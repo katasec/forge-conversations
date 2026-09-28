@@ -19,7 +19,7 @@ namespace ForgeMission.ConversationHost.Tests;
 [Collection("Azurite")]
 public class ConversationApiTests(AzuriteFixture fixture)
 {
-    private static HttpClient CreateClient(ConversationHostInstance host) => new() { BaseAddress = host.BaseAddress };
+    private static HttpClient CreateClient(ConversationHostInstance host) => TestMembers.Client(host);
 
     private static string SerializeProgress(ConversationProgress progress)
         => JsonSerializer.Serialize(progress, ConversationContractsJsonContext.Default.ConversationProgress);
@@ -69,7 +69,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         Assert.Equal(body.AcceptedSequence, retryBody.AcceptedSequence);
         Assert.Equal(body.Status, retryBody.Status);
 
-        var grain = host.GetConversationGrain(new ConversationAddress("dev", body.ConversationId));
+        var grain = host.GetConversationGrain(TestMembers.Address(body.ConversationId));
         Assert.Equal(2, (await grain.ReadAfterAsync(0)).EventJson.Length);
     }
 
@@ -165,7 +165,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var dispatch = Assert.Single(host.Dispatcher.Sent).Command;
         Assert.Equal("Durable", dispatch.MissionRef);
         Assert.Equal(package.PackageHash, dispatch.Launch!.Package!.PackageHash);
-        var grain = host.GetConversationGrain(new ConversationAddress("dev", container.ContainerId));
+        var grain = host.GetConversationGrain(TestMembers.Address(container.ContainerId));
         var receipt = await grain.ReadProjectCommandAsync(commandId);
         Assert.Null(receipt.ErrorCode);
         Assert.NotNull(receipt.PayloadJson);
@@ -233,7 +233,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var blocked = await client.PostAsJsonAsync($"/mission-conversations/{value.ConversationId}/turns/retry", retry, ConversationContractsJsonContext.Default.RetryMissionTurnRequest);
         Assert.Equal(HttpStatusCode.Conflict, blocked.StatusCode);
 
-        var grain = host.GetConversationGrain(new ConversationAddress("dev", value.ConversationId));
+        var grain = host.GetConversationGrain(TestMembers.Address(value.ConversationId));
         var completed = new ConversationProgress(Guid.NewGuid(), value.ConversationId, accepted.TurnAttemptId,
             ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, null, null, null, null, null,
             ConversationRunStatus.Completed, DateTimeOffset.UtcNow);
@@ -270,7 +270,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var created = await client.PostAsJsonAsync("/mission-conversations", request,
             ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
         var value = (await created.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateMissionConversationResponse))!;
-        await host.MissionConversationDirectory.RemoveAsync("dev", project, value.ConversationId, CancellationToken.None);
+        await host.MissionConversationDirectory.RemoveAsync(TestMembers.Tenant, project, value.ConversationId, CancellationToken.None);
 
         var missing = await client.GetFromJsonAsync($"/mission-conversations/{project}",
             ConversationContractsJsonContext.Default.ListMissionConversationsResponse);
@@ -374,7 +374,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
             ConversationContractsJsonContext.Default.ListMissionConversationsResponse);
         Assert.Empty(listed!.Conversations);
 
-        var grain = host.GetConversationGrain(new ConversationAddress("dev", pending.ConversationId));
+        var grain = host.GetConversationGrain(TestMembers.Address(pending.ConversationId));
         var output = new ConversationProgress(Guid.NewGuid(), pending.ConversationId, pending.TurnAttemptId,
             ConversationEventKind.ParticipantMessage, ConversationParticipant.Implementer, null, "observed answer", null,
             null, null, null, null, null, DateTimeOffset.UtcNow);
@@ -430,7 +430,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
 
         // Terminate the first run — Task 6 adds no completion route, so this goes straight through
         // the grain, exactly as a real Worker-reported RunStatus(Completed) fact would arrive.
-        var address = new ConversationAddress("dev", startBody!.ConversationId);
+        var address = TestMembers.Address(startBody!.ConversationId);
         var grain = host.GetConversationGrain(address);
         var completed = new ConversationProgress(
             Guid.NewGuid(), address.ConversationId, startBody.RunId, ConversationEventKind.RunStatus,
@@ -472,7 +472,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
             "/conversations", startRequest, ConversationContractsJsonContext.Default.StartConversationRequest);
         var startBody = await startResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartConversationResponse);
 
-        var address = new ConversationAddress("dev", startBody!.ConversationId);
+        var address = TestMembers.Address(startBody!.ConversationId);
         var grain = host.GetConversationGrain(address);
 
         var toolRequestId = Guid.NewGuid();
@@ -607,7 +607,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
             ConversationParticipant.Implementer, 1, null, null, null,
             new ConversationToolRequest(oversizedToolRequestId, "read_file", oversizedArgsDoc.RootElement), null, null, null,
             DateTimeOffset.UtcNow);
-        var validGrain = host.GetConversationGrain(new ConversationAddress("dev", validStartBody.ConversationId));
+        var validGrain = host.GetConversationGrain(TestMembers.Address(validStartBody.ConversationId));
         await validGrain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(toolRequestedForOversized)));
         var eventsBeforeOversizedToolResult = await validGrain.ReadAfterAsync(0);
 
@@ -631,14 +631,14 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var grainFactory = host.GrainFactory;
 
         var startRequest = new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []);
-        var startResult = await ConversationApiEndpoints.HandleStartConversationAsync(startRequest, grainFactory);
+        var startResult = await ConversationApiEndpoints.HandleStartConversationAsync(TestMembers.Owner, startRequest, grainFactory);
         Assert.Equal(ConversationCommandOutcome.Accepted, startResult.Outcome);
         var conversationId = startResult.Acceptance!.ConversationId;
         var runId = startResult.Acceptance.RunId;
 
         // Terminate the run directly, then submit a follow-up purely through the message handler —
         // no HttpContext, no route, no header anywhere in this call.
-        var grain = host.GetConversationGrain(new ConversationAddress("dev", conversationId));
+        var grain = host.GetConversationGrain(TestMembers.Address(conversationId));
         var completed = new ConversationProgress(
             Guid.NewGuid(), conversationId, runId, ConversationEventKind.RunStatus,
             ConversationParticipant.Forge, null, null, null, null, null, null, null,
@@ -646,12 +646,12 @@ public class ConversationApiTests(AzuriteFixture fixture)
         await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(completed)));
 
         var followupRequest = new SubmitConversationCommandRequest(conversationId, Guid.NewGuid(), "message-only follow-up");
-        var followupResult = await ConversationApiEndpoints.HandleSubmitCommandAsync(followupRequest, grainFactory);
+        var followupResult = await ConversationApiEndpoints.HandleSubmitCommandAsync(TestMembers.Owner, followupRequest, grainFactory);
         Assert.Equal(ConversationCommandOutcome.Accepted, followupResult.Outcome);
 
         // Not-found is expressed the same typed way for a message-level caller as for HTTP.
         var unknownResult = await ConversationApiEndpoints.HandleSubmitCommandAsync(
-            new SubmitConversationCommandRequest(Guid.NewGuid(), Guid.NewGuid(), "text"), grainFactory);
+            TestMembers.Owner, new SubmitConversationCommandRequest(Guid.NewGuid(), Guid.NewGuid(), "text"), grainFactory);
         Assert.Equal(ConversationCommandOutcome.NotFound, unknownResult.Outcome);
     }
 
@@ -662,21 +662,21 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var grainFactory = host.GrainFactory;
 
         var startResult = await ConversationApiEndpoints.HandleStartConversationAsync(
-            new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), grainFactory);
+            TestMembers.Owner, new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), grainFactory);
         var conversationId = startResult.Acceptance!.ConversationId;
 
-        var found = await ConversationApiEndpoints.HandleGetConversationAsync(new GetConversationRequest(conversationId), grainFactory);
+        var found = await ConversationApiEndpoints.HandleGetConversationAsync(TestMembers.Owner, new GetConversationRequest(conversationId), grainFactory);
         Assert.Equal(ConversationQueryOutcome.Found, found.Outcome);
         Assert.NotNull(found.Response);
         Assert.Equal("Janus", found.Response!.Snapshot.MissionRef);
         Assert.Equal(conversationId, found.Response.Snapshot.ConversationId);
 
-        var notFound = await ConversationApiEndpoints.HandleGetConversationAsync(new GetConversationRequest(Guid.NewGuid()), grainFactory);
+        var notFound = await ConversationApiEndpoints.HandleGetConversationAsync(TestMembers.Owner, new GetConversationRequest(Guid.NewGuid()), grainFactory);
         Assert.Equal(ConversationQueryOutcome.NotFound, notFound.Outcome);
         Assert.Null(notFound.Response);
         Assert.NotNull(notFound.Reason);
 
-        var invalid = await ConversationApiEndpoints.HandleGetConversationAsync(new GetConversationRequest(Guid.Empty), grainFactory);
+        var invalid = await ConversationApiEndpoints.HandleGetConversationAsync(TestMembers.Owner, new GetConversationRequest(Guid.Empty), grainFactory);
         Assert.Equal(ConversationQueryOutcome.Invalid, invalid.Outcome);
         Assert.Null(invalid.Response);
     }
@@ -688,11 +688,11 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var grainFactory = host.GrainFactory;
 
         var startResult = await ConversationApiEndpoints.HandleStartConversationAsync(
-            new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), grainFactory);
+            TestMembers.Owner, new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), grainFactory);
         var conversationId = startResult.Acceptance!.ConversationId;
 
         var found = await ConversationApiEndpoints.HandleReadConversationEventsAsync(
-            new ReadConversationEventsRequest(conversationId, 0), grainFactory);
+            TestMembers.Owner, new ReadConversationEventsRequest(conversationId, 0), grainFactory);
         Assert.Equal(ConversationQueryOutcome.Found, found.Outcome);
         Assert.NotNull(found.Events);
         Assert.Equal([1L, 2L], found.Events!.Select(e => e.Sequence));
@@ -701,17 +701,17 @@ public class ConversationApiTests(AzuriteFixture fixture)
 
         // The `after` cursor is honored by the real query, not simulated.
         var afterFirst = await ConversationApiEndpoints.HandleReadConversationEventsAsync(
-            new ReadConversationEventsRequest(conversationId, 1), grainFactory);
+            TestMembers.Owner, new ReadConversationEventsRequest(conversationId, 1), grainFactory);
         Assert.Equal(ConversationQueryOutcome.Found, afterFirst.Outcome);
         Assert.Equal([2L], afterFirst.Events!.Select(e => e.Sequence));
 
         var notFound = await ConversationApiEndpoints.HandleReadConversationEventsAsync(
-            new ReadConversationEventsRequest(Guid.NewGuid(), 0), grainFactory);
+            TestMembers.Owner, new ReadConversationEventsRequest(Guid.NewGuid(), 0), grainFactory);
         Assert.Equal(ConversationQueryOutcome.NotFound, notFound.Outcome);
         Assert.Null(notFound.Events);
 
         var invalid = await ConversationApiEndpoints.HandleReadConversationEventsAsync(
-            new ReadConversationEventsRequest(conversationId, -1), grainFactory);
+            TestMembers.Owner, new ReadConversationEventsRequest(conversationId, -1), grainFactory);
         Assert.Equal(ConversationQueryOutcome.Invalid, invalid.Outcome);
         Assert.Null(invalid.Events);
     }
@@ -728,7 +728,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
             "/conversations", new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []),
             ConversationContractsJsonContext.Default.StartConversationRequest);
         var startBody = await startResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartConversationResponse);
-        var address = new ConversationAddress("dev", startBody!.ConversationId);
+        var address = TestMembers.Address(startBody!.ConversationId);
 
         using var cts1 = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         using var firstRequest = new HttpRequestMessage(HttpMethod.Get, $"/conversations/{startBody.ConversationId}/events?after=0");
@@ -792,7 +792,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
             "/conversations", new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []),
             ConversationContractsJsonContext.Default.StartConversationRequest);
         var startBody = await startResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartConversationResponse);
-        capturedAddress = new ConversationAddress("dev", startBody!.ConversationId);
+        capturedAddress = TestMembers.Address(startBody!.ConversationId);
         runId = startBody.RunId;
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));

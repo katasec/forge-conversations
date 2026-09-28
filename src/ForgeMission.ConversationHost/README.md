@@ -21,6 +21,7 @@ One service must serialize conversation mutation and retain canonical state so r
 - Orleans grains, sequence allocation, command/progress acceptance, Table/Blob persistence, Project Mission indexes, the rebuildable Project-keyed Mission Conversation directory, and hidden Evaluation projections.
 - Generic mission-hands attachment liveness and request/result correlation on the canonical Conversation grain; `AwaitingHands` is an ordered durable fact, never a fallback.
 - HTTP/SSE projections and Service Bus dispatch/consumption for the Conversation bounded context.
+- The owner link: a conversation's tenant is the platform member that created it (`MemberId:N`), so every grain, Table partition, and blob path is scoped by `(MemberId, id)`.
 
 ## Does not own
 
@@ -37,6 +38,8 @@ For mission execution, caller identity, billing, or local tools, compose with fo
 
 - [Service composition and health entry point](Program.cs)
 - [Transport-neutral handlers and HTTP/SSE route projection](Api/ConversationApiEndpoints.cs)
+- [The 17 commands and their replies, shared by HTTP and the bus](Api/ConversationCommandMessages.cs)
+- [`conversation-ingress` consumer and `conversation-reply` sender](Messaging/Ingress/ConversationIngressEntryPoint.cs)
 - [Canonical conversation owner](Grains/ConversationGrain.cs) and [run state machine](Grains/MissionRunGrain.cs)
 - Boundary coverage: [API routes](../../tests/ForgeMission.ConversationHost.Tests/ConversationApiTests.cs), [grain recovery](../../tests/ForgeMission.ConversationHost.Tests/ConversationGrainTests.cs), and [persistence](../../tests/ForgeMission.ConversationHost.Tests/ConversationPersistenceTests.cs)
 
@@ -44,7 +47,9 @@ For mission execution, caller identity, billing, or local tools, compose with fo
 
 ```mermaid
 flowchart LR
-  Edge[Application / Tier-1 adapter] -->|typed HTTP + SSE| Host
+  Edge[ForgeAPI edge] -->|conversation-ingress commands| Host
+  Host -->|conversation-reply| Edge
+  Edge -->|queries + SSE, X-Forge-Member-Id| Host
   Host -->|ordered events| Store[Conversation Table / Blob]
   Host -->|mission-command queue| Runner[forge-runner]
   Runner -->|conversation-progress queue| Host
@@ -58,7 +63,10 @@ flowchart LR
 - Mission Conversation turn/attempt IDs, retry/cancel order, evaluation trace origins, and directory repair are Host-owned durable facts. The directory is metadata over canonical checkpoints, not a Project store or transcript copy.
 - An evaluation records its declared profile only as provenance, then dispatches an immutable `NoHands` launch with no attachment or local capability declaration.
 - A forge-runner hands pause becomes one canonical `MissionHandsRequested` fact. After the exact correlated result is committed, Host dispatches its one deterministic generic continuation. The runner's saved continuation arrives on the internal progress fact and is kept only in the Host checkpoint; it never appears in a client-facing event, snapshot, or hands work item, and leaves only on the internal resume command.
-- Current routes are an adapter projection, not the semantic definition of the shared messages. Tier-1 callers must supply identity through their own boundary; the current local API has a development tenant seam.
+- Current routes are an adapter projection, not the semantic definition of the shared messages.
+- Identity (Phase 52.1): every HTTP route requires `X-Forge-Member-Id`, and every ingress message requires `member_id`; only the trusted edge sets either, and the Host has internal ingress only. A missing or malformed member is rejected before any grain call. Another member's id reads as not found, never forbidden. Pre-52.1 `dev`-tenant data is unreachable.
+- Commands vs queries: the 17 commands arrive on `conversation-ingress` (edge-facing namespace, `ConversationIngress:FullyQualifiedNamespace`, managed identity) and are answered on the session-enabled `conversation-reply` queue (`SessionId` = the request's `ReplyToSessionId`, `CorrelationId` = its `MessageId`) with a `ConversationReply` wrapping the unchanged response DTO. Without that setting the consumer is not registered. Poison (no member, unknown name, bad body) is dead-lettered after a 400 reply; a storage/Orleans failure is abandoned for broker retry, and grain idempotency makes the redelivery repeat the same acceptance. The HTTP command routes render the same replies until Phase 52.1 Task 7 deletes them. Queries (conversation, events, run history, command receipt, directory, evaluation, hands work poll) stay direct HTTP.
+- Every `mission-command` carries `MemberId`, stamped from the owner at dispatch, so forge-runner settles each run segment to the member.
 
 ## Related documentation
 

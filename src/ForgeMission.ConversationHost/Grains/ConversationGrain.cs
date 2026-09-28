@@ -1402,7 +1402,10 @@ public sealed class ConversationGrain(
             var dispatchCommand = JsonSerializer.Deserialize(dispatchJson, ConversationContractsJsonContext.Default.ConversationCommand)
                 ?? throw new InvalidOperationException("Pending DispatchCommandJson deserialized to null.");
 
-            await dispatcher.SendAsync(Address, dispatchCommand, ct);
+            // Every command is stamped with the conversation's owner at dispatch, so start,
+            // resume, retry, and outbox-resend commands all reach forge-runner with the member it
+            // settles each run segment to (Phase 52.1). Accepted/stored command JSON is unchanged.
+            await dispatcher.SendAsync(Address, dispatchCommand with { MemberId = Address.MemberId }, ct);
 
             checkpoint.State.PendingTransition = pending with { DispatchState = DispatchState.BrokerAccepted };
             await checkpoint.WriteStateAsync();

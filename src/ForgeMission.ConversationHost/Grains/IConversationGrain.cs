@@ -50,7 +50,7 @@ public interface IConversationGrain : Orleans.IGrainWithStringKey
 
     Task<MissionHandsGrainResult> AttachMissionHandsAsync(MissionHandsJsonInput input);
     Task<MissionHandsGrainResult> DetachMissionHandsAsync(MissionHandsJsonInput input);
-    Task<MissionHandsGrainResult> RecordMissionHandsRequestAsync(MissionHandsJsonInput input);
+    Task<MissionHandsGrainResult> RecordMissionHandsRequestAsync(MissionHandsRequestInput input);
     Task<MissionHandsGrainResult> AcceptMissionHandsResultAsync(MissionHandsJsonInput input);
     Task<MissionHandsGrainResult> GetMissionHandsWorkAsync(MissionHandsJsonInput input);
     Task<MissionHandsGrainResult> ClaimMissionHandsWorkAsync(MissionHandsJsonInput input);

@@ -76,6 +76,13 @@ public sealed record ConversationToolResultInput(
 [GenerateSerializer]
 public sealed record MissionHandsJsonInput([property: Id(0)] string Json);
 
+/// <summary>A runner hands request plus its saved continuation, which the Host stores apart from
+/// the client-facing request.</summary>
+[GenerateSerializer]
+public sealed record MissionHandsRequestInput(
+    [property: Id(0)] string RequestJson,
+    [property: Id(1)] string OpaqueContinuation);
+
 [GenerateSerializer]
 public sealed record MissionHandsGrainResult(
     [property: Id(0)] string ResultJson,

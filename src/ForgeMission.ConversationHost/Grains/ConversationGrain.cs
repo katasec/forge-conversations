@@ -577,14 +577,14 @@ public sealed class ConversationGrain(
             checkpoint.State.LastSequence);
     }
 
-    public async Task<MissionHandsGrainResult> RecordMissionHandsRequestAsync(MissionHandsJsonInput input)
+    public async Task<MissionHandsGrainResult> RecordMissionHandsRequestAsync(MissionHandsRequestInput input)
     {
         var ct = CancellationToken.None;
         await RepairPendingTransitionIfAnyAsync(ct);
-        var request = JsonSerializer.Deserialize(input.Json, ConversationContractsJsonContext.Default.MissionToolRequest);
+        var request = JsonSerializer.Deserialize(input.RequestJson, ConversationContractsJsonContext.Default.MissionToolRequest);
         if (!Exists || request is null || request.ConversationId != Address.ConversationId || request.ToolRequestId == Guid.Empty ||
             request.TurnAttemptId == Guid.Empty || string.IsNullOrWhiteSpace(request.ToolName) ||
-            string.IsNullOrWhiteSpace(request.OpaqueContinuation) || checkpoint.State.MissionHandsLaunchJson is null)
+            string.IsNullOrWhiteSpace(input.OpaqueContinuation) || checkpoint.State.MissionHandsLaunchJson is null)
             return MissionHandsReject("Invalid mission hands request.");
         var outstanding = DeserializeMissionHands(checkpoint.State.MissionHandsRequestJson,
             ConversationContractsJsonContext.Default.MissionToolRequest);
@@ -598,6 +598,7 @@ public sealed class ConversationGrain(
 
         checkpoint.State.MissionHandsRequestJson = JsonSerializer.Serialize(request,
             ConversationContractsJsonContext.Default.MissionToolRequest);
+        checkpoint.State.MissionHandsContinuation = input.OpaqueContinuation;
         checkpoint.State.MissionHandsCancelled = false;
         checkpoint.State.MissionHandsInterrupted = false;
         checkpoint.State.MissionHandsTerminalReason = null;
@@ -643,6 +644,8 @@ public sealed class ConversationGrain(
             outstanding.ToolRequestId != result.ToolRequestId || outstanding.TurnAttemptId != result.TurnAttemptId ||
             !checkpoint.State.MissionHandsInFlight)
             return MissionHandsReject("The mission hands result is wrong, late, or detached.");
+        if (string.IsNullOrWhiteSpace(checkpoint.State.MissionHandsContinuation))
+            return MissionHandsReject("The outstanding mission hands request has no saved continuation; retry the turn.");
 
         var startCommand = JsonSerializer.Deserialize(checkpoint.State.ActiveStartCommandJson
                 ?? throw new InvalidOperationException("No active generic start command for a mission hands result."),
@@ -654,7 +657,7 @@ public sealed class ConversationGrain(
             Kind = ConversationCommandKind.ContinueAfterTool,
             ToolResult = new ConversationToolResult(result.ToolRequestId, result.Content ?? result.Reason ?? string.Empty,
                 result.Outcome != MissionToolOutcome.Succeeded),
-            OpaqueContinuation = outstanding.OpaqueContinuation,
+            OpaqueContinuation = checkpoint.State.MissionHandsContinuation,
             ProviderToolCallId = outstanding.ProviderToolCallId,
         };
         checkpoint.State.MissionHandsExpectedCommandId = continuation.CommandId;
@@ -664,6 +667,7 @@ public sealed class ConversationGrain(
             MissionHandsOutcome: result.Outcome);
         await PlanAppendAdvanceAsync(fact, null, notifyMissionRun: false, dispatchCommand: continuation, ct);
         checkpoint.State.MissionHandsRequestJson = null;
+        checkpoint.State.MissionHandsContinuation = null;
         checkpoint.State.MissionHandsAwaitingToolConfirmation = false;
         checkpoint.State.MissionHandsInFlight = false;
         checkpoint.State.MissionHandsCompletedToolRequestId = result.ToolRequestId;
@@ -788,6 +792,7 @@ public sealed class ConversationGrain(
             ConversationDeterministicIds.MissionHandsCancellation(request.ToolRequestId), request.ToolRequestId,
             MissionToolOutcome.Cancelled, null, request.Reason);
         checkpoint.State.MissionHandsRequestJson = null;
+        checkpoint.State.MissionHandsContinuation = null;
         checkpoint.State.MissionHandsAwaitingToolConfirmation = false;
         checkpoint.State.MissionHandsInFlight = false;
         checkpoint.State.MissionHandsCancelled = true;
@@ -845,6 +850,7 @@ public sealed class ConversationGrain(
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
         checkpoint.State.MissionHandsPendingAttachmentJson = null;
         checkpoint.State.MissionHandsRequestJson = null;
+        checkpoint.State.MissionHandsContinuation = null;
         checkpoint.State.MissionHandsAwaitingToolConfirmation = false;
         checkpoint.State.MissionHandsInFlight = false;
         checkpoint.State.MissionHandsCancelled = false;
@@ -900,8 +906,9 @@ public sealed class ConversationGrain(
                 activeStart?.Launch is null || pinnedLaunch is null || !DurableMissionLaunchComparison.SameLaunch(activeStart.Launch, pinnedLaunch))
                 return new ConversationProgressAcceptance(ConversationProgressOutcome.Rejected, null,
                     "The mission hands request is not correlated to the current Host-dispatched generic command.");
-            var hands = await RecordMissionHandsRequestAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
-                progress.MissionHandsRequest, ConversationContractsJsonContext.Default.MissionToolRequest)));
+            var hands = await RecordMissionHandsRequestAsync(new MissionHandsRequestInput(JsonSerializer.Serialize(
+                progress.MissionHandsRequest, ConversationContractsJsonContext.Default.MissionToolRequest),
+                progress.OpaqueContinuation ?? string.Empty));
             return hands.Accepted
                 ? new ConversationProgressAcceptance(ConversationProgressOutcome.Appended, checkpoint.State.LastSequence, null)
                 : new ConversationProgressAcceptance(ConversationProgressOutcome.Rejected, null, "Mission hands request was rejected.");

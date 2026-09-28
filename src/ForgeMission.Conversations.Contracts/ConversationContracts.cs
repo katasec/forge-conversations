@@ -249,7 +249,11 @@ public sealed record ConversationProgress(
     ConversationArtifactReference? Artifact,
     ConversationRunStatus? RunStatus,
     DateTimeOffset OccurredAtUtc,
-    MissionToolRequest? MissionHandsRequest = null);
+    MissionToolRequest? MissionHandsRequest = null,
+    // Internal work-queue field, set only on MissionHandsRequested: the runner's saved Core
+    // continuation. The Host keeps it in its checkpoint and never copies it into any
+    // client-facing event, snapshot, or work item (Phase 52.1).
+    string? OpaqueContinuation = null);
 
 // --- HTTP request/response contract -------------------------------------------------------
 // Tenant/user identity is authenticated at Tier 1 (a later ForgeUI/ForgeAPI adapter) and is

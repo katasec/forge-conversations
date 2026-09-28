@@ -85,4 +85,9 @@ public sealed class ConversationCheckpoint
     [Id(34)] public string? EvaluationTerminalSummary { get; set; }
     [Id(35)] public string? EvaluationTerminalReason { get; set; }
     [Id(36)] public MissionHandsProfile? EvaluationDeclaredProfile { get; set; }
+
+    // Phase 52.1: the runner's saved continuation for the outstanding hands request. Host-only
+    // state — never part of MissionHandsRequestJson, an event, a snapshot, or a work item. Set and
+    // cleared together with MissionHandsRequestJson.
+    [Id(37)] public string? MissionHandsContinuation { get; set; }
 }

@@ -24,14 +24,14 @@ One service must serialize conversation mutation and retain canonical state so r
 
 ## Does not own
 
-- Mission reasoning or provider execution (the Worker owns those).
+- Mission reasoning or provider execution (forge-runner owns those).
 - Platform identity/billing, Rooms data, Desktop/Application state, or Bob’s local capability authorization and execution.
 
 ## Change admission
 
 A change belongs here only if it advances this component’s reason for existence.
 
-For mission execution, caller identity, billing, or local tools, compose with the Worker, platform edge, or Client Runtime owner instead.
+For mission execution, caller identity, billing, or local tools, compose with forge-runner, the platform edge, or the Client Runtime owner instead.
 
 ## Use these pieces
 
@@ -46,18 +46,18 @@ For mission execution, caller identity, billing, or local tools, compose with th
 flowchart LR
   Edge[Application / Tier-1 adapter] -->|typed HTTP + SSE| Host
   Host -->|ordered events| Store[Conversation Table / Blob]
-  Host -->|mission-command queue| Worker[Conversation Worker]
-  Worker -->|conversation-progress queue| Host
+  Host -->|mission-command queue| Runner[forge-runner]
+  Runner -->|conversation-progress queue| Host
 ```
 
 ## Important flows and constraints
 
 - The Host is the sole Conversation-store writer and grain caller; other bounded contexts do not query its stores directly.
 - Queue delivery is at least once; stable IDs and grain acceptance make recovery idempotent.
-- Host independently validates a generic immutable package before queueing it and again at the grain boundary; malformed or inconsistent content cannot reach Worker/provider execution.
+- Host independently validates a generic immutable package before queueing it and again at the grain boundary; malformed or inconsistent content cannot reach forge-runner/provider execution.
 - Mission Conversation turn/attempt IDs, retry/cancel order, evaluation trace origins, and directory repair are Host-owned durable facts. The directory is metadata over canonical checkpoints, not a Project store or transcript copy.
 - An evaluation records its declared profile only as provenance, then dispatches an immutable `NoHands` launch with no attachment or local capability declaration.
-- A Worker hands pause becomes one canonical `MissionHandsRequested` fact. After the exact correlated result is committed, Host dispatches its one deterministic generic continuation.
+- A forge-runner hands pause becomes one canonical `MissionHandsRequested` fact. After the exact correlated result is committed, Host dispatches its one deterministic generic continuation.
 - Current routes are an adapter projection, not the semantic definition of the shared messages. Tier-1 callers must supply identity through their own boundary; the current local API has a development tenant seam.
 
 ## Related documentation

@@ -88,31 +88,6 @@ public class ConversationContractsBoundaryTests
     }
 
     [Fact]
-    public void ConversationWorker_ReferencesContractsWithReleasedCoreAndChatClientsPackages_AndNamesOnlyTheTwoApprovedAzurePackages()
-    {
-        var text = ReadCsproj("ForgeMission.ConversationWorker", "ForgeMission.ConversationWorker.csproj");
-
-        Assert.Contains("ForgeMission.Conversations.Contracts.csproj", text);
-        var projectReferenceCount = System.Text.RegularExpressions.Regex.Matches(text, "<ProjectReference").Count;
-        Assert.Equal(1, projectReferenceCount);
-        Assert.DoesNotContain("ForgeMission.Core.csproj", text);
-        Assert.DoesNotContain("ForgeMission.ChatClients.csproj", text);
-        Assert.Contains("""<PackageReference Include="Katasec.Forge.Mcl.Core" Version="0.1.0" />""", text);
-        Assert.Contains("""<PackageReference Include="Katasec.Forge.Mcl.ChatClients" Version="0.1.0" />""", text);
-
-        // Worker constructs the mission-command Listen and progress Send directions itself and
-        // needs Azure.Identity for DefaultAzureCredential — nothing else Azure-named, and no
-        // Orleans/Host/Storage/ClientRuntime dependency at all.
-        Assert.Contains("""<PackageReference Include="Azure.Identity" Version="1.21.0" />""", text);
-        Assert.Contains("""<PackageReference Include="Azure.Messaging.ServiceBus" Version="7.20.2" />""", text);
-        Assert.DoesNotContain("ConversationHost", text);
-        Assert.DoesNotContain("Orleans", text);
-        Assert.DoesNotContain("Azure.Data.Tables", text);
-        Assert.DoesNotContain("Azure.Storage", text);
-        Assert.DoesNotContain("ClientRuntime", text);
-    }
-
-    [Fact]
     public void ConversationHostTests_NamesTestcontainersAzuriteAndDirectSshNetPinOnly_NoAzureOrleansOrAuditSuppression()
     {
         var text = ReadTestCsproj("ForgeMission.ConversationHost.Tests", "ForgeMission.ConversationHost.Tests.csproj");
@@ -136,10 +111,9 @@ public class ConversationContractsBoundaryTests
     {
         var text = ReadTestCsproj("ForgeMission.ConversationHost.Tests", "ForgeMission.ConversationHost.Tests.csproj");
 
-        Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(text, "<ProjectReference").Count);
+        Assert.Equal(2, System.Text.RegularExpressions.Regex.Matches(text, "<ProjectReference").Count);
         Assert.Contains("ForgeMission.Conversations.Contracts.csproj", text);
         Assert.Contains("ForgeMission.ConversationHost.csproj", text);
-        Assert.Contains("ForgeMission.ConversationWorker.csproj", text);
         Assert.DoesNotContain("ClientRuntime", text);
     }
 }

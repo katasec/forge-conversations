@@ -5,10 +5,6 @@ using ForgeMission.ConversationHost.Grains;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
 using ForgeMission.Core.Runtime;
-using ForgeMission.Core.Experts;
-using ForgeMission.ConversationWorker.Messaging;
-using Microsoft.Extensions.AI;
-using System.Runtime.CompilerServices;
 
 namespace ForgeMission.ConversationHost.Tests;
 
@@ -287,8 +283,11 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         Assert.Equal(ConversationEventKind.MissionHandsResult, events[6].Kind);
     }
 
+    // The Host half of the pause -> result -> continuation chain. The runner half (pause fact
+    // emitted, continuation resumed to completion) is covered by forge-runner's durable command
+    // processing tests; this hand-builds the exact MissionHandsRequested fact the runner publishes.
     [Fact]
-    public async Task Worker_pause_host_result_one_continuation_and_worker_resume_form_one_chain()
+    public async Task Runner_pause_fact_host_result_dispatches_one_continuation()
     {
         await using var host = await fixture.StartHostAsync();
         var address = NewAddress();
@@ -305,36 +304,29 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         var attachment = new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), launch);
         Assert.True((await grain.AttachMissionHandsAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(attachment,
             ConversationContractsJsonContext.Default.AttachMissionHandsRequest)))).Accepted);
-        var calls = 0;
-        var processor = new MissionCommandProcessor(new ChainRunner((_, context) =>
-        {
-            if (calls++ == 0) { context["tool_calls"] = (IReadOnlyList<FunctionCallContent>)[new FunctionCallContent("call", "Read", new Dictionary<string, object?>())]; return new StepEnvelope("pause"); }
-            return new StepEnvelope("done");
-        }));
-        var workerFacts = new List<ConversationProgress>();
-        var waiting = await processor.ProcessAsync(start, "dev", null, (_, _) => Task.CompletedTask,
-            (fact, _, _) => { workerFacts.Add(fact); return Task.CompletedTask; }, CancellationToken.None);
-        var pause = Assert.Single(workerFacts, fact => fact.Kind == ConversationEventKind.MissionHandsRequested);
+
+        // Same shape as the runner's MissionCommandProcessor.PauseAsync: deterministic request ID
+        // from (conversation, command, ordinal), the command as turn attempt, and the opaque
+        // continuation carried on the request.
+        var request = new MissionToolRequest(ConversationDeterministicIds.MissionHandsRequest(address.ConversationId, start.CommandId, 1),
+            address.ConversationId, start.CommandId, "Durable", "Researcher", "call", "Read",
+            JsonDocument.Parse("{}").RootElement.Clone(), "opaque-continuation");
+        var pause = new ConversationProgress(request.ToolRequestId, address.ConversationId, start.RunId,
+            ConversationEventKind.MissionHandsRequested, ConversationParticipant.Forge, 1, null, null, null,
+            null, null, null, null, DateTimeOffset.UtcNow, request);
         Assert.Equal(ConversationProgressOutcome.Appended, (await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(pause)))).Outcome);
         var claim = await grain.ClaimMissionHandsWorkAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
             new ClaimMissionHandsWorkRequest(address.ConversationId, attachment.AttachmentId, attachment.ApplicationSessionId), ConversationContractsJsonContext.Default.ClaimMissionHandsWorkRequest)));
         Assert.True(claim.Accepted);
-        var request = pause.MissionHandsRequest!;
         Assert.True((await grain.AcceptMissionHandsResultAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
             new SubmitMissionToolResultRequest(address.ConversationId, attachment.AttachmentId, request.TurnAttemptId, Guid.NewGuid(), request.ToolRequestId, MissionToolOutcome.Succeeded, "ok", null), ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest)))).Accepted);
-        var continuation = Assert.Single(host.Dispatcher.Sent, item => item.Command.Kind == ConversationCommandKind.ContinueAfterTool).Command;
-        var resumed = new List<ConversationProgress>();
-        var terminal = await processor.ProcessAsync(continuation, "dev", waiting, (_, _) => Task.CompletedTask,
-            (fact, _, _) => { resumed.Add(fact); return Task.CompletedTask; }, CancellationToken.None);
-        Assert.Equal(WorkerSessionPhase.Terminal, terminal.Phase);
-        Assert.Equal(2, calls);
-        Assert.Equal(ConversationRunStatus.Completed, resumed[^1].RunStatus);
-    }
 
-    private sealed class ChainRunner(Func<ExpertDefinition, Dictionary<string, object>, StepEnvelope> run) : IExpertRunner
-    {
-        public Task<StepEnvelope> RunAsync(ExpertDefinition expert, Dictionary<string, object> context, CancellationToken ct = default) => Task.FromResult(run(expert, context));
-        public async IAsyncEnumerable<string> StreamAsync(ExpertDefinition expert, Dictionary<string, object> context, [EnumeratorCancellation] CancellationToken ct = default) { yield return run(expert, context).Text; await Task.CompletedTask; }
+        var continuation = Assert.Single(host.Dispatcher.Sent, item => item.Command.Kind == ConversationCommandKind.ContinueAfterTool).Command;
+        Assert.Equal(start.RunId, continuation.RunId);
+        Assert.Equal("opaque-continuation", continuation.OpaqueContinuation);
+        Assert.Equal("call", continuation.ProviderToolCallId);
+        Assert.Equal("ok", continuation.ToolResult!.Content);
+        Assert.False(continuation.ToolResult.IsError);
     }
 
     [Fact]

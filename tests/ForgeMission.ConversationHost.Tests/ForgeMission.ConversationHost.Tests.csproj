@@ -29,7 +29,6 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\ForgeMission.Conversations.Contracts\ForgeMission.Conversations.Contracts.csproj" />
     <ProjectReference Include="..\..\src\ForgeMission.ConversationHost\ForgeMission.ConversationHost.csproj" />
-    <ProjectReference Include="..\..\src\ForgeMission.ConversationWorker\ForgeMission.ConversationWorker.csproj" />
   </ItemGroup>
 
 </Project>

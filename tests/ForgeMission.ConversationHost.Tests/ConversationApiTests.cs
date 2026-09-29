@@ -134,6 +134,51 @@ public class ConversationApiTests(AzuriteFixture fixture)
         Assert.Empty(host.Dispatcher.Sent);
     }
 
+    // Phase 53.4: a Mission Conversation whose package selects a Core-listed profile is admitted
+    // and dispatched; an unlisted profile is still rejected before anything is persisted or sent.
+    [Fact]
+    public async Task Mission_conversation_using_anthropic_is_admitted_and_dispatched()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var launch = ProfileLaunch("anthropic");
+
+        var created = await host.SendCommandAsync(ConversationMessageNames.CreateMissionConversation,
+            new CreateMissionConversationRequest(Guid.NewGuid(), Guid.NewGuid(), launch), ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var conversation = (await created.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateMissionConversationResponse))!;
+        var submitted = await host.SendCommandAsync(ConversationMessageNames.SubmitMissionTurn,
+            new SubmitMissionTurnRequest(conversation.ConversationId, Guid.NewGuid(), "hello"), ConversationContractsJsonContext.Default.SubmitMissionTurnRequest);
+
+        Assert.Equal(HttpStatusCode.Accepted, submitted.StatusCode);
+        var dispatched = Assert.Single(host.Dispatcher.Sent).Command;
+        Assert.Equal(launch.Package!.PackageHash, dispatched.Launch!.Package!.PackageHash);
+    }
+
+    [Fact]
+    public async Task Mission_conversation_using_an_unlisted_profile_is_rejected_before_dispatch()
+    {
+        await using var host = await fixture.StartHostAsync();
+
+        var created = await host.SendCommandAsync(ConversationMessageNames.CreateMissionConversation,
+            new CreateMissionConversationRequest(Guid.NewGuid(), Guid.NewGuid(), ProfileLaunch("forbidden")), ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
+
+        Assert.Equal(HttpStatusCode.BadRequest, created.StatusCode);
+        Assert.Contains("provider profile", await created.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        Assert.Empty(host.Dispatcher.Sent);
+    }
+
+    private static DurableMissionLaunch ProfileLaunch(string profile)
+    {
+        var source = $"mission Durable(task) = {{\n Researcher using {profile}\n}}\n";
+        const string expert = "---\nname: Researcher\nkind: llm\ninput: task\noutput: answer\n---\n{{task}}";
+        var resolved = new DurableResolvedExpert("Researcher", "inline", "experts/Researcher/expert.md", Hash(expert), expert);
+        var input = new DurableMissionPackageInput(1, "", source, "Durable", "task",
+            [new DurableResolvedExpertInput(resolved.Name, resolved.LockSource, resolved.LockPath, resolved.LockHash, resolved.ExpertMarkdown)]);
+        var package = new DurableMissionPackage(1, DurableMissionPackageValidator.ComputeHash(input), source, "Durable", "task", [resolved]);
+        const string definition = "approved";
+        return new DurableMissionLaunch(Guid.NewGuid(), 1, Hash(definition), definition, MissionHandsProfile.NoHands, package);
+    }
+
     [Fact]
     public async Task Null_generic_definition_is_a_bad_request_before_dispatch()
     {

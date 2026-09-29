@@ -213,6 +213,9 @@ public sealed record ConversationSnapshot(
 /// <param name="MemberId">The platform member that owns the conversation (Phase 52.1). Set by the
 /// Host from the conversation's owner; forge-runner settles each command's run segment to it. Null
 /// only on historic bodies, which the runner logs as unsettled.</param>
+/// <param name="MissionInput">The model input the Host composed for a Mission Conversation turn:
+/// prior turns plus this turn's message (Phase 53.3). <see cref="Goal"/> keeps its one meaning —
+/// what the user typed. Null means the runner uses <see cref="Goal"/> alone.</param>
 public sealed record ConversationCommand(
     Guid CommandId,
     Guid ConversationId,
@@ -227,7 +230,8 @@ public sealed record ConversationCommand(
     string? OpaqueContinuation = null,
     string? ProviderToolCallId = null,
     Guid? TurnId = null,
-    Guid? MemberId = null);
+    Guid? MemberId = null,
+    string? MissionInput = null);
 
 /// <summary>
 /// Progress queue body sent from the Worker to the Conversation service over the

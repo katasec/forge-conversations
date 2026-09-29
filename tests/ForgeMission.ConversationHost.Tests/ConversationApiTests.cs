@@ -266,6 +266,134 @@ public class ConversationApiTests(AzuriteFixture fixture)
         Assert.Equal(beforeCancel, (await grain.ReadAfterAsync(0)).EventJson.Length); // Terminal completion wins.
     }
 
+    // ── Phase 53.3: Mission Conversation memory ─────────────────────────────────────
+
+    [Fact]
+    public async Task MissionConversation_TurnMemory_CarriesLatestAttemptsOnceAndMarksUnfinishedTurns()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var (conversationId, _) = await CreateMissionConversationAsync(host);
+        var grain = host.GetConversationGrain(TestMembers.Address(conversationId));
+
+        var first = await SubmitTurnAsync(host, conversationId, "my name is Ameer");
+        Assert.Null(SentStart(host, first.TurnAttemptId).MissionInput); // no prior turn: runner uses Goal
+        await FinishAttemptAsync(grain, conversationId, first.TurnAttemptId, ConversationRunStatus.Completed, "Hi Ameer");
+
+        var second = await SubmitTurnAsync(host, conversationId, "what is my name?");
+        var secondStart = SentStart(host, second.TurnAttemptId);
+        Assert.Equal("what is my name?", secondStart.Goal);
+        Assert.Equal("user: my name is Ameer\n\nassistant: Hi Ameer\n\nuser: what is my name?", secondStart.MissionInput);
+        await FinishAttemptAsync(grain, conversationId, second.TurnAttemptId, ConversationRunStatus.Failed, null);
+
+        // A retry does not list its own turn as history.
+        var retry = await RetryTurnAsync(host, conversationId, second.TurnId);
+        Assert.Equal(secondStart.MissionInput, SentStart(host, retry.TurnAttemptId).MissionInput);
+        await FinishAttemptAsync(grain, conversationId, retry.TurnAttemptId, ConversationRunStatus.Completed, "Your name is Ameer");
+
+        var third = await SubmitTurnAsync(host, conversationId, "remember blue");
+        await FinishAttemptAsync(grain, conversationId, third.TurnAttemptId, ConversationRunStatus.Failed, null);
+
+        var fourth = await SubmitTurnAsync(host, conversationId, "what colour?");
+        var fourthStart = SentStart(host, fourth.TurnAttemptId);
+        Assert.Equal(
+            "user: my name is Ameer\n\nassistant: Hi Ameer\n\n" +
+            "user: what is my name?\n\nassistant: Your name is Ameer\n\n" +
+            "user: remember blue\n(no reply: run failed)\n\n" +
+            "user: what colour?",
+            fourthStart.MissionInput);
+        Assert.Equal("what colour?", fourthStart.Goal);
+    }
+
+    [Fact]
+    public async Task MissionConversation_TurnMemoryBudget_DropsOldestTurnsAndNeverTheNewMessage()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var (conversationId, launch) = await CreateMissionConversationAsync(host);
+        var grain = host.GetConversationGrain(TestMembers.Address(conversationId));
+        for (var i = 0; i < 15; i++)
+        {
+            var turn = await SubmitTurnAsync(host, conversationId, $"turn-{i:00}");
+            await FinishAttemptAsync(grain, conversationId, turn.TurnAttemptId, ConversationRunStatus.Completed,
+                $"answer-{i:00} " + new string('x', 3000));
+        }
+
+        var latest = await SubmitTurnAsync(host, conversationId, "latest message");
+        var start = SentStart(host, latest.TurnAttemptId);
+        Assert.True(CommandBytes(start) <= 32 * 1024);
+        Assert.EndsWith("user: latest message", start.MissionInput);
+        Assert.DoesNotContain("turn-00", start.MissionInput);
+        Assert.Contains("user: turn-14", start.MissionInput);
+        Assert.Contains("answer-14", start.MissionInput);
+        await FinishAttemptAsync(grain, conversationId, latest.TurnAttemptId, ConversationRunStatus.Completed, "ok");
+
+        // Under ~1 KB left after the command itself: the new message alone (Goal), still accepted.
+        var commandId = Guid.NewGuid();
+        var shape = new ConversationCommand(commandId, conversationId, ConversationDeterministicIds.MissionTurnAttempt(commandId),
+            ConversationCommandKind.StartMission, "Durable", "", [], null, Launch: launch, TurnId: ConversationDeterministicIds.MissionTurn(commandId));
+        var longGoal = new string('y', 32 * 1024 - CommandBytes(shape) - 512);
+        var large = await SubmitTurnAsync(host, conversationId, longGoal, commandId);
+        var largeStart = SentStart(host, large.TurnAttemptId);
+        Assert.Null(largeStart.MissionInput);
+        Assert.Equal(longGoal, largeStart.Goal);
+    }
+
+    private static async Task<(Guid ConversationId, DurableMissionLaunch Launch)> CreateMissionConversationAsync(ConversationHostInstance host)
+    {
+        var request = NewMissionConversation(Guid.NewGuid(), MissionHandsProfile.NoHands);
+        var created = await host.SendCommandAsync(ConversationMessageNames.CreateMissionConversation, request,
+            ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var value = (await created.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateMissionConversationResponse))!;
+        return (value.ConversationId, request.Launch);
+    }
+
+    private static async Task<SubmitMissionTurnResponse> SubmitTurnAsync(ConversationHostInstance host, Guid conversationId,
+        string text, Guid? commandId = null)
+    {
+        var response = await host.SendCommandAsync(ConversationMessageNames.SubmitMissionTurn,
+            new SubmitMissionTurnRequest(conversationId, commandId ?? Guid.NewGuid(), text),
+            ConversationContractsJsonContext.Default.SubmitMissionTurnRequest);
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.SubmitMissionTurnResponse))!;
+    }
+
+    private static async Task<SubmitMissionTurnResponse> RetryTurnAsync(ConversationHostInstance host, Guid conversationId, Guid turnId)
+    {
+        var response = await host.SendCommandAsync(ConversationMessageNames.RetryMissionTurn,
+            new RetryMissionTurnRequest(conversationId, turnId, Guid.NewGuid()),
+            ConversationContractsJsonContext.Default.RetryMissionTurnRequest);
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.SubmitMissionTurnResponse))!;
+    }
+
+    /// <summary>Records what the runner emits for one attempt: an intermediate step message, the
+    /// final answer (or an error), then the terminal status.</summary>
+    private static async Task FinishAttemptAsync(IConversationGrain grain, Guid conversationId, Guid attemptId,
+        ConversationRunStatus status, string? answer)
+    {
+        await RecordAsync(grain, conversationId, attemptId, ConversationEventKind.ParticipantMessage, "intermediate step", null);
+        if (answer is not null)
+            await RecordAsync(grain, conversationId, attemptId, ConversationEventKind.ParticipantMessage, answer, null);
+        else
+            await RecordAsync(grain, conversationId, attemptId, ConversationEventKind.Error, null, null);
+        await RecordAsync(grain, conversationId, attemptId, ConversationEventKind.RunStatus, null, status);
+    }
+
+    private static async Task RecordAsync(IConversationGrain grain, Guid conversationId, Guid attemptId,
+        ConversationEventKind kind, string? text, ConversationRunStatus? status)
+    {
+        var progress = new ConversationProgress(Guid.NewGuid(), conversationId, attemptId, kind, ConversationParticipant.Forge,
+            null, text, kind == ConversationEventKind.Error ? "boom" : null, null, null, null, null, status, DateTimeOffset.UtcNow);
+        Assert.Equal(ConversationProgressOutcome.Appended,
+            (await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(progress)))).Outcome);
+    }
+
+    private static ConversationCommand SentStart(ConversationHostInstance host, Guid attemptId) =>
+        host.Dispatcher.Sent.Last(sent => sent.Command.RunId == attemptId && sent.Command.Kind == ConversationCommandKind.StartMission).Command;
+
+    private static int CommandBytes(ConversationCommand command) => Encoding.UTF8.GetByteCount(
+        JsonSerializer.Serialize(command with { MemberId = null }, ConversationContractsJsonContext.Default.ConversationCommand));
+
     [Fact]
     public async Task MissionConversation_ExactCreateRetryRepairsMissingHostDirectoryEntry()
     {

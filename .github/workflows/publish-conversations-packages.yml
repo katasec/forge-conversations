@@ -14,7 +14,7 @@ on:
       - '.github/workflows/publish-conversations-packages.yml'
   push:
     tags:
-      - forge-conversations-v0.4.0
+      - forge-conversations-v0.5.0
   workflow_dispatch:
 
 permissions:
@@ -59,7 +59,7 @@ jobs:
   publish:
     if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     needs: verify
-    name: Publish Conversations packages 0.4.0
+    name: Publish Conversations packages 0.5.0
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -74,8 +74,8 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "forge-conversations-v0.4.0" ]]; then
-            echo "Only forge-conversations-v0.4.0 may publish these packages." >&2
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "forge-conversations-v0.5.0" ]]; then
+            echo "Only forge-conversations-v0.5.0 may publish these packages." >&2
             exit 1
           fi
           git fetch origin "${DEFAULT_BRANCH}" --depth=1
@@ -98,8 +98,8 @@ jobs:
             endpoint="/orgs/${GITHUB_REPOSITORY_OWNER}/packages/nuget/${package}/versions?per_page=100"
             error_file="${RUNNER_TEMP}/${package}-versions.err"
             if gh api --paginate --slurp "$endpoint" > "${RUNNER_TEMP}/${package}-versions.json" 2> "$error_file"; then
-              if jq -e '[.[].[] | select(.name == "0.4.0")] | length > 0' "${RUNNER_TEMP}/${package}-versions.json" > /dev/null; then
-                echo "${package} 0.4.0 is already published." >&2
+              if jq -e '[.[].[] | select(.name == "0.5.0")] | length > 0' "${RUNNER_TEMP}/${package}-versions.json" > /dev/null; then
+                echo "${package} 0.5.0 is already published." >&2
                 exit 1
               fi
             elif ! grep -Fq "404" "$error_file"; then
@@ -112,8 +112,8 @@ jobs:
         env:
           NUGET_AUTH_TOKEN: ${{ github.token }}
         run: |
-          dotnet nuget push artifacts/packages/Katasec.Forge.Conversations.Contracts.0.4.0.nupkg --source "https://nuget.pkg.github.com/${GITHUB_REPOSITORY_OWNER}/index.json" --api-key "${NUGET_AUTH_TOKEN}"
-          dotnet nuget push artifacts/packages/Katasec.Forge.ConversationPresentation.0.4.0.nupkg --source "https://nuget.pkg.github.com/${GITHUB_REPOSITORY_OWNER}/index.json" --api-key "${NUGET_AUTH_TOKEN}"
+          dotnet nuget push artifacts/packages/Katasec.Forge.Conversations.Contracts.0.5.0.nupkg --source "https://nuget.pkg.github.com/${GITHUB_REPOSITORY_OWNER}/index.json" --api-key "${NUGET_AUTH_TOKEN}"
+          dotnet nuget push artifacts/packages/Katasec.Forge.ConversationPresentation.0.5.0.nupkg --source "https://nuget.pkg.github.com/${GITHUB_REPOSITORY_OWNER}/index.json" --api-key "${NUGET_AUTH_TOKEN}"
 
       - name: Verify private repository-associated package visibility
         env:
@@ -128,18 +128,18 @@ jobs:
               if gh api "${package_endpoint}" > "${RUNNER_TEMP}/${package}.json" 2> "$api_error" \
                 && jq -e --arg repository "${GITHUB_REPOSITORY}" '.visibility == "private" and .repository.full_name == $repository' "${RUNNER_TEMP}/${package}.json" > /dev/null \
                 && gh api --paginate --slurp "${versions_endpoint}" > "${RUNNER_TEMP}/${package}-versions.json" 2>> "$api_error" \
-                && jq -e '[.[].[] | select(.name == "0.4.0")] | length == 1' "${RUNNER_TEMP}/${package}-versions.json" > /dev/null; then
+                && jq -e '[.[].[] | select(.name == "0.5.0")] | length == 1' "${RUNNER_TEMP}/${package}-versions.json" > /dev/null; then
                 break
               fi
               if (( attempt == 60 )); then
-                echo "${package} 0.4.0 did not become private, repository-associated, and version-visible." >&2
+                echo "${package} 0.5.0 did not become private, repository-associated, and version-visible." >&2
                 if gh api "${package_endpoint}" > "${RUNNER_TEMP}/${package}.json" 2>> "$api_error"; then
                   jq -r --arg expected_repository "${GITHUB_REPOSITORY}" '"visibility=\(.visibility // "missing") repository=\(.repository.full_name // "missing") expected_repository=\($expected_repository)"' "${RUNNER_TEMP}/${package}.json" >&2
                 else
                   echo "Package visibility and repository association could not be fetched." >&2
                 fi
                 if gh api --paginate --slurp "${versions_endpoint}" > "${RUNNER_TEMP}/${package}-versions.json" 2>> "$api_error"; then
-                  jq -r '[.[].[] | select(.name == "0.4.0")] | "version_0.4.0_count=\(length)"' "${RUNNER_TEMP}/${package}-versions.json" >&2
+                  jq -r '[.[].[] | select(.name == "0.5.0")] | "version_0.5.0_count=\(length)"' "${RUNNER_TEMP}/${package}-versions.json" >&2
                 else
                   echo "Package version count could not be fetched." >&2
                 fi

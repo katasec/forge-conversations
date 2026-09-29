@@ -184,6 +184,19 @@ public class ConversationContractsRoundTripTests
     }
 
     [Fact]
+    public void ConversationCommand_MissionInput_RoundTripsAndIsOmittedWhenAbsent()
+    {
+        var composed = new ConversationCommand(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.StartMission,
+            "Durable", "what is my name?", [], null, MissionInput: "user: my name is Ameer\n\nuser: what is my name?");
+        AssertRoundTrips(composed);
+
+        // An older body (no missionInput) is byte-identical to before and deserializes to null.
+        var older = JsonSerializer.Serialize(composed with { MissionInput = null }, ConversationContractsJsonContext.Default.ConversationCommand);
+        Assert.DoesNotContain("missionInput", older);
+        Assert.Null(JsonSerializer.Deserialize(older, ConversationContractsJsonContext.Default.ConversationCommand)!.MissionInput);
+    }
+
+    [Fact]
     public void ConversationReply_RoundTripsBodyAndError()
     {
         AssertRoundTrips(new ConversationReply(202, "{\"conversationId\":\"x\"}", null));

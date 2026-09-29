@@ -1,9 +1,11 @@
 using System.Text;
 using System.Text.Json;
 using System.Security.Cryptography;
+using CoreConversation = ForgeMission.Core.Runtime.Conversation;
 using ForgeMission.ConversationHost.Messaging;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
+using Microsoft.Extensions.AI;
 using Orleans;
 using Orleans.Runtime;
 
@@ -383,6 +385,7 @@ public sealed class ConversationGrain(
         var command = new ConversationCommand(input.CommandId, Address.ConversationId,
             ConversationDeterministicIds.MissionTurnAttempt(input.CommandId), ConversationCommandKind.StartMission,
             "Durable", text!, [], null, Launch: launch, TurnId: turnId);
+        command = command with { MissionInput = await ComposeMissionInputAsync(command, turnId.Value, ct) };
         return await BeginRunAsync(command, ct);
     }
 
@@ -659,6 +662,8 @@ public sealed class ConversationGrain(
                 result.Outcome != MissionToolOutcome.Succeeded),
             OpaqueContinuation = checkpoint.State.MissionHandsContinuation,
             ProviderToolCallId = outstanding.ProviderToolCallId,
+            // The runner resumes from the continuation; turn memory is start-only (Phase 53.3).
+            MissionInput = null,
         };
         checkpoint.State.MissionHandsExpectedCommandId = continuation.CommandId;
         var fact = new ConversationEvent(result.CommandId, 1, Address.ConversationId, checkpoint.State.ActiveRunId,
@@ -960,6 +965,8 @@ public sealed class ConversationGrain(
                 CommandId = ConversationDeterministicIds.Continuation(progress.EventId),
                 Kind = ConversationCommandKind.ContinueAfterTool,
                 ToolResult = progress.ToolResult,
+                // The runner resumes from the continuation; turn memory is start-only (Phase 53.3).
+                MissionInput = null,
             };
         }
 
@@ -1228,6 +1235,130 @@ public sealed class ConversationGrain(
 
         return null;
     }
+
+    // -- Mission Conversation memory (Phase 53.3) --------------------------------------------------
+
+    private const int MissionMemoryPageSize = 200;
+    private const int MissionMemoryMinimumBytes = 1024;
+
+    /// <summary>One prior turn as the model sees it: its latest attempt's user text, terminal
+    /// status, and last participant message.</summary>
+    private sealed record MissionMemoryTurn(string UserText, ConversationRunStatus? Status, string? Answer);
+
+    /// <summary>Composes the model input for a new Mission Conversation turn: prior turns, oldest
+    /// first, then the new message, rendered by Core's <c>Conversation</c>. The budget is the fixed
+    /// start-command bound minus this command without memory; the oldest turns are dropped first.
+    /// Null — the runner then uses <c>Goal</c> alone — when there is no prior turn, under
+    /// <see cref="MissionMemoryMinimumBytes"/> remains, or no prior turn fits.</summary>
+    private async Task<string?> ComposeMissionInputAsync(ConversationCommand command, Guid turnId, CancellationToken ct)
+    {
+        var available = ConversationJsonLimits.MaxStartCommandJsonBytes - CommandJsonBytes(command);
+        if (available < MissionMemoryMinimumBytes)
+            return null;
+
+        var turns = await ReadRecentMissionTurnsAsync(available, turnId, ct);
+        return turns.Count == 0 ? null : FitMissionInput(command, turns);
+    }
+
+    /// <summary>Pages backward from the latest sequence with the existing range read, keeping only
+    /// each turn's latest attempt, until the collected text alone exceeds the budget. Excludes
+    /// <paramref name="currentTurnId"/> so a retried turn is not also its own history.</summary>
+    private async Task<List<MissionMemoryTurn>> ReadRecentMissionTurnsAsync(int available, Guid currentTurnId, CancellationToken ct)
+    {
+        var attempts = new Dictionary<Guid, (ConversationRunStatus? Status, string? Answer)>();
+        var seenTurns = new HashSet<Guid>();
+        var newestFirst = new List<MissionMemoryTurn>();
+        long rawBytes = 0;
+        var through = checkpoint.State.LastSequence;
+        while (through > 0 && rawBytes < available)
+        {
+            var after = Math.Max(0, through - MissionMemoryPageSize);
+            var page = await eventStore.ReadRangeAsync(Address, after, through, MissionMemoryPageSize, ct);
+            for (var i = page.Length - 1; i >= 0; i--)
+            {
+                var turn = await FoldMissionMemoryEventAsync(page[i], attempts, seenTurns, currentTurnId, ct);
+                if (turn is null)
+                    continue;
+                newestFirst.Add(turn);
+                rawBytes += Encoding.UTF8.GetByteCount(turn.UserText) + Encoding.UTF8.GetByteCount(turn.Answer ?? string.Empty);
+            }
+            through = after;
+        }
+
+        newestFirst.Reverse();
+        return newestFirst;
+    }
+
+    /// <summary>Folds one event, read newest first, into its attempt. Returns a turn only when the
+    /// event is the <c>UserMessage</c> of a turn's latest attempt, by which point every later
+    /// event of that attempt has already been folded.</summary>
+    private async Task<MissionMemoryTurn?> FoldMissionMemoryEventAsync(ConversationEvent item,
+        Dictionary<Guid, (ConversationRunStatus? Status, string? Answer)> attempts, HashSet<Guid> seenTurns,
+        Guid currentTurnId, CancellationToken ct)
+    {
+        if (item.RunId is not { } attemptId)
+            return null;
+        attempts.TryGetValue(attemptId, out var attempt);
+        switch (item.Kind)
+        {
+            case ConversationEventKind.RunStatus when attempt.Status is null && item.RunStatus is { } status && IsTerminal(status):
+                attempts[attemptId] = attempt with { Status = status };
+                return null;
+            case ConversationEventKind.ParticipantMessage when attempt.Answer is null && item.Text is not null:
+                attempts[attemptId] = attempt with { Answer = item.Text };
+                return null;
+            case ConversationEventKind.UserMessage:
+                var stored = await eventStore.FindByEventIdAsync(Address, item.EventId, ct);
+                var command = stored?.AcceptedCommandJson is null ? null : JsonSerializer.Deserialize(
+                    stored.AcceptedCommandJson, ConversationContractsJsonContext.Default.ConversationCommand);
+                if (command?.TurnId is not { } turnId || turnId == currentTurnId || !seenTurns.Add(turnId))
+                    return null;
+                return new MissionMemoryTurn(item.Text ?? string.Empty, attempt.Status, attempt.Answer);
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>Drops the oldest turns until the whole command fits the same bound
+    /// <see cref="BeginRunAsync"/> enforces; never drops the new message.</summary>
+    private static string? FitMissionInput(ConversationCommand command, IReadOnlyList<MissionMemoryTurn> turns)
+    {
+        for (var skip = 0; skip < turns.Count; skip++)
+        {
+            var input = RenderMissionInput(turns.Skip(skip), command.Goal);
+            if (CommandJsonBytes(command with { MissionInput = input }) <= ConversationJsonLimits.MaxStartCommandJsonBytes)
+                return input;
+        }
+
+        return null;
+    }
+
+    private static string RenderMissionInput(IEnumerable<MissionMemoryTurn> turns, string newMessage)
+    {
+        var messages = turns.SelectMany(RenderMissionTurn).ToList();
+        messages.Add(new ChatMessage(ChatRole.User, newMessage));
+        return new CoreConversation(messages).ToString();
+    }
+
+    /// <summary>A completed turn is the user's text and its answer. A turn that did not complete is
+    /// the user's text followed by a fixed marker, so the model does not assume it answered.</summary>
+    private static IEnumerable<ChatMessage> RenderMissionTurn(MissionMemoryTurn turn) => turn switch
+    {
+        { Status: ConversationRunStatus.Completed, Answer: { } answer } =>
+            [new ChatMessage(ChatRole.User, turn.UserText), new ChatMessage(ChatRole.Assistant, answer)],
+        { Status: ConversationRunStatus.Completed } => [new ChatMessage(ChatRole.User, turn.UserText)],
+        _ => [new ChatMessage(ChatRole.User, [new TextContent(turn.UserText), new TextContent(NoReplyMarker(turn.Status))])],
+    };
+
+    private static string NoReplyMarker(ConversationRunStatus? status) => status switch
+    {
+        ConversationRunStatus.Failed => "(no reply: run failed)",
+        ConversationRunStatus.Rejected => "(no reply: rejected)",
+        _ => "(no reply: run interrupted)",
+    };
+
+    private static int CommandJsonBytes(ConversationCommand command) => Encoding.UTF8.GetByteCount(
+        JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand));
 
     /// <summary>Terminal cancellation is a durable no-op. The caller receives the already-stored
     /// status only when both the turn and attempt are the canonical pair.</summary>

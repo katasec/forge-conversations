@@ -98,7 +98,8 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
         using var schemaDoc = JsonDocument.Parse("""{"type":"object"}""");
         var capabilities = new[] { new ConversationCapabilityDeclaration("Read", "reads a file", schemaDoc.RootElement) };
         var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", "goal text", capabilities, null);
+            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", "goal text", capabilities, null,
+            MissionInput: "user: earlier\n\nuser: goal text");
 
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
@@ -132,6 +133,9 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
         Assert.NotNull(continuation.ToolResult);
         Assert.Equal(toolRequest.RequestId, continuation.ToolResult!.RequestId);
         Assert.Equal("file contents", continuation.ToolResult.Content);
+        // Turn memory is start-only: the runner resumes from the continuation (Phase 53.3).
+        Assert.Equal("user: earlier\n\nuser: goal text", host.Dispatcher.Sent[0].Command.MissionInput);
+        Assert.Null(continuation.MissionInput);
     }
 
     [Fact]

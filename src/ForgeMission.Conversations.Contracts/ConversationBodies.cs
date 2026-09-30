@@ -34,8 +34,9 @@ public static class ConversationBodyLimits
 }
 
 /// <summary>Application-property names on a body chunk message, on both the progress and the
-/// ingress queue. A chunk's Service Bus body is the raw UTF-8 bytes of that chunk and its
-/// <c>MessageId</c> is <see cref="ConversationDeterministicIds.BodyChunk"/>.</summary>
+/// ingress queue. A chunk's Service Bus body is the raw UTF-8 bytes of that chunk. Its
+/// <c>MessageId</c> is the producer's choice and the Host never checks it (B6): the runner uses
+/// <see cref="ConversationDeterministicIds.BodyChunk"/>; the edge uses a fresh id per chunk.</summary>
 public static class ConversationBodyChunkProperties
 {
     public const string MessageKind = "message_kind";

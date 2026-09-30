@@ -119,7 +119,7 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         var projectId = Guid.NewGuid();
         var outcome = await ForgeMission.ConversationHost.Api.ConversationApiEndpoints.HandleCreateProjectMissionContainerAsync(
             TestMembers.Owner, ConversationIngressBodies.CreateProjectMissionContainer(
-                new CreateProjectMissionContainerRequest(projectId, Guid.NewGuid(), "Goal")).Command, host.GrainFactory);
+                new CreateProjectMissionContainerRequest(projectId, Guid.NewGuid(), "Goal"))!.Command, host.GrainFactory);
 
         Assert.Equal(ConversationCommandOutcome.Invalid, outcome.Outcome);
         var expectedContainer = ConversationDeterministicIds.Conversation(
@@ -160,7 +160,7 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         // gets no reply and answers its caller 503 when its wait ends.
         var bus = new InMemoryIngress(host);
         var extraction = ConversationIngressBodies.StartProjectMissionRun(
-            new StartProjectMissionRunRequest(container!.ContainerId, Guid.NewGuid(), ProjectMissionNames.Janus, "input"));
+            new StartProjectMissionRunRequest(container!.ContainerId, Guid.NewGuid(), ProjectMissionNames.Janus, "input"))!;
         foreach (var body in extraction.Bodies)
             await fixture.StoreAsync(TestMembers.Address(extraction.ConversationId), body);
         var start = InMemoryIngress.Message(BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(

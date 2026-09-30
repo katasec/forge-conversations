@@ -69,7 +69,7 @@ public sealed class ConversationIngressHandler(
 
     private async Task<ConversationIngressResult> StageChunkAsync(ServiceBusReceivedMessage message, Guid member, CancellationToken ct)
     {
-        var chunk = ConversationBodyChunkMessage.TryRead(message.ApplicationProperties, message.MessageId, message.Body.ToMemory());
+        var chunk = ConversationBodyChunkMessage.TryRead(message.ApplicationProperties, message.Body.ToMemory());
         if (chunk is null ||
             !ConversationBodyChunkMessage.TryGuid(message.ApplicationProperties, ConversationBodyChunkProperties.ConversationId, out var conversationId))
             return await RejectAsync(message, "invalidChunk", "invalidRequest", "The body chunk envelope is invalid.", ct);

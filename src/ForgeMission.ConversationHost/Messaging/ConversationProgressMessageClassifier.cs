@@ -94,7 +94,7 @@ public static class ConversationProgressMessageClassifier
         if (!Guid.TryParseExact(message.SessionId, "N", out var conversationId))
             return ConversationProgressClassification.Unaddressable(ConversationProgressUnaddressableCategory.SessionIdMismatch);
 
-        var chunk = ConversationBodyChunkMessage.TryRead(message.ApplicationProperties, message.MessageId, message.Body.ToMemory());
+        var chunk = ConversationBodyChunkMessage.TryRead(message.ApplicationProperties, message.Body.ToMemory());
         return chunk is null
             ? ConversationProgressClassification.Unaddressable(ConversationProgressUnaddressableCategory.InvalidChunk)
             : new AddressableChunk(chunk, (string)tenantValue!, conversationId);

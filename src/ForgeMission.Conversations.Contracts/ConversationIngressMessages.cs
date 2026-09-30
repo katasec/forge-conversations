@@ -38,54 +38,71 @@ public sealed record ConversationIngressExtraction<T>(T Command, Guid Conversati
 /// <summary>
 /// The edge's one converter per body-bearing command (B9). Each derives the body ids from the
 /// owning command id exactly as the Host checks them, and the conversation id exactly as the Host
-/// addresses it, so the edge holds no rule of its own.
+/// addresses it, so the edge holds no rule of its own. A converter returns <c>null</c> when a
+/// required body field is missing (a null deserialized from the client's JSON): the edge answers
+/// 400 <c>invalidRequest</c> and sends nothing. Optional body fields (a hands result's content and
+/// reason) never fail, so that converter is not nullable.
 /// </summary>
 public static class ConversationIngressBodies
 {
-    public static ConversationIngressExtraction<StartConversationIngress> StartConversation(StartConversationRequest request)
+    public static ConversationIngressExtraction<StartConversationIngress>? StartConversation(StartConversationRequest request)
     {
+        if (request.Goal is null)
+            return null;
         var goal = ConversationBodies.Create(request.CommandId, ConversationBodyFields.Goal, request.Goal);
         return new(new StartConversationIngress(request.CommandId, request.MissionRef, goal.Reference, request.Capabilities),
             ConversationDeterministicIds.Conversation(request.CommandId), [goal]);
     }
 
-    public static ConversationIngressExtraction<SubmitConversationCommandIngress> SubmitConversationCommand(SubmitConversationCommandRequest request)
+    public static ConversationIngressExtraction<SubmitConversationCommandIngress>? SubmitConversationCommand(SubmitConversationCommandRequest request)
     {
+        if (request.Text is null)
+            return null;
         var text = ConversationBodies.Create(request.CommandId, ConversationBodyFields.Text, request.Text);
         return new(new SubmitConversationCommandIngress(request.ConversationId, request.CommandId, text.Reference),
             request.ConversationId, [text]);
     }
 
-    public static ConversationIngressExtraction<SubmitToolResultIngress> SubmitToolResult(SubmitToolResultRequest request)
+    public static ConversationIngressExtraction<SubmitToolResultIngress>? SubmitToolResult(SubmitToolResultRequest request)
     {
+        if (request.Content is null)
+            return null;
         var content = ConversationBodies.Create(request.CommandId, ConversationBodyFields.Content, request.Content);
         return new(new SubmitToolResultIngress(request.ConversationId, request.CommandId, request.ToolRequestId, content.Reference, request.IsError),
             request.ConversationId, [content]);
     }
 
-    public static ConversationIngressExtraction<CreateProjectMissionContainerIngress> CreateProjectMissionContainer(CreateProjectMissionContainerRequest request)
+    public static ConversationIngressExtraction<CreateProjectMissionContainerIngress>? CreateProjectMissionContainer(CreateProjectMissionContainerRequest request)
     {
+        if (request.ProjectGoal is null)
+            return null;
         var goal = ConversationBodies.Create(request.CommandId, ConversationBodyFields.ProjectGoal, request.ProjectGoal);
         return new(new CreateProjectMissionContainerIngress(request.ProjectId, request.CommandId, goal.Reference),
             ConversationDeterministicIds.Conversation(request.CommandId), [goal]);
     }
 
-    public static ConversationIngressExtraction<StartProjectMissionRunIngress> StartProjectMissionRun(StartProjectMissionRunRequest request)
+    public static ConversationIngressExtraction<StartProjectMissionRunIngress>? StartProjectMissionRun(StartProjectMissionRunRequest request)
     {
+        if (request.Input is null)
+            return null;
         var input = ConversationBodies.Create(request.CommandId, ConversationBodyFields.Input, request.Input);
         return new(new StartProjectMissionRunIngress(request.ContainerId, request.CommandId, request.Mission, input.Reference, request.Launch),
             request.ContainerId, [input]);
     }
 
-    public static ConversationIngressExtraction<SubmitMissionTurnIngress> SubmitMissionTurn(SubmitMissionTurnRequest request)
+    public static ConversationIngressExtraction<SubmitMissionTurnIngress>? SubmitMissionTurn(SubmitMissionTurnRequest request)
     {
+        if (request.Text is null)
+            return null;
         var text = ConversationBodies.Create(request.CommandId, ConversationBodyFields.Text, request.Text);
         return new(new SubmitMissionTurnIngress(request.ConversationId, request.CommandId, text.Reference),
             request.ConversationId, [text]);
     }
 
-    public static ConversationIngressExtraction<StartEvaluationIngress> StartEvaluation(StartEvaluationRequest request)
+    public static ConversationIngressExtraction<StartEvaluationIngress>? StartEvaluation(StartEvaluationRequest request)
     {
+        if (request.Input is null)
+            return null;
         var input = ConversationBodies.Create(request.EvaluationResultId, ConversationBodyFields.Input, request.Input);
         return new(new StartEvaluationIngress(request.ProjectId, request.MissionId, request.MissionVersionId, request.EvaluationCaseId,
                 request.EvaluationResultId, request.CandidateRevision, request.DefinitionHash, request.Launch, input.Reference),
@@ -101,8 +118,10 @@ public static class ConversationIngressBodies
             request.ConversationId, [.. new[] { content, reason }.OfType<ConversationBody>()]);
     }
 
-    public static ConversationIngressExtraction<CancelMissionHandsAttemptIngress> CancelMissionHandsAttempt(CancelMissionHandsAttemptRequest request)
+    public static ConversationIngressExtraction<CancelMissionHandsAttemptIngress>? CancelMissionHandsAttempt(CancelMissionHandsAttemptRequest request)
     {
+        if (request.Reason is null)
+            return null;
         var reason = ConversationBodies.Create(CancelOwner(request.ToolRequestId), ConversationBodyFields.Reason, request.Reason);
         return new(new CancelMissionHandsAttemptIngress(request.ConversationId, request.AttachmentId, request.TurnAttemptId,
                 request.ToolRequestId, reason.Reference),

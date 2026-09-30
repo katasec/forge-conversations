@@ -106,6 +106,53 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
             (await handler.HandleAsync(Message(Progress(eventId, address, runId, ConversationEventKind.ParticipantMessage, oversized)), default)).Outcome);
     }
 
+    /// <summary>B6 (amended): the producer chooses a chunk's MessageId and the Host never checks it
+    /// — the edge sends a fresh id per chunk so ingress duplicate detection cannot drop a retry.</summary>
+    [Fact]
+    public async Task ProgressChunksWithArbitraryMessageIds_AreStaged_AndTheFactApplies()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var (address, runId) = await StartRunAsync(host);
+        var handler = new ConversationProgressHandler(host.GrainFactory, host.Bodies);
+        var eventId = Guid.NewGuid();
+        var text = new string('p', 300_000);
+        var body = ConversationBodies.Create(eventId, ConversationBodyFields.Text, text);
+
+        foreach (var chunk in TestBodies.ProgressChunks(body, address.ConversationId, Tenant))
+            Assert.Equal(ConversationProgressHandlingOutcome.Applied,
+                (await handler.HandleAsync(Rebuild(chunk, messageId: Guid.NewGuid().ToString()), default)).Outcome);
+        Assert.Equal(ConversationProgressHandlingOutcome.Applied,
+            (await handler.HandleAsync(Message(Progress(eventId, address, runId, ConversationEventKind.ParticipantMessage, body.Reference)), default)).Outcome);
+
+        var events = await fixture.HydrateAsync(address, await host.GetConversationGrain(address).ReadAfterAsync(0));
+        Assert.Equal(text, events.Single(e => e.EventId == eventId).Text);
+    }
+
+    [Fact]
+    public async Task IngressChunksWithFreshMessageIds_AreStaged_EvenWhenAClientRetryResendsThem()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var conversationId = await CreateMissionConversationAsync(host);
+        var bus = new InMemoryIngress(host);
+        var extraction = ConversationIngressBodies.SubmitMissionTurn(new SubmitMissionTurnRequest(conversationId, Guid.NewGuid(), new string('q', 250_000)))!;
+
+        // The edge's first attempt and a client retry: the same chunks, each time under fresh ids.
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            foreach (var chunk in TestBodies.IngressChunks(extraction.Bodies.Single(), conversationId, TestMembers.Owner))
+            {
+                var fresh = ServiceBusModelFactory.ServiceBusReceivedMessage(body: chunk.Body, messageId: Guid.NewGuid().ToString(),
+                    replyToSessionId: chunk.ReplyToSessionId, properties: chunk.ApplicationProperties.ToDictionary());
+                var (result, reply) = await bus.SendRawAsync(fresh);
+                Assert.Equal(ConversationIngressOutcome.Replied, result.Outcome);
+                Assert.Equal(202, reply!.Status);
+            }
+            var (_, accepted) = await bus.SendRawAsync(CommandMessage(extraction.Command, Json.SubmitMissionTurnIngress, ConversationMessageNames.SubmitMissionTurn));
+            Assert.Equal(202, accepted!.Status);
+        }
+        Assert.Single(host.Dispatcher.Sent);
+    }
+
     [Fact]
     public async Task InvalidChunkEnvelopes_AreDiscarded_AndADeadLetteredChunkRecordsNothing()
     {
@@ -114,10 +161,10 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
         var body = ConversationBodies.Create(Guid.NewGuid(), ConversationBodyFields.Text, "chunked");
         var valid = TestBodies.ProgressChunks(body, conversationId, Tenant).Single();
 
-        var wrongMessageId = Rebuild(valid, messageId: Guid.NewGuid().ToString("N"));
         var wrongLength = Rebuild(valid, bytes: Encoding.UTF8.GetBytes("chunk"));
         var tooLarge = Rebuild(valid, bodyBytes: ConversationBodyLimits.MaxBodyBytes + 1);
-        foreach (var poison in new[] { wrongMessageId, wrongLength, tooLarge })
+        var badIndex = Rebuild(valid, chunkIndex: 1);
+        foreach (var poison in new[] { wrongLength, tooLarge, badIndex })
         {
             var result = await handler.HandleAsync(poison, default);
             Assert.Equal(ConversationProgressHandlingOutcome.Discarded, result.Outcome);
@@ -138,7 +185,7 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
         var conversationId = await CreateMissionConversationAsync(host);
         var bus = new InMemoryIngress(host);
         var request = new SubmitMissionTurnRequest(conversationId, Guid.NewGuid(), new string('q', 250_000));
-        var extraction = ConversationIngressBodies.SubmitMissionTurn(request);
+        var extraction = ConversationIngressBodies.SubmitMissionTurn(request)!;
 
         var chunks = TestBodies.IngressChunks(extraction.Bodies.Single(), conversationId, TestMembers.Owner).ToArray();
         Assert.Equal(2, chunks.Length);
@@ -161,7 +208,7 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var conversationId = await CreateMissionConversationAsync(host);
         var bus = new InMemoryIngress(host);
-        var extraction = ConversationIngressBodies.SubmitMissionTurn(new SubmitMissionTurnRequest(conversationId, Guid.NewGuid(), new string('q', 250_000)));
+        var extraction = ConversationIngressBodies.SubmitMissionTurn(new SubmitMissionTurnRequest(conversationId, Guid.NewGuid(), new string('q', 250_000)))!;
         await bus.SendRawAsync(TestBodies.IngressChunks(extraction.Bodies.Single(), conversationId, TestMembers.Owner).First());
 
         var (result, reply) = await bus.SendRawAsync(CommandMessage(extraction.Command, Json.SubmitMissionTurnIngress, ConversationMessageNames.SubmitMissionTurn));
@@ -204,7 +251,7 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
         var oversizedCommand = Guid.NewGuid();
         var oversized = new SubmitMissionTurnIngress(conversationId, oversizedCommand,
             ConversationBodies.Create(oversizedCommand, ConversationBodyFields.Text, "x").Reference with { Utf8Bytes = ConversationBodyLimits.MaxBodyBytes + 1 });
-        var blank = ConversationIngressBodies.SubmitMissionTurn(new SubmitMissionTurnRequest(conversationId, Guid.NewGuid(), "   "));
+        var blank = ConversationIngressBodies.SubmitMissionTurn(new SubmitMissionTurnRequest(conversationId, Guid.NewGuid(), "   "))!;
         foreach (var body in blank.Bodies)
             await fixture.StoreAsync(address, body);
 
@@ -362,11 +409,14 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
     private static ServiceBusReceivedMessage CommandMessage<T>(T command, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> type, string name) =>
         InMemoryIngress.Message(BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(command, type)), name, TestMembers.Owner);
 
-    private static ServiceBusReceivedMessage Rebuild(ServiceBusReceivedMessage chunk, string? messageId = null, byte[]? bytes = null, int? bodyBytes = null)
+    private static ServiceBusReceivedMessage Rebuild(ServiceBusReceivedMessage chunk, string? messageId = null, byte[]? bytes = null,
+        int? bodyBytes = null, int? chunkIndex = null)
     {
         var properties = chunk.ApplicationProperties.ToDictionary();
         if (bodyBytes is { } size)
             properties[ConversationBodyChunkProperties.BodyBytes] = size;
+        if (chunkIndex is { } index)
+            properties[ConversationBodyChunkProperties.ChunkIndex] = index;
         return ServiceBusModelFactory.ServiceBusReceivedMessage(body: bytes is null ? chunk.Body : BinaryData.FromBytes(bytes),
             messageId: messageId ?? chunk.MessageId, sessionId: chunk.SessionId, properties: properties);
     }

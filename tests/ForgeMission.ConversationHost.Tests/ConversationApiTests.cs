@@ -825,7 +825,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
 
         var startRequest = new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []);
         var startResult = await ConversationApiEndpoints.HandleStartConversationAsync(TestMembers.Owner,
-            await IngressAsync(ConversationIngressBodies.StartConversation(startRequest)), grainFactory);
+            await IngressAsync(ConversationIngressBodies.StartConversation(startRequest)!), grainFactory);
         Assert.Equal(ConversationCommandOutcome.Accepted, startResult.Outcome);
         var conversationId = startResult.Acceptance!.ConversationId;
         var runId = startResult.Acceptance.RunId;
@@ -841,13 +841,13 @@ public class ConversationApiTests(AzuriteFixture fixture)
 
         var followupRequest = new SubmitConversationCommandRequest(conversationId, Guid.NewGuid(), "message-only follow-up");
         var followupResult = await ConversationApiEndpoints.HandleSubmitCommandAsync(TestMembers.Owner,
-            await IngressAsync(ConversationIngressBodies.SubmitConversationCommand(followupRequest)), grainFactory);
+            await IngressAsync(ConversationIngressBodies.SubmitConversationCommand(followupRequest)!), grainFactory);
         Assert.Equal(ConversationCommandOutcome.Accepted, followupResult.Outcome);
 
         // Not-found is expressed the same typed way for a message-level caller as for HTTP.
         var unknownResult = await ConversationApiEndpoints.HandleSubmitCommandAsync(
             TestMembers.Owner, await IngressAsync(ConversationIngressBodies.SubmitConversationCommand(
-                new SubmitConversationCommandRequest(Guid.NewGuid(), Guid.NewGuid(), "text"))), grainFactory);
+                new SubmitConversationCommandRequest(Guid.NewGuid(), Guid.NewGuid(), "text"))!), grainFactory);
         Assert.Equal(ConversationCommandOutcome.NotFound, unknownResult.Outcome);
     }
 
@@ -859,7 +859,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
 
         var startResult = await ConversationApiEndpoints.HandleStartConversationAsync(
             TestMembers.Owner, await IngressAsync(ConversationIngressBodies.StartConversation(
-                new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []))), grainFactory);
+                new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []))!), grainFactory);
         var conversationId = startResult.Acceptance!.ConversationId;
 
         var found = await ConversationApiEndpoints.HandleGetConversationAsync(TestMembers.Owner, new GetConversationRequest(conversationId), grainFactory, host.Hydrator);
@@ -886,7 +886,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
 
         var startResult = await ConversationApiEndpoints.HandleStartConversationAsync(
             TestMembers.Owner, await IngressAsync(ConversationIngressBodies.StartConversation(
-                new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []))), grainFactory);
+                new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []))!), grainFactory);
         var conversationId = startResult.Acceptance!.ConversationId;
 
         var found = await ConversationApiEndpoints.HandleReadConversationEventsAsync(

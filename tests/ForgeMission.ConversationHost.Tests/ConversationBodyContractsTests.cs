@@ -65,25 +65,25 @@ public class ConversationBodyContractsTests
     {
         var command = Guid.NewGuid();
         var projectId = Guid.NewGuid();
-        var turn = ConversationIngressBodies.SubmitMissionTurn(new SubmitMissionTurnRequest(Guid.NewGuid(), command, "hi"));
+        var turn = ConversationIngressBodies.SubmitMissionTurn(new SubmitMissionTurnRequest(Guid.NewGuid(), command, "hi"))!;
         Assert.Equal(ConversationDeterministicIds.Body(command, ConversationBodyFields.Text), turn.Command.Text.BodyId);
         Assert.Equal("hi", Encoding.UTF8.GetString(Assert.Single(turn.Bodies).Utf8.Span));
 
-        var start = ConversationIngressBodies.StartConversation(new StartConversationRequest(command, "Janus", "goal", []));
+        var start = ConversationIngressBodies.StartConversation(new StartConversationRequest(command, "Janus", "goal", []))!;
         Assert.Equal(ConversationDeterministicIds.Conversation(command), start.ConversationId);
 
         var createId = ConversationDeterministicIds.ProjectMissionContainerCreate(projectId);
-        var container = ConversationIngressBodies.CreateProjectMissionContainer(new CreateProjectMissionContainerRequest(projectId, createId, "goal"));
+        var container = ConversationIngressBodies.CreateProjectMissionContainer(new CreateProjectMissionContainerRequest(projectId, createId, "goal"))!;
         Assert.Equal(ConversationDeterministicIds.Conversation(createId), container.ConversationId);
 
         var evaluation = TestLaunches.Evaluation(projectId);
-        var evaluated = ConversationIngressBodies.StartEvaluation(evaluation);
+        var evaluated = ConversationIngressBodies.StartEvaluation(evaluation)!;
         Assert.Equal(ConversationDeterministicIds.EvaluationConversation(evaluation.EvaluationResultId), evaluated.ConversationId);
         Assert.Equal(ConversationDeterministicIds.Body(evaluation.EvaluationResultId, ConversationBodyFields.Input), evaluated.Command.Input.BodyId);
 
         var toolRequest = Guid.NewGuid();
         var cancel = ConversationIngressBodies.CancelMissionHandsAttempt(
-            new CancelMissionHandsAttemptRequest(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), toolRequest, "stop"));
+            new CancelMissionHandsAttemptRequest(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), toolRequest, "stop"))!;
         Assert.Equal(ConversationDeterministicIds.Body(ConversationDeterministicIds.MissionHandsCancellation(toolRequest), ConversationBodyFields.Reason),
             cancel.Command.Reason.BodyId);
 
@@ -91,6 +91,29 @@ public class ConversationBodyContractsTests
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), command, Guid.NewGuid(), MissionToolOutcome.Succeeded, null, null));
         Assert.Empty(noBodies.Bodies);
         Assert.Null(noBodies.Command.Content);
+    }
+
+    /// <summary>B6 (amended): a missing required body field is a typed failure (null) the edge maps to
+    /// 400 invalidRequest — never an exception. A hands result's content and reason are optional.</summary>
+    [Fact]
+    public void Extractors_ReturnNull_ForAMissingRequiredBody()
+    {
+        var id = Guid.NewGuid();
+        string missing = null!;
+        Assert.Null(ConversationIngressBodies.StartConversation(new StartConversationRequest(id, "Janus", missing, [])));
+        Assert.Null(ConversationIngressBodies.SubmitConversationCommand(new SubmitConversationCommandRequest(id, id, missing)));
+        Assert.Null(ConversationIngressBodies.SubmitToolResult(new SubmitToolResultRequest(id, id, id, missing, false)));
+        Assert.Null(ConversationIngressBodies.CreateProjectMissionContainer(new CreateProjectMissionContainerRequest(id, id, missing)));
+        Assert.Null(ConversationIngressBodies.StartProjectMissionRun(new StartProjectMissionRunRequest(id, id, "Durable", missing)));
+        Assert.Null(ConversationIngressBodies.SubmitMissionTurn(new SubmitMissionTurnRequest(id, id, missing)));
+        Assert.Null(ConversationIngressBodies.StartEvaluation(TestLaunches.Evaluation(id) with { Input = missing }));
+        Assert.Null(ConversationIngressBodies.CancelMissionHandsAttempt(new CancelMissionHandsAttemptRequest(id, id, id, id, missing)));
+
+        // What the edge actually meets: a client JSON body without the field.
+        var parsed = JsonSerializer.Deserialize($$"""{"conversationId":"{{id}}","commandId":"{{id}}"}""",
+            ConversationContractsJsonContext.Default.SubmitMissionTurnRequest)!;
+        Assert.Null(ConversationIngressBodies.SubmitMissionTurn(parsed));
+        Assert.NotNull(ConversationIngressBodies.SubmitMissionTurn(parsed with { Text = "" })); // empty is a body; the Host judges blankness
     }
 
     [Fact]

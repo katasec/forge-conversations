@@ -34,6 +34,7 @@ namespace ForgeMission.ConversationHost.Grains;
 public sealed class ConversationGrain(
     IConversationEventStore eventStore,
     IProjectRunIndexStore projectRunIndexStore,
+    IConversationBodyStore bodies,
     IConversationCommandDispatcher dispatcher,
     IConversationEventNotifier notifier,
     ILogger<ConversationGrain> logger)
@@ -53,7 +54,7 @@ public sealed class ConversationGrain(
     private StoredStateToken? _stateToken;
 
     private ConversationAddress Address => ConversationAddress.Parse(this.GetPrimaryKeyString());
-    private ProjectRunIndex ProjectRuns => new(eventStore, projectRunIndexStore);
+    private ProjectRunIndex ProjectRuns => new(eventStore, projectRunIndexStore, new ConversationBodyHydrator(bodies));
 
     /// <summary>The durable retry driver for owed mission commands. A tick with nothing owed means
     /// the reminder outlived its commands; it is unregistered here rather than left to fire forever.</summary>
@@ -142,7 +143,7 @@ public sealed class ConversationGrain(
 
         var command = new ConversationCommand(
             input.CommandId, Address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission,
-            State.MissionRef, input.Text, capabilities, null, ProjectGoal: null);
+            State.MissionRef, BodyRef(input.TextBodyJson), capabilities, null, ProjectGoal: null);
 
         return PlanRunStart(command);
     }
@@ -155,7 +156,7 @@ public sealed class ConversationGrain(
 
     private Decision<ConversationCommandOutcomeResult> DecideProjectMissionContainerCreate(ConversationProjectMissionCreateInput input)
     {
-        if (input.CommandId == Guid.Empty || input.ProjectId == Guid.Empty || string.IsNullOrWhiteSpace(input.ProjectGoal))
+        if (input.CommandId == Guid.Empty || input.ProjectId == Guid.Empty || ConversationBodyJson.Reference(input.ProjectGoalBodyJson) is null)
             return CommandOutcome(ConversationCommandOutcome.Invalid,
                 "A Project Mission container requires a command id, a project id, and a non-blank goal.");
 
@@ -168,7 +169,7 @@ public sealed class ConversationGrain(
         if (State.Purpose == ConversationPurpose.ProjectMission && State.ProjectId is not null)
         {
             var isSameContainer = State.ProjectId == input.ProjectId &&
-                string.Equals(State.ProjectGoal, input.ProjectGoal, StringComparison.Ordinal);
+                ConversationBodies.Same(ConversationBodyJson.Reference(State.ProjectGoalBodyJson), ConversationBodyJson.Reference(input.ProjectGoalBodyJson));
             return isSameContainer
                 ? Done(ContainerAccepted())
                 : CommandOutcome(ConversationCommandOutcome.Conflict, "This container is already pinned to a different Project or goal.");
@@ -179,7 +180,7 @@ public sealed class ConversationGrain(
             return CommandOutcome(ConversationCommandOutcome.Conflict, "This conversation is already pinned to a different purpose.");
 
         // No event, nothing to dispatch, no run to begin — a newly created container is empty.
-        var created = new ProjectMissionContainerCreated(Address.TenantId, Address.ConversationId, input.ProjectId, input.ProjectGoal);
+        var created = new ProjectMissionContainerCreated(Address.TenantId, Address.ConversationId, input.ProjectId, input.ProjectGoalBodyJson);
         return new(ContainerAccepted(), new ConversationTransition([], [created], DateTimeOffset.UtcNow));
 
         ConversationCommandOutcomeResult ContainerAccepted() => new(ConversationCommandOutcome.Accepted,
@@ -193,7 +194,7 @@ public sealed class ConversationGrain(
     {
         // Message-shape validation comes first: a malformed message must never reach the
         // idempotency lookup under Guid.Empty where unrelated bad commands would collide.
-        if (input.CommandId == Guid.Empty || string.IsNullOrWhiteSpace(input.Mission) || string.IsNullOrWhiteSpace(input.Input))
+        if (input.CommandId == Guid.Empty || string.IsNullOrWhiteSpace(input.Mission) || ConversationBodyJson.Reference(input.InputBodyJson) is null)
             return CommandOutcome(ConversationCommandOutcome.Invalid,
                 "A Project Mission run requires a command id, a mission, and non-blank input.");
 
@@ -216,7 +217,7 @@ public sealed class ConversationGrain(
             input.CommandId, Address.ConversationId,
             ConversationDeterministicIds.ProjectMissionRun(input.CommandId),
             ConversationCommandKind.StartMission,
-            input.Mission, input.Input, [], null, State.ProjectGoal, launch);
+            input.Mission, BodyRef(input.InputBodyJson), [], null, ConversationBodyJson.Reference(State.ProjectGoalBodyJson), launch);
 
         var existing = await eventStore.FindByEventIdAsync(Address, input.CommandId, CancellationToken.None);
         if (existing is not null)
@@ -268,7 +269,7 @@ public sealed class ConversationGrain(
         var ct = CancellationToken.None;
         if (State.Purpose != ConversationPurpose.MissionConversation || State.ProjectId is null)
             return CommandOutcome(ConversationCommandOutcome.Conflict, "This conversation is not a Mission Conversation.");
-        if (input.CommandId == Guid.Empty || (!input.Retry && string.IsNullOrWhiteSpace(input.Text)))
+        if (input.CommandId == Guid.Empty || (!input.Retry && ConversationBodyJson.Reference(input.TextBodyJson) is null))
             return CommandOutcome(ConversationCommandOutcome.Invalid, "A turn requires a command id and text.");
         var launch = DeserializeMissionHands(State.MissionConversationLaunchJson,
             ConversationContractsJsonContext.Default.DurableMissionLaunch);
@@ -292,19 +293,20 @@ public sealed class ConversationGrain(
         }
         if (State.ActiveRunId is not null)
             return CommandOutcome(ConversationCommandOutcome.RunAlreadyActive, "This Mission Conversation already has an active turn.");
-        var text = input.Retry ? original!.Goal : input.Text;
+        // A retry reuses the original goal's stored body; nothing is re-sent.
+        var goal = input.Retry ? original!.Goal : BodyRef(input.TextBodyJson);
         var command = new ConversationCommand(input.CommandId, Address.ConversationId,
             ConversationDeterministicIds.MissionTurnAttempt(input.CommandId), ConversationCommandKind.StartMission,
-            "Durable", text!, [], null, Launch: launch, TurnId: turnId);
-        command = command with { MissionInput = await ComposeMissionInputAsync(command, turnId.Value, ct) };
-        return PlanRunStart(command);
+            "Durable", goal, [], null, Launch: launch, TurnId: turnId);
+        var memory = await ComposeMissionInputAsync(command, turnId.Value, ct);
+        return PlanRunStart(command with { MissionInput = memory?.Reference }, memory?.Text, []);
     }
 
     public Task<ConversationCommandOutcomeResult> AcceptEvaluationCreateAsync(EvaluationCreateInput input)
     {
-        var request = JsonSerializer.Deserialize(input.RequestJson, ConversationContractsJsonContext.Default.StartEvaluationRequest);
+        var request = JsonSerializer.Deserialize(input.RequestJson, ConversationContractsJsonContext.Default.StartEvaluationIngress);
         if (request is null || request.EvaluationResultId == Guid.Empty || request.ProjectId == Guid.Empty || request.MissionId == Guid.Empty ||
-            request.MissionVersionId == Guid.Empty || request.EvaluationCaseId == Guid.Empty || request.CandidateRevision <= 0 || string.IsNullOrWhiteSpace(request.Input) ||
+            request.MissionVersionId == Guid.Empty || request.EvaluationCaseId == Guid.Empty || request.CandidateRevision <= 0 || !ConversationBodies.IsValid(request.Input) ||
             request.Launch.MissionVersionId != request.MissionVersionId || !string.Equals(request.Launch.DefinitionHash, request.DefinitionHash, StringComparison.Ordinal))
             return Task.FromResult(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Invalid, null, "The evaluation request is invalid."));
         if (!DurableMissionPackageAdmission.TryValidate(request.Launch, out var reason))
@@ -312,7 +314,7 @@ public sealed class ConversationGrain(
         return CommitTransitionAsync(() => Task.FromResult(DecideEvaluationCreate(request)));
     }
 
-    private Decision<ConversationCommandOutcomeResult> DecideEvaluationCreate(StartEvaluationRequest request)
+    private Decision<ConversationCommandOutcomeResult> DecideEvaluationCreate(StartEvaluationIngress request)
     {
         if (State.Purpose == ConversationPurpose.Evaluation)
             return State.EvaluationResultId == request.EvaluationResultId
@@ -390,12 +392,7 @@ public sealed class ConversationGrain(
         var progress = new ConversationProgress(
             input.CommandId, Address.ConversationId, activeRunId, ConversationEventKind.ToolResult, ConversationParticipant.Implementer,
             null, null, null, null, null,
-            new ConversationToolResult(input.ToolRequestId, input.Content, input.IsError), null, null, DateTimeOffset.UtcNow);
-        if (!FitsInline(ProgressEvent(progress, State.LastSequence + 1), out var eventByteCount))
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.Invalid, null,
-                $"Tool result content ({eventByteCount} bytes as an event) exceeds the " +
-                $"{ConversationJsonLimits.MaxInlineEventJsonBytes}-byte limit.");
+            new ConversationToolResultWire(input.ToolRequestId, BodyRef(input.ContentBodyJson), input.IsError), null, null, DateTimeOffset.UtcNow);
         var progressJson = JsonSerializer.Serialize(progress, ConversationContractsJsonContext.Default.ConversationProgress);
 
         // Reuses RecordProgressAsync's expected-request/deterministic-continuation semantics rather
@@ -489,13 +486,13 @@ public sealed class ConversationGrain(
 
     private Decision<MissionHandsGrainResult> DecideMissionHandsRequest(MissionHandsRequestInput input)
     {
-        var request = JsonSerializer.Deserialize(input.RequestJson, ConversationContractsJsonContext.Default.MissionToolRequest);
+        var request = JsonSerializer.Deserialize(input.RequestWireJson, ConversationContractsJsonContext.Default.MissionToolRequestWire);
         if (!Exists || request is null || request.ConversationId != Address.ConversationId || request.ToolRequestId == Guid.Empty ||
             request.TurnAttemptId == Guid.Empty || string.IsNullOrWhiteSpace(request.ToolName) ||
-            string.IsNullOrWhiteSpace(input.OpaqueContinuation) || State.MissionHandsLaunchJson is null)
+            ConversationBodyJson.Reference(input.ContinuationBodyJson) is not { Utf8Bytes: > 0 } || State.MissionHandsLaunchJson is null)
             return Done(MissionHandsReject("Invalid mission hands request."));
         var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
-            ConversationContractsJsonContext.Default.MissionToolRequest);
+            ConversationContractsJsonContext.Default.MissionToolRequestWire);
         if (outstanding is not null)
             return Done(outstanding.ToolRequestId == request.ToolRequestId
                 ? MissionHandsAccept(State.MissionHandsAttachmentJson is null ? MissionHandsStatus.AwaitingHands : MissionHandsStatus.Attached,
@@ -507,18 +504,20 @@ public sealed class ConversationGrain(
         var now = DateTimeOffset.UtcNow;
         var requested = new ConversationEvent(request.ToolRequestId, 1, Address.ConversationId, State.ActiveRunId,
             State.LastSequence + 1, ConversationEventKind.MissionHandsRequested, ConversationParticipant.Forge,
-            null, null, null, null, null, null, null, null, now, MissionHandsRequest: request);
-        var fact = new HandsRequested(JsonSerializer.Serialize(request, ConversationContractsJsonContext.Default.MissionToolRequest),
-            input.OpaqueContinuation);
+            null, null, null, null, null, null, null, null, now, MissionHandsRequest: ClientRequest(request));
+        var requestedBodies = new ConversationEventBodies(HandsArguments: request.Arguments);
+        var fact = new HandsRequested(JsonSerializer.Serialize(request, ConversationContractsJsonContext.Default.MissionToolRequestWire),
+            input.ContinuationBodyJson!);
         if (State.MissionHandsAttachmentJson is not null)
-            return new(MissionHandsAccept(MissionHandsStatus.Attached, requested.Sequence), EventTransition(requested, fact));
+            return new(MissionHandsAccept(MissionHandsStatus.Attached, requested.Sequence),
+                new ConversationTransition([ToTransitionEvent(requested, requestedBodies)], [fact], now));
 
         var awaiting = new ConversationEvent(ConversationDeterministicIds.MissionHandsAwaiting(request.ToolRequestId), 1,
             Address.ConversationId, State.ActiveRunId, requested.Sequence + 1,
             ConversationEventKind.MissionHandsAwaiting, ConversationParticipant.Forge, null, null,
             "Awaiting a live Application/Bob attachment.", null, null, null, null, null, now);
         return new(MissionHandsAccept(MissionHandsStatus.AwaitingHands, awaiting.Sequence),
-            new ConversationTransition([ToTransitionEvent(requested), ToTransitionEvent(awaiting)], [fact], now));
+            new ConversationTransition([ToTransitionEvent(requested, requestedBodies), ToTransitionEvent(awaiting)], [fact], now));
     }
 
     public Task<MissionHandsGrainResult> AcceptMissionHandsResultAsync(MissionHandsJsonInput input) =>
@@ -526,13 +525,13 @@ public sealed class ConversationGrain(
 
     private async Task<Decision<MissionHandsGrainResult>> DecideMissionHandsResultAsync(MissionHandsJsonInput input)
     {
-        var result = JsonSerializer.Deserialize(input.Json, ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest);
+        var result = JsonSerializer.Deserialize(input.Json, ConversationContractsJsonContext.Default.SubmitMissionToolResultIngress);
         if (!Exists || result is null || result.ConversationId != Address.ConversationId || result.AttachmentId == Guid.Empty ||
             result.TurnAttemptId == Guid.Empty || result.CommandId == Guid.Empty || result.ToolRequestId == Guid.Empty ||
             !Enum.IsDefined(result.Outcome))
             return Done(MissionHandsReject("Invalid mission hands result."));
         var canonicalResult = JsonSerializer.Serialize(result,
-            ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest);
+            ConversationContractsJsonContext.Default.SubmitMissionToolResultIngress);
         if (State.MissionHandsCompletedCommandId == result.CommandId &&
             State.MissionHandsCompletedToolRequestId == result.ToolRequestId)
             return Done(State.MissionHandsCompletedResultJson == canonicalResult
@@ -543,12 +542,12 @@ public sealed class ConversationGrain(
         var attachment = DeserializeMissionHands(State.MissionHandsAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
         var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
-            ConversationContractsJsonContext.Default.MissionToolRequest);
+            ConversationContractsJsonContext.Default.MissionToolRequestWire);
         if (attachment?.AttachmentId != result.AttachmentId || outstanding is null ||
             outstanding.ToolRequestId != result.ToolRequestId || outstanding.TurnAttemptId != result.TurnAttemptId ||
             !State.MissionHandsInFlight)
             return Done(MissionHandsReject("The mission hands result is wrong, late, or detached."));
-        if (string.IsNullOrWhiteSpace(State.MissionHandsContinuation))
+        if (ConversationBodyJson.Reference(State.MissionHandsContinuationBodyJson) is null)
             return Done(MissionHandsReject("The outstanding mission hands request has no saved continuation; retry the turn."));
 
         var startCommand = JsonSerializer.Deserialize(State.ActiveStartCommandJson
@@ -559,27 +558,25 @@ public sealed class ConversationGrain(
         {
             CommandId = ConversationDeterministicIds.MissionHandsContinuation(result.ToolRequestId),
             Kind = ConversationCommandKind.ContinueAfterTool,
-            ToolResult = new ConversationToolResult(result.ToolRequestId, result.Content ?? result.Reason ?? string.Empty,
+            ToolResult = new ConversationToolResultWire(result.ToolRequestId, result.Content ?? result.Reason,
                 result.Outcome != MissionToolOutcome.Succeeded),
-            OpaqueContinuation = State.MissionHandsContinuation,
+            OpaqueContinuation = ConversationBodyJson.Reference(State.MissionHandsContinuationBodyJson),
             ProviderToolCallId = outstanding.ProviderToolCallId,
             // The runner resumes from the continuation; turn memory is start-only (Phase 53.3).
             MissionInput = null,
         };
         var fact = new ConversationEvent(result.CommandId, 1, Address.ConversationId, State.ActiveRunId,
             State.LastSequence + 1, ConversationEventKind.MissionHandsResult, ConversationParticipant.Forge,
-            null, result.Content, result.Reason, null, null, null, null, null, DateTimeOffset.UtcNow,
+            null, null, null, null, null, null, null, null, DateTimeOffset.UtcNow,
             MissionHandsOutcome: result.Outcome);
         // The result's command id is client-chosen and becomes an event id: a reuse of any recorded
-        // event id, or content past the inline bound, is a typed rejection, never a storage failure.
+        // event id is a typed rejection, never a storage failure.
         if (await eventStore.FindByEventIdAsync(Address, result.CommandId, CancellationToken.None) is not null)
             return Done(MissionHandsReject("The mission hands result command id was already used."));
-        if (!FitsInline(fact, out _))
-            return Done(MissionHandsReject(
-                $"The mission hands result exceeds the {ConversationJsonLimits.MaxInlineEventJsonBytes}-byte inline limit."));
         // The one deterministic continuation is owed in the same transition that terminalizes the
         // request, so no second result can ever reach a later dispatch.
         return new(MissionHandsAccept(MissionHandsStatus.Completed, fact.Sequence), EventTransition(fact,
+            new ConversationEventBodies(Text: result.Content, Reason: result.Reason),
             new HandsResultAccepted(result.ToolRequestId, result.CommandId, canonicalResult, fact.Sequence, continuation.CommandId),
             Owed(continuation)));
     }
@@ -596,7 +593,7 @@ public sealed class ConversationGrain(
         var pendingAttachment = DeserializeMissionHands(State.MissionHandsPendingAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
         var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
-            ConversationContractsJsonContext.Default.MissionToolRequest);
+            ConversationContractsJsonContext.Default.MissionToolRequestWire);
         if (!Exists || query is null || query.ConversationId != Address.ConversationId)
             return Task.FromResult(MissionHandsWorkReject("The mission hands attachment is stale or foreign."));
         if (State.MissionHandsInFlight && pendingAttachment?.AttachmentId == query.AttachmentId &&
@@ -604,6 +601,7 @@ public sealed class ConversationGrain(
             return Task.FromResult(MissionHandsWork(MissionHandsStatus.InFlight, pendingAttachment, null, State.LastSequence));
         if (attachment?.AttachmentId != query.AttachmentId || attachment.ApplicationSessionId != query.ApplicationSessionId)
             return Task.FromResult(MissionHandsWorkReject("The mission hands attachment is stale or foreign."));
+
 
         var status = State.MissionHandsCancelled ? MissionHandsStatus.Cancelled :
             State.MissionHandsInterrupted ? MissionHandsStatus.Interrupted :
@@ -628,17 +626,17 @@ public sealed class ConversationGrain(
         var pendingAttachment = DeserializeMissionHands(State.MissionHandsPendingAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
         var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
-            ConversationContractsJsonContext.Default.MissionToolRequest);
+            ConversationContractsJsonContext.Default.MissionToolRequestWire);
         if (!Exists || query is null || query.ConversationId != Address.ConversationId)
-            return Done(MissionHandsWorkReject("There is no current mission hands request for this attachment."));
+            return Done(ClaimReject("There is no current mission hands request for this attachment."));
         if (State.MissionHandsInFlight && pendingAttachment?.AttachmentId == query.AttachmentId &&
             pendingAttachment.ApplicationSessionId == query.ApplicationSessionId)
-            return Done(MissionHandsWork(MissionHandsStatus.InFlight, pendingAttachment, null, State.LastSequence));
+            return Done(ClaimResult(MissionHandsStatus.InFlight, null));
         if (attachment?.AttachmentId != query.AttachmentId || attachment.ApplicationSessionId != query.ApplicationSessionId ||
             outstanding is null || State.MissionHandsCancelled)
-            return Done(MissionHandsWorkReject("There is no current mission hands request for this attachment."));
+            return Done(ClaimReject("There is no current mission hands request for this attachment."));
         if (State.MissionHandsInFlight)
-            return Done(MissionHandsWork(MissionHandsStatus.InFlight, attachment, null, State.LastSequence));
+            return Done(ClaimResult(MissionHandsStatus.InFlight, null));
 
         var fact = new ConversationEvent(ConversationDeterministicIds.MissionHandsClaim(outstanding.ToolRequestId, attachment.AttachmentId), 1,
             Address.ConversationId, State.ActiveRunId, State.LastSequence + 1,
@@ -647,8 +645,10 @@ public sealed class ConversationGrain(
         // The claim id is (request, attachment): an attachment re-registered under the same id after
         // a detach cannot claim the same request twice.
         if (await eventStore.FindByEventIdAsync(Address, fact.EventId, CancellationToken.None) is not null)
-            return Done(MissionHandsWorkReject("This attachment already claimed this mission hands request; attach with a new id."));
-        return new(MissionHandsWork(MissionHandsStatus.InFlight, attachment, outstanding, fact.Sequence),
+            return Done(ClaimReject("This attachment already claimed this mission hands request; attach with a new id."));
+        // B13: the claim reply carries no payload. Only the winning claim names the request; Bob
+        // then reads it, arguments included, through GetMissionHandsWork.
+        return new(ClaimResult(MissionHandsStatus.InFlight, outstanding.ToolRequestId),
             EventTransition(fact, new HandsClaimed()));
     }
 
@@ -661,7 +661,7 @@ public sealed class ConversationGrain(
         var attachment = DeserializeMissionHands(State.MissionHandsAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
         var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
-            ConversationContractsJsonContext.Default.MissionToolRequest);
+            ConversationContractsJsonContext.Default.MissionToolRequestWire);
         if (!Exists || request is null || request.ConversationId != Address.ConversationId ||
             attachment?.AttachmentId != request.AttachmentId || outstanding?.ToolRequestId != request.ToolRequestId || State.MissionHandsCancelled)
             return Done(MissionHandsReject("The mission hands confirmation is stale, foreign, or already terminal."));
@@ -681,12 +681,12 @@ public sealed class ConversationGrain(
 
     private Decision<MissionHandsGrainResult> DecideCancelMissionHandsAttempt(MissionHandsJsonInput input)
     {
-        var request = JsonSerializer.Deserialize(input.Json, ConversationContractsJsonContext.Default.CancelMissionHandsAttemptRequest);
+        var request = JsonSerializer.Deserialize(input.Json, ConversationContractsJsonContext.Default.CancelMissionHandsAttemptIngress);
         var attachment = DeserializeMissionHands(State.MissionHandsAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
         var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
-            ConversationContractsJsonContext.Default.MissionToolRequest);
-        if (!Exists || request is null || request.ConversationId != Address.ConversationId || string.IsNullOrWhiteSpace(request.Reason) ||
+            ConversationContractsJsonContext.Default.MissionToolRequestWire);
+        if (!Exists || request is null || request.ConversationId != Address.ConversationId || request.Reason is null ||
             attachment?.AttachmentId != request.AttachmentId)
             return Done(MissionHandsReject("The mission hands cancellation is stale, foreign, or already terminal."));
         if (State.MissionHandsCancelled)
@@ -696,18 +696,16 @@ public sealed class ConversationGrain(
         if (outstanding?.ToolRequestId != request.ToolRequestId || outstanding.TurnAttemptId != request.TurnAttemptId)
             return Done(MissionHandsReject("The mission hands cancellation is stale, foreign, or already terminal."));
 
-        var cancellation = new SubmitMissionToolResultRequest(Address.ConversationId, request.AttachmentId, request.TurnAttemptId,
+        var cancellation = new SubmitMissionToolResultIngress(Address.ConversationId, request.AttachmentId, request.TurnAttemptId,
             ConversationDeterministicIds.MissionHandsCancellation(request.ToolRequestId), request.ToolRequestId,
             MissionToolOutcome.Cancelled, null, request.Reason);
         var fact = new ConversationEvent(cancellation.CommandId, 1, Address.ConversationId, State.ActiveRunId,
             State.LastSequence + 1, ConversationEventKind.MissionHandsCancelled, ConversationParticipant.Forge,
-            null, null, request.Reason, null, null, null, null, null, DateTimeOffset.UtcNow, MissionHandsOutcome: MissionToolOutcome.Cancelled);
-        if (!FitsInline(fact, out _))
-            return Done(MissionHandsReject(
-                $"The mission hands cancellation reason exceeds the {ConversationJsonLimits.MaxInlineEventJsonBytes}-byte inline limit."));
-        var resultJson = JsonSerializer.Serialize(cancellation, ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest);
+            null, null, null, null, null, null, null, null, DateTimeOffset.UtcNow, MissionHandsOutcome: MissionToolOutcome.Cancelled);
+        var resultJson = JsonSerializer.Serialize(cancellation, ConversationContractsJsonContext.Default.SubmitMissionToolResultIngress);
         return new(MissionHandsAccept(MissionHandsStatus.Cancelled, fact.Sequence),
-            EventTransition(fact, new HandsCancelled(request.ToolRequestId, cancellation.CommandId, resultJson, fact.Sequence)));
+            EventTransition(fact, new ConversationEventBodies(Reason: request.Reason),
+                new HandsCancelled(request.ToolRequestId, cancellation.CommandId, resultJson, fact.Sequence)));
     }
 
     /// <summary>Terminalizes unknown in-flight work after a fresh attachment has reconnected but
@@ -725,7 +723,7 @@ public sealed class ConversationGrain(
         var pendingAttachment = DeserializeMissionHands(State.MissionHandsPendingAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
         var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
-            ConversationContractsJsonContext.Default.MissionToolRequest);
+            ConversationContractsJsonContext.Default.MissionToolRequestWire);
         if (!Exists || recovery is null || recovery.ConversationId != Address.ConversationId)
             return Done(MissionHandsReject("The mission hands recovery attachment is stale or foreign."));
         if (State.MissionHandsInterrupted && activeAttachment?.AttachmentId == recovery.AttachmentId &&
@@ -738,9 +736,10 @@ public sealed class ConversationGrain(
             return Done(MissionHandsReject("There is no unknown in-flight mission hands request to recover."));
 
         const string reason = "Mission hands execution was interrupted before Host could prove the prior Bob stopped.";
-        var terminal = new SubmitMissionToolResultRequest(Address.ConversationId, recovery.AttachmentId,
+        // The fixed reason is Forge text, not a body: it lives on the event and the fact, not the result record.
+        var terminal = new SubmitMissionToolResultIngress(Address.ConversationId, recovery.AttachmentId,
             outstanding.TurnAttemptId, ConversationDeterministicIds.MissionHandsInterruption(outstanding.ToolRequestId),
-            outstanding.ToolRequestId, MissionToolOutcome.Interrupted, null, reason);
+            outstanding.ToolRequestId, MissionToolOutcome.Interrupted, null, null);
         var fact = new ConversationEvent(terminal.CommandId, 1, Address.ConversationId, State.ActiveRunId,
             State.LastSequence + 1, ConversationEventKind.MissionHandsInterrupted, ConversationParticipant.Forge,
             null, null, reason, null, null, null, null, null, DateTimeOffset.UtcNow,
@@ -748,7 +747,7 @@ public sealed class ConversationGrain(
         // The fresh attachment is promoted in the same transition as the terminal fact. It can
         // observe the outcome and later receive a newly requested operation, never this one.
         var interrupted = new HandsInterrupted(outstanding.ToolRequestId, terminal.CommandId,
-            JsonSerializer.Serialize(terminal, ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest),
+            JsonSerializer.Serialize(terminal, ConversationContractsJsonContext.Default.SubmitMissionToolResultIngress),
             reason, fact.Sequence,
             JsonSerializer.Serialize(pendingAttachment, ConversationContractsJsonContext.Default.MissionHandsAttachment));
         return new(MissionHandsAccept(MissionHandsStatus.Interrupted, fact.Sequence), EventTransition(fact, interrupted));
@@ -763,7 +762,7 @@ public sealed class ConversationGrain(
 
         return progress.Kind == ConversationEventKind.MissionHandsRequested
             ? await RecordProgressHandsRequestAsync(progress)
-            : await CommitTransitionAsync(() => DecideProgressAsync(progress));
+            : await CommitTransitionAsync(() => DecideProgressAsync(progress, input.ForgeReason));
     }
 
     /// <summary>Checks that apply to every progress fact before it may touch this conversation.</summary>
@@ -805,14 +804,14 @@ public sealed class ConversationGrain(
             activeStart?.Launch is null || pinnedLaunch is null || !DurableMissionLaunchComparison.SameLaunch(activeStart.Launch, pinnedLaunch))
             return ProgressRejected("The mission hands request is not correlated to the current Host-dispatched generic command.");
         var hands = await RecordMissionHandsRequestAsync(new MissionHandsRequestInput(JsonSerializer.Serialize(
-            progress.MissionHandsRequest, ConversationContractsJsonContext.Default.MissionToolRequest),
-            progress.OpaqueContinuation ?? string.Empty));
+            progress.MissionHandsRequest, ConversationContractsJsonContext.Default.MissionToolRequestWire),
+            ConversationBodyJson.Serialize(progress.OpaqueContinuation)));
         return hands.Accepted
             ? new ConversationProgressAcceptance(ConversationProgressOutcome.Appended, State.LastSequence, null)
             : ProgressRejected("Mission hands request was rejected.");
     }
 
-    private async Task<Decision<ConversationProgressAcceptance>> DecideProgressAsync(ConversationProgress progress)
+    private async Task<Decision<ConversationProgressAcceptance>> DecideProgressAsync(ConversationProgress progress, string? forgeReason)
     {
         if (RejectProgress(progress) is { } rejected)
             return Done(rejected);
@@ -824,7 +823,7 @@ public sealed class ConversationGrain(
                 return Done(ProgressRejected("Tool result does not match the expected outstanding tool request."));
         }
 
-        var planned = ProgressEvent(progress, State.LastSequence + 1);
+        var (planned, plannedBodies) = ProgressEvent(progress, State.LastSequence + 1, forgeReason);
 
         var existing = await eventStore.FindByEventIdAsync(Address, progress.EventId, CancellationToken.None);
         if (existing is not null)
@@ -832,15 +831,16 @@ public sealed class ConversationGrain(
             var existingJson = JsonSerializer.Serialize(existing.Event, ConversationContractsJsonContext.Default.ConversationEvent);
             var plannedAtExistingSequence = JsonSerializer.Serialize(
                 planned with { Sequence = existing.Event.Sequence }, ConversationContractsJsonContext.Default.ConversationEvent);
+            var sameBodies = ConversationBodyJson.Serialize(existing.Bodies) == ConversationBodyJson.Serialize(plannedBodies);
 
-            return Done(string.Equals(existingJson, plannedAtExistingSequence, StringComparison.Ordinal)
+            return Done(sameBodies && string.Equals(existingJson, plannedAtExistingSequence, StringComparison.Ordinal)
                 ? new ConversationProgressAcceptance(ConversationProgressOutcome.AlreadyRecorded, existing.Event.Sequence, null)
                 : ProgressRejected("Event ID already recorded with different content."));
         }
 
         var appended = new ConversationProgressAcceptance(ConversationProgressOutcome.Appended, planned.Sequence, null);
         if (progress.Kind != ConversationEventKind.ToolResult)
-            return new(appended, EventTransition(planned));
+            return new(appended, EventTransition(planned, plannedBodies));
 
         // A valid ToolResult deterministically owes a ContinueAfterTool dispatch derived from the
         // active run's own StartMission command — never a fresh Guid.
@@ -857,7 +857,7 @@ public sealed class ConversationGrain(
             // The runner resumes from the continuation; turn memory is start-only (Phase 53.3).
             MissionInput = null,
         };
-        return new(appended, EventTransition(planned, Owed(continuation)));
+        return new(appended, EventTransition(planned, plannedBodies, Owed(continuation)));
     }
 
     public Task<ConversationProgressAcceptance> PublishDeltaAsync(ConversationProgressInput input)
@@ -874,9 +874,9 @@ public sealed class ConversationGrain(
 
         var delta = new ConversationEvent(
             progress.EventId, 1, progress.ConversationId, progress.RunId, State.LastSequence,
-            progress.Kind, progress.Participant, progress.Attempt, progress.Text, null,
+            progress.Kind, progress.Participant, progress.Attempt, progress.DeltaText, null,
             null, null, null, null, null, progress.OccurredAtUtc);
-        notifier.Publish(Address, delta);
+        notifier.Publish(Address, new ConversationEventRow(delta, null));
         return Task.FromResult(new ConversationProgressAcceptance(
             ConversationProgressOutcome.Published, State.LastSequence, null));
     }
@@ -894,19 +894,29 @@ public sealed class ConversationGrain(
             DeserializeMissionHands(State.MissionConversationLaunchJson,
                 ConversationContractsJsonContext.Default.DurableMissionLaunch), State.EvaluationResultId,
             State.EvaluationTurnId, State.EvaluationTurnAttemptId,
-            State.EvaluationTerminalSummary, State.EvaluationTerminalReason);
+            null, State.EvaluationTerminalReason);
+        // The evaluation's summary and runner reason are bodies: the serving adapter hydrates them.
+        var bodiesJson = State.EvaluationTerminalSummaryBodyJson is null && State.EvaluationTerminalReasonBodyJson is null
+            ? null
+            : ConversationBodyJson.Serialize(new ConversationSnapshotBodies(
+                ConversationBodyJson.Reference(State.EvaluationTerminalSummaryBodyJson),
+                ConversationBodyJson.Reference(State.EvaluationTerminalReasonBodyJson)));
 
         return Task.FromResult(new ConversationSnapshotResult(
-            JsonSerializer.Serialize(snapshot, ConversationContractsJsonContext.Default.ConversationSnapshot)));
+            JsonSerializer.Serialize(snapshot, ConversationContractsJsonContext.Default.ConversationSnapshot), bodiesJson));
     }
 
     public async Task<ConversationEventBatch> ReadAfterAsync(long sequence)
     {
         var events = new List<string>();
-        await foreach (var evt in eventStore.ReadAfterAsync(Address, sequence, CancellationToken.None))
-            events.Add(JsonSerializer.Serialize(evt, ConversationContractsJsonContext.Default.ConversationEvent));
+        var bodyJson = new List<string?>();
+        await foreach (var row in eventStore.ReadAfterAsync(Address, sequence, CancellationToken.None))
+        {
+            events.Add(JsonSerializer.Serialize(row.Event, ConversationContractsJsonContext.Default.ConversationEvent));
+            bodyJson.Add(ConversationBodyJson.Serialize(row.Bodies));
+        }
 
-        return new ConversationEventBatch([.. events]);
+        return new ConversationEventBatch([.. events], [.. bodyJson]);
     }
 
     public async Task<ConversationProjectReadResult> ReadProjectRunsAsync(long? anchor, long? before)
@@ -1020,8 +1030,9 @@ public sealed class ConversationGrain(
     /// or a caller-owned turn map.</summary>
     private async Task<ConversationCommand?> FindMissionTurnAsync(Guid turnId, CancellationToken ct)
     {
-        await foreach (var item in eventStore.ReadAfterAsync(Address, 0, ct))
+        await foreach (var row in eventStore.ReadAfterAsync(Address, 0, ct))
         {
+            var item = row.Event;
             if (item.Kind != ConversationEventKind.UserMessage)
                 continue;
             var stored = await eventStore.FindByEventIdAsync(Address, item.EventId, ct);
@@ -1034,38 +1045,54 @@ public sealed class ConversationGrain(
         return null;
     }
 
-    // -- Mission Conversation memory (Phase 53.3) --------------------------------------------------
+    // -- Mission Conversation memory (Phase 53.3, bodies Phase 54 Task 8) ---------------------------
 
     private const int MissionMemoryPageSize = 200;
     private const int MissionMemoryMinimumBytes = 1024;
 
-    /// <summary>One prior turn as the model sees it: its latest attempt's user text, terminal
-    /// status, and last participant message.</summary>
+    /// <summary>One prior turn as stored: its latest attempt's user message body, terminal status,
+    /// and last participant message body.</summary>
+    private sealed record MissionMemoryTurnBodies(ConversationBodyReference? User, ConversationRunStatus? Status, ConversationBodyReference? Answer)
+    {
+        public int Bytes => (User?.Utf8Bytes ?? 0) + (Answer?.Utf8Bytes ?? 0);
+    }
+
+    /// <summary>One prior turn as the model sees it.</summary>
     private sealed record MissionMemoryTurn(string UserText, ConversationRunStatus? Status, string? Answer);
 
     /// <summary>Composes the model input for a new Mission Conversation turn: prior turns, oldest
-    /// first, then the new message, rendered by Core's <c>Conversation</c>. The budget is the fixed
-    /// start-command bound minus this command without memory; the oldest turns are dropped first.
-    /// Null — the runner then uses <c>Goal</c> alone — when there is no prior turn, under
-    /// <see cref="MissionMemoryMinimumBytes"/> remains, or no prior turn fits.</summary>
-    private async Task<string?> ComposeMissionInputAsync(ConversationCommand command, Guid turnId, CancellationToken ct)
+    /// first, then the new message, rendered by Core's <c>Conversation</c> within the fixed
+    /// <see cref="ConversationJsonLimits.MaxMissionInputBytes"/> budget (B14); the oldest turns are
+    /// dropped first and a turn larger than the budget is left out. Null — the runner then uses the
+    /// goal alone — when the new message leaves under <see cref="MissionMemoryMinimumBytes"/>, or no
+    /// prior turn fits. Reads bodies only; the composed text is written to Blob at send (D10).</summary>
+    private async Task<(ConversationBodyReference Reference, string Text)?> ComposeMissionInputAsync(
+        ConversationCommand command, Guid turnId, CancellationToken ct)
     {
-        var available = ConversationJsonLimits.MaxStartCommandJsonBytes - CommandJsonBytes(command);
+        var available = ConversationJsonLimits.MaxMissionInputBytes - command.Goal.Utf8Bytes;
         if (available < MissionMemoryMinimumBytes)
             return null;
 
         var turns = await ReadRecentMissionTurnsAsync(available, turnId, ct);
-        return turns.Count == 0 ? null : FitMissionInput(command, turns);
+        if (turns.Count == 0)
+            return null;
+
+        var input = FitMissionInput(await bodies.ReadAsync(Address, command.Goal, ct), turns);
+        if (input is null)
+            return null;
+        var reference = ConversationBodies.Reference(
+            ConversationDeterministicIds.Body(command.CommandId, ConversationBodyFields.MissionInput), Encoding.UTF8.GetBytes(input));
+        return (reference, input);
     }
 
-    /// <summary>Pages backward from the latest sequence with the existing range read, keeping only
-    /// each turn's latest attempt, until the collected text alone exceeds the budget. Excludes
+    /// <summary>Pages backward from the latest sequence, keeping only each turn's latest attempt,
+    /// until the collected body sizes exceed the budget, then reads those bodies. Excludes
     /// <paramref name="currentTurnId"/> so a retried turn is not also its own history.</summary>
     private async Task<List<MissionMemoryTurn>> ReadRecentMissionTurnsAsync(int available, Guid currentTurnId, CancellationToken ct)
     {
-        var attempts = new Dictionary<Guid, (ConversationRunStatus? Status, string? Answer)>();
+        var attempts = new Dictionary<Guid, (ConversationRunStatus? Status, ConversationBodyReference? Answer)>();
         var seenTurns = new HashSet<Guid>();
-        var newestFirst = new List<MissionMemoryTurn>();
+        var newestFirst = new List<MissionMemoryTurnBodies>();
         long rawBytes = 0;
         var through = State.LastSequence;
         while (through > 0 && rawBytes < available)
@@ -1075,25 +1102,38 @@ public sealed class ConversationGrain(
             for (var i = page.Length - 1; i >= 0; i--)
             {
                 var turn = await FoldMissionMemoryEventAsync(page[i], attempts, seenTurns, currentTurnId, ct);
-                if (turn is null)
-                    continue;
+                if (turn is null || turn.Bytes > available)
+                    continue; // B14: a turn larger than the whole budget is left out of memory.
                 newestFirst.Add(turn);
-                rawBytes += Encoding.UTF8.GetByteCount(turn.UserText) + Encoding.UTF8.GetByteCount(turn.Answer ?? string.Empty);
+                rawBytes += turn.Bytes;
             }
             through = after;
         }
 
         newestFirst.Reverse();
-        return newestFirst;
+        return await ReadMissionTurnsAsync(newestFirst, ct);
+    }
+
+    private async Task<List<MissionMemoryTurn>> ReadMissionTurnsAsync(List<MissionMemoryTurnBodies> turns, CancellationToken ct)
+    {
+        var read = new List<MissionMemoryTurn>(turns.Count);
+        foreach (var turn in turns)
+        {
+            var user = turn.User is null ? string.Empty : await bodies.ReadAsync(Address, turn.User, ct);
+            var answer = turn.Answer is null ? null : await bodies.ReadAsync(Address, turn.Answer, ct);
+            read.Add(new MissionMemoryTurn(user, turn.Status, answer));
+        }
+        return read;
     }
 
     /// <summary>Folds one event, read newest first, into its attempt. Returns a turn only when the
     /// event is the <c>UserMessage</c> of a turn's latest attempt, by which point every later
     /// event of that attempt has already been folded.</summary>
-    private async Task<MissionMemoryTurn?> FoldMissionMemoryEventAsync(ConversationEvent item,
-        Dictionary<Guid, (ConversationRunStatus? Status, string? Answer)> attempts, HashSet<Guid> seenTurns,
+    private async Task<MissionMemoryTurnBodies?> FoldMissionMemoryEventAsync(ConversationEventRow row,
+        Dictionary<Guid, (ConversationRunStatus? Status, ConversationBodyReference? Answer)> attempts, HashSet<Guid> seenTurns,
         Guid currentTurnId, CancellationToken ct)
     {
+        var item = row.Event;
         if (item.RunId is not { } attemptId)
             return null;
         attempts.TryGetValue(attemptId, out var attempt);
@@ -1102,8 +1142,8 @@ public sealed class ConversationGrain(
             case ConversationEventKind.RunStatus when attempt.Status is null && item.RunStatus is { } status && ConversationState.IsTerminal(status):
                 attempts[attemptId] = attempt with { Status = status };
                 return null;
-            case ConversationEventKind.ParticipantMessage when attempt.Answer is null && item.Text is not null:
-                attempts[attemptId] = attempt with { Answer = item.Text };
+            case ConversationEventKind.ParticipantMessage when attempt.Answer is null && row.Bodies?.Text is { } answer:
+                attempts[attemptId] = attempt with { Answer = answer };
                 return null;
             case ConversationEventKind.UserMessage:
                 var stored = await eventStore.FindByEventIdAsync(Address, item.EventId, ct);
@@ -1111,20 +1151,20 @@ public sealed class ConversationGrain(
                     stored.AcceptedCommandJson, ConversationContractsJsonContext.Default.ConversationCommand);
                 if (command?.TurnId is not { } turnId || turnId == currentTurnId || !seenTurns.Add(turnId))
                     return null;
-                return new MissionMemoryTurn(item.Text ?? string.Empty, attempt.Status, attempt.Answer);
+                return new MissionMemoryTurnBodies(row.Bodies?.Text, attempt.Status, attempt.Answer);
             default:
                 return null;
         }
     }
 
-    /// <summary>Drops the oldest turns until the whole command fits the same bound
-    /// <see cref="BeginRunAsync"/> enforces; never drops the new message.</summary>
-    private static string? FitMissionInput(ConversationCommand command, IReadOnlyList<MissionMemoryTurn> turns)
+    /// <summary>Drops the oldest turns until the rendered input fits the fixed budget; never drops
+    /// the new message.</summary>
+    private static string? FitMissionInput(string newMessage, IReadOnlyList<MissionMemoryTurn> turns)
     {
         for (var skip = 0; skip < turns.Count; skip++)
         {
-            var input = RenderMissionInput(turns.Skip(skip), command.Goal);
-            if (CommandJsonBytes(command with { MissionInput = input }) <= ConversationJsonLimits.MaxStartCommandJsonBytes)
+            var input = RenderMissionInput(turns.Skip(skip), newMessage);
+            if (Encoding.UTF8.GetByteCount(input) <= ConversationJsonLimits.MaxMissionInputBytes)
                 return input;
         }
 
@@ -1155,16 +1195,14 @@ public sealed class ConversationGrain(
         _ => "(no reply: run interrupted)",
     };
 
-    private static int CommandJsonBytes(ConversationCommand command) => Encoding.UTF8.GetByteCount(
-        JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand));
-
     /// <summary>Terminal cancellation is a durable no-op. The caller receives the already-stored
     /// status only when both the turn and attempt are the canonical pair.</summary>
     private async Task<ConversationEvent?> ReadTerminalMissionTurnAsync(Guid turnId, Guid attemptId, CancellationToken ct)
     {
         var matched = false;
-        await foreach (var item in eventStore.ReadAfterAsync(Address, 0, ct))
+        await foreach (var row in eventStore.ReadAfterAsync(Address, 0, ct))
         {
+            var item = row.Event;
             if (item.Kind != ConversationEventKind.UserMessage || item.RunId != attemptId)
                 continue;
             var stored = await eventStore.FindByEventIdAsync(Address, item.EventId, ct);
@@ -1193,7 +1231,7 @@ public sealed class ConversationGrain(
             existing.Event.RunId == command.RunId &&
             existing.Event.Kind == ConversationEventKind.UserMessage &&
             existing.Event.Participant == ConversationParticipant.User &&
-            existing.Event.Text == command.Goal &&
+            ConversationBodies.Same(existing.Bodies?.Text, command.Goal) &&
             existing.AcceptedCommandJson == reconstructedCommandJson;
 
         return isEqual
@@ -1212,7 +1250,7 @@ public sealed class ConversationGrain(
             existing.Event.ConversationId == Address.ConversationId &&
             existing.Event.Kind == ConversationEventKind.UserMessage &&
             existing.Event.Participant == ConversationParticipant.User &&
-            existing.Event.Text == input.Text;
+            ConversationBodies.Same(existing.Bodies?.Text, ConversationBodyJson.Reference(input.TextBodyJson));
 
         return isEqual
             ? new ConversationCommandOutcomeResult(
@@ -1231,7 +1269,8 @@ public sealed class ConversationGrain(
             existing.Event.Kind == ConversationEventKind.ToolResult &&
             existing.Event.Participant == ConversationParticipant.Implementer &&
             existing.Event.ToolResult is { } tr &&
-            tr.RequestId == input.ToolRequestId && tr.Content == input.Content && tr.IsError == input.IsError;
+            tr.RequestId == input.ToolRequestId && tr.IsError == input.IsError &&
+            ConversationBodies.Same(existing.Bodies?.ToolContent, ConversationBodyJson.Reference(input.ContentBodyJson));
 
         return isEqual
             ? new ConversationCommandOutcomeResult(
@@ -1328,7 +1367,7 @@ public sealed class ConversationGrain(
     private void PublishConfirmed(ConversationTransition transition)
     {
         foreach (var item in transition.Events)
-            notifier.Publish(Address, DeserializeEvent(item.EventJson));
+            notifier.Publish(Address, new ConversationEventRow(DeserializeEvent(item.EventJson), ConversationBodyJson.DeserializeEvent(item.BodiesJson)));
     }
 
     /// <summary>
@@ -1344,6 +1383,12 @@ public sealed class ConversationGrain(
         {
             var command = JsonSerializer.Deserialize(owed.CommandJson, ConversationContractsJsonContext.Default.ConversationCommand)
                 ?? throw new InvalidOperationException("Owed command JSON deserialized to null.");
+
+            // Host-composed memory is written from committed state just before the send, so every
+            // writer stores identical content under the command's reference (Phase 54 Task 8).
+            if (owed.MissionInputText is { } missionInput)
+                await bodies.WriteAsync(Address, command.MissionInput
+                    ?? throw new InvalidOperationException("Owed command has memory text but no reference."), missionInput, CancellationToken.None);
 
             // Every command is stamped with the conversation's owner at dispatch, so forge-runner
             // settles each run segment to that member (Phase 52.1). The owed JSON is unchanged.
@@ -1365,12 +1410,16 @@ public sealed class ConversationGrain(
             await this.UnregisterReminder(reminder);
     }
 
-    /// <summary>Plans a new run: the <c>UserMessage</c> (its event id is the command id, and its
-    /// receipt carries the accepted command) and the paired <c>RunStatus(Queued)</c> at the next two
-    /// sequences, the retained start command, and the owed StartMission send — one transition, so
-    /// the pair can never be split. The fixed start-command bound and the user message's inline
-    /// event bound are both checked here, so a too-large goal is a typed Invalid on every start path.</summary>
-    private Decision<ConversationCommandOutcomeResult> PlanRunStart(ConversationCommand command, params ConversationFact[] leadingFacts)
+    private Decision<ConversationCommandOutcomeResult> PlanRunStart(ConversationCommand command, params ConversationFact[] leadingFacts) =>
+        PlanRunStart(command, null, leadingFacts);
+
+    /// <summary>Plans a new run: the <c>UserMessage</c> (its event id is the command id, its body
+    /// is the goal, and its receipt carries the accepted command) and the paired
+    /// <c>RunStatus(Queued)</c> at the next two sequences, the retained start command, and the owed
+    /// StartMission send with any composed memory — one transition, so the pair can never be split.
+    /// The goal is a stored body, so only the command's own fixed bound is checked here.</summary>
+    private Decision<ConversationCommandOutcomeResult> PlanRunStart(
+        ConversationCommand command, string? missionInputText, ConversationFact[] leadingFacts)
     {
         var commandJson = JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand);
         var byteCount = Encoding.UTF8.GetByteCount(commandJson);
@@ -1381,20 +1430,17 @@ public sealed class ConversationGrain(
         var now = DateTimeOffset.UtcNow;
         var userMessage = new ConversationEvent(
             command.CommandId, 1, Address.ConversationId, command.RunId, State.LastSequence + 1,
-            ConversationEventKind.UserMessage, ConversationParticipant.User, null, command.Goal, null,
+            ConversationEventKind.UserMessage, ConversationParticipant.User, null, null, null,
             null, null, null, null, null, now);
-        if (!FitsInline(userMessage, out var userMessageBytes))
-            return CommandOutcome(ConversationCommandOutcome.Invalid,
-                $"The user message ({userMessageBytes} bytes as an event) exceeds the " +
-                $"{ConversationJsonLimits.MaxInlineEventJsonBytes}-byte inline limit.");
         var queued = new ConversationEvent(
             Guid.NewGuid(), 1, Address.ConversationId, command.RunId, userMessage.Sequence + 1,
             ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, null,
             null, null, null, null, ConversationRunStatus.Queued, now);
         var started = new RunStarted(commandJson, command.Launch?.Package is null ? null : command.CommandId);
         var transition = new ConversationTransition(
-            [new ConversationTransitionEvent(SerializeEvent(userMessage), commandJson), ToTransitionEvent(queued)],
-            [.. leadingFacts, started, new DispatchOwed(command.CommandId, commandJson)], now);
+            [new ConversationTransitionEvent(SerializeEvent(userMessage), commandJson,
+                ConversationBodyJson.Serialize(new ConversationEventBodies(Text: command.Goal))), ToTransitionEvent(queued)],
+            [.. leadingFacts, started, new DispatchOwed(command.CommandId, commandJson, missionInputText)], now);
 
         return new(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
                 new ConversationCommandAcceptance(Address.ConversationId, command.RunId, queued.Sequence,
@@ -1402,26 +1448,43 @@ public sealed class ConversationGrain(
             transition);
     }
 
-    /// <summary>Whether an event fits the inline bound however it is finally sequenced and stamped:
-    /// sized at the widest sequence and timestamp, so a re-decided commit can never cross the bound
-    /// a command path already checked. <paramref name="byteCount"/> is that worst-case size.</summary>
-    private static bool FitsInline(ConversationEvent @event, out int byteCount)
+    /// <summary>The stored event a progress fact becomes, with its body slots: every body field is
+    /// left empty in the event and named in the slots. <paramref name="forgeReason"/> is Host-authored
+    /// fixed text, which stays inline.</summary>
+    private static (ConversationEvent Event, ConversationEventBodies Bodies) ProgressEvent(
+        ConversationProgress progress, long sequence, string? forgeReason = null)
     {
-        byteCount = Encoding.UTF8.GetByteCount(SerializeEvent(
-            @event with { Sequence = long.MaxValue, OccurredAtUtc = DateTimeOffset.MaxValue }));
-        return byteCount <= ConversationJsonLimits.MaxInlineEventJsonBytes;
+        var @event = new ConversationEvent(
+            progress.EventId, 1, progress.ConversationId, progress.RunId, sequence,
+            progress.Kind, progress.Participant, progress.Attempt, null, forgeReason,
+            progress.Approval,
+            progress.ToolRequest is { } request ? new ConversationToolRequest(request.RequestId, request.ToolName, NoArguments) : null,
+            progress.ToolResult is { } result ? new ConversationToolResult(result.RequestId, string.Empty, result.IsError) : null,
+            progress.Artifact, progress.RunStatus,
+            progress.OccurredAtUtc, MissionHandsRequest: progress.MissionHandsRequest is { } hands ? ClientRequest(hands) : null);
+        return (@event, new ConversationEventBodies(progress.Text, progress.Reason,
+            progress.ToolRequest?.Arguments, progress.ToolResult?.Content, progress.MissionHandsRequest?.Arguments));
     }
 
-    private static ConversationEvent ProgressEvent(ConversationProgress progress, long sequence) => new(
-        progress.EventId, 1, progress.ConversationId, progress.RunId, sequence,
-        progress.Kind, progress.Participant, progress.Attempt, progress.Text, progress.Reason,
-        progress.Approval, progress.ToolRequest, progress.ToolResult, progress.Artifact, progress.RunStatus,
-        progress.OccurredAtUtc, MissionHandsRequest: progress.MissionHandsRequest);
+    /// <summary>The client-facing request with its arguments left for hydration.</summary>
+    private static MissionToolRequest ClientRequest(MissionToolRequestWire wire) => new(
+        wire.ToolRequestId, wire.ConversationId, wire.TurnAttemptId, wire.MissionLocation, wire.AgentLocation,
+        wire.ProviderToolCallId, wire.ToolName, NoArguments);
+
+    /// <summary>The placeholder a stored event holds where its arguments body belongs.</summary>
+    private static readonly JsonElement NoArguments = JsonSerializer.Deserialize("null", ConversationContractsJsonContext.Default.JsonElement);
+
+    private static ConversationBodyReference BodyRef(string? json) =>
+        ConversationBodyJson.Reference(json) ?? throw new InvalidOperationException("A required body reference is missing.");
 
     private static ConversationTransition EventTransition(ConversationEvent @event, params ConversationFact[] facts) =>
         new([ToTransitionEvent(@event)], facts, @event.OccurredAtUtc);
 
-    private static ConversationTransitionEvent ToTransitionEvent(ConversationEvent @event) => new(SerializeEvent(@event), null);
+    private static ConversationTransition EventTransition(ConversationEvent @event, ConversationEventBodies bodies, params ConversationFact[] facts) =>
+        new([ToTransitionEvent(@event, bodies)], facts, @event.OccurredAtUtc);
+
+    private static ConversationTransitionEvent ToTransitionEvent(ConversationEvent @event, ConversationEventBodies? bodies = null) =>
+        new(SerializeEvent(@event), null, ConversationBodyJson.Serialize(bodies));
 
     private static DispatchOwed Owed(ConversationCommand command) =>
         new(command.CommandId, JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand));
@@ -1499,10 +1562,20 @@ public sealed class ConversationGrain(
         JsonSerializer.Serialize(new MissionHandsResult(MissionHandsStatus.AwaitingHands, null, reason),
             ConversationContractsJsonContext.Default.MissionHandsResult), false);
 
+    /// <summary>A work item whose request arguments the query adapter hydrates from <see cref="MissionHandsGrainResult.ArgumentsBodyJson"/>.</summary>
     private MissionHandsGrainResult MissionHandsWork(MissionHandsStatus status, MissionHandsAttachment attachment,
-        MissionToolRequest? request, long sequence, string? reason = null) => new(
-        JsonSerializer.Serialize(new MissionHandsWorkItem(status, attachment, request, sequence, reason),
-            ConversationContractsJsonContext.Default.MissionHandsWorkItem), true);
+        MissionToolRequestWire? request, long sequence, string? reason = null) => new(
+        JsonSerializer.Serialize(new MissionHandsWorkItem(status, attachment, request is null ? null : ClientRequest(request), sequence, reason),
+            ConversationContractsJsonContext.Default.MissionHandsWorkItem), true, ConversationBodyJson.Serialize(request?.Arguments));
+
+    /// <summary>A claim acknowledgement (B13): status and, only for the winning claim, the request id.</summary>
+    private static MissionHandsGrainResult ClaimResult(MissionHandsStatus status, Guid? toolRequestId) => new(
+        JsonSerializer.Serialize(new ClaimMissionHandsWorkResponse(status, null, toolRequestId),
+            ConversationContractsJsonContext.Default.ClaimMissionHandsWorkResponse), true);
+
+    private static MissionHandsGrainResult ClaimReject(string reason) => new(
+        JsonSerializer.Serialize(new ClaimMissionHandsWorkResponse(MissionHandsStatus.AwaitingHands, reason, null),
+            ConversationContractsJsonContext.Default.ClaimMissionHandsWorkResponse), false);
 
     private MissionHandsGrainResult MissionHandsWorkReject(string reason) => new(
         JsonSerializer.Serialize(new MissionHandsWorkItem(MissionHandsStatus.AwaitingHands, null, null, null, reason),

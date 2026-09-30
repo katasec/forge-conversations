@@ -22,10 +22,17 @@ public class ConversationGrainConcurrencyTests(AzuriteFixture fixture)
     private static readonly string[] ReadOnlyMethods =
     [
         nameof(IConversationGrain.GetMissionHandsWorkAsync),
-        nameof(IConversationGrain.PublishDeltaAsync),
         nameof(IConversationGrain.GetSnapshotAsync),
         nameof(IConversationGrain.ReadAfterAsync),
         nameof(IConversationGrain.ReadProjectCommandAsync),
+    ];
+
+    // Phase 54 F1/F3: synchronous, confirmed-state or in-memory only, so they may interleave a commit.
+    private static readonly string[] AlwaysInterleaveMethods =
+    [
+        nameof(IConversationGrain.PublishDeltaAsync),
+        nameof(IConversationGrain.SubscribeAsync),
+        nameof(IConversationGrain.UnsubscribeAsync),
     ];
 
     [Fact]
@@ -35,6 +42,9 @@ public class ConversationGrainConcurrencyTests(AzuriteFixture fixture)
 
         var readOnly = methods.Where(m => m.GetCustomAttribute<ReadOnlyAttribute>() is not null).Select(m => m.Name);
         Assert.Equal(ReadOnlyMethods.Order(), readOnly.Order());
+
+        var interleave = methods.Where(m => m.GetCustomAttribute<AlwaysInterleaveAttribute>() is not null).Select(m => m.Name);
+        Assert.Equal(AlwaysInterleaveMethods.Order(), interleave.Order());
 
         var timeouts = methods.Where(m => m.GetCustomAttribute<ResponseTimeoutAttribute>() is not null).ToArray();
         var progress = Assert.Single(timeouts);

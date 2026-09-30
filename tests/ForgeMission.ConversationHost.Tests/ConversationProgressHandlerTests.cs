@@ -116,7 +116,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
         await AcceptStartCommandAsync(host, address, runId);
         var grain = host.GetConversationGrain(address);
         var before = await SnapshotAsync(grain);
-        await using var subscription = host.Notifier.Subscribe(address);
+        await using var subscription = await host.EventHub.SubscribeAsync(address, CancellationToken.None);
 
         var delta = Delta(address.ConversationId, runId, "Hello, wor");
         var result = await handler.HandleAsync(Message(delta), CancellationToken.None);
@@ -124,9 +124,9 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
         Assert.Equal(ConversationProgressHandlingOutcome.Applied, result.Outcome);
         using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var live = await subscription.Reader.ReadAsync(wait.Token);
-        Assert.Equal(ConversationEventKind.ParticipantDelta, live.Event.Kind);
-        Assert.Equal("Hello, wor", live.Event.Text);
-        Assert.Equal(before.LastSequence, live.Event.Sequence);
+        Assert.Equal(ConversationEventKind.ParticipantDelta, live.Row!.Event.Kind);
+        Assert.Equal("Hello, wor", live.Row!.Event.Text);
+        Assert.Equal(before.LastSequence, live.Row!.Event.Sequence);
 
         // Not stored: no row by its id, no row after the last sequence, no checkpoint change.
         Assert.Null(await host.EventStore.FindByEventIdAsync(address, delta.EventId, CancellationToken.None));
@@ -144,7 +144,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
         var handler = new ConversationProgressHandler(host.GrainFactory, fixture.BodyStore());
         var address = new ConversationAddress("dev", Guid.NewGuid());
         await AcceptStartCommandAsync(host, address, Guid.NewGuid());
-        await using var subscription = host.Notifier.Subscribe(address);
+        await using var subscription = await host.EventHub.SubscribeAsync(address, CancellationToken.None);
 
         var result = await handler.HandleAsync(Message(Delta(address.ConversationId, Guid.NewGuid(), "stale")), CancellationToken.None);
 

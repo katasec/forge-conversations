@@ -12,6 +12,7 @@ using Orleans.EventSourcing;
 using Orleans.EventSourcing.CustomStorage;
 using Orleans.Providers;
 using Orleans.Runtime;
+using Orleans.Utilities;
 
 namespace ForgeMission.ConversationHost.Grains;
 
@@ -26,9 +27,14 @@ namespace ForgeMission.ConversationHost.Grains;
 /// against the freshly read state, where the receipt row decides "already accepted".
 ///
 /// A call returns only after its transition is confirmed (D8). Only then are its events published
-/// to <see cref="IConversationEventNotifier"/> (D11) and any owed mission command sent (D10): the
-/// command is durable in <see cref="ConversationState.OwedDispatches"/> first, a reminder registered
-/// before the raise retries it, and a send failure propagates to the caller for broker redelivery.
+/// to the subscribed <see cref="IConversationEventObserver"/>s (D11, Phase 54 F1) and any owed
+/// mission command sent (D10): the command is durable in <see cref="ConversationState.OwedDispatches"/>
+/// first, a reminder registered before the raise retries it, and a send failure propagates to the
+/// caller for broker redelivery.
+///
+/// Observers are one per Host process per conversation, held in memory only with a 2-minute lease
+/// (F2): a reactivation elsewhere starts empty and each Host's 30 s resubscribe restores it. Every
+/// notification is one-way, so a dead or slow Host never blocks a commit.
 /// </summary>
 [LogConsistencyProvider(ProviderName = LogConsistencyProviderName)]
 public sealed class ConversationGrain(
@@ -36,7 +42,6 @@ public sealed class ConversationGrain(
     IProjectRunIndexStore projectRunIndexStore,
     IConversationBodyStore bodies,
     IConversationCommandDispatcher dispatcher,
-    IConversationEventNotifier notifier,
     ILogger<ConversationGrain> logger)
     : JournaledGrain<ConversationState, ConversationTransition>, IConversationGrain, IRemindable,
       ICustomStorageInterface<ConversationState, ConversationTransition>
@@ -48,6 +53,12 @@ public sealed class ConversationGrain(
 
     private static readonly TimeSpan OutboxReminderDueTime = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan OutboxReminderPeriod = TimeSpan.FromMinutes(1);
+
+    /// <summary>F2: an observer a Host stops renewing is dropped after this long.</summary>
+    private static readonly TimeSpan ObserverLease = TimeSpan.FromMinutes(2);
+
+    // In memory, per activation (F1): each Host's resubscribe restores it after a reactivation.
+    private readonly ObserverManager<IConversationEventObserver> _observers = new(ObserverLease, logger);
 
     // The s-state row version and ETag this activation last read or wrote — the concurrency proof
     // the adapter commits against. Per activation, because the store is a shared singleton.
@@ -860,6 +871,25 @@ public sealed class ConversationGrain(
         return new(appended, EventTransition(planned, plannedBodies, Owed(continuation)));
     }
 
+    // -- Live observers (Phase 54 F1): synchronous, in-memory only, so they may interleave --
+
+    public Task SubscribeAsync(IConversationEventObserver observer)
+    {
+        _observers.Subscribe(observer, observer);
+        return Task.CompletedTask;
+    }
+
+    public Task UnsubscribeAsync(IConversationEventObserver observer)
+    {
+        _observers.Unsubscribe(observer);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>One-way to every live observer; expired and failed observers are dropped by the
+    /// manager. Synchronous, so an interleaving subscribe never changes the set mid-notify.</summary>
+    private void NotifyObservers(ConversationEventBatch batch) =>
+        _observers.Notify(observer => observer.OnEventsAsync(batch).Ignore());
+
     public Task<ConversationProgressAcceptance> PublishDeltaAsync(ConversationProgressInput input)
     {
         var progress = JsonSerializer.Deserialize(input.ProgressJson, ConversationContractsJsonContext.Default.ConversationProgress)
@@ -876,7 +906,7 @@ public sealed class ConversationGrain(
             progress.EventId, 1, progress.ConversationId, progress.RunId, State.LastSequence,
             progress.Kind, progress.Participant, progress.Attempt, progress.DeltaText, null,
             null, null, null, null, null, progress.OccurredAtUtc);
-        notifier.Publish(Address, new ConversationEventRow(delta, null));
+        NotifyObservers(new ConversationEventBatch([SerializeEvent(delta)], [null]));
         return Task.FromResult(new ConversationProgressAcceptance(
             ConversationProgressOutcome.Published, State.LastSequence, null));
     }
@@ -1366,8 +1396,12 @@ public sealed class ConversationGrain(
     /// publishes nothing, and a subscriber catches up from the Table.</summary>
     private void PublishConfirmed(ConversationTransition transition)
     {
-        foreach (var item in transition.Events)
-            notifier.Publish(Address, new ConversationEventRow(DeserializeEvent(item.EventJson), ConversationBodyJson.DeserializeEvent(item.BodiesJson)));
+        if (transition.Events.Length == 0)
+            return;
+
+        NotifyObservers(new ConversationEventBatch(
+            [.. transition.Events.Select(item => item.EventJson)],
+            [.. transition.Events.Select(item => item.BodiesJson)]));
     }
 
     /// <summary>

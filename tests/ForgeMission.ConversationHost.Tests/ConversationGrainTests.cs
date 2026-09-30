@@ -841,133 +841,145 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         Assert.NotNull(rejected.RejectionReason);
     }
 
-    // ── 3. Crash-shaped pending-transition repair ────────────────────────────────
+    // ── 3. One atomic commit: conflicts, ambiguous commits, and the grain-boundary guards ─────
+    // Phase 54: the state row, the events and their receipts commit in one transaction; a
+    // conditional event that loses is re-decided once against fresh state (the receipt row
+    // decides "already accepted"); anything Orleans would retry forever is rejected before storage.
 
     [Fact]
-    public async Task CrashShapedPendingTransition_RepairedOnceOnActivation_NoGapOrDuplicate()
+    public async Task StaleVersionCommit_FromASecondActivation_IsRevalidated_NotDoubleApplied()
     {
         var address = NewAddress();
-        var runId = Guid.NewGuid();
-        var commandId = Guid.NewGuid();
+        await using var hostA = await fixture.StartHostAsync();
+        var grainA = hostA.GetConversationGrain(address);
+        var firstRun = Guid.NewGuid();
+        await AcceptStartCommandAsync(grainA, address, firstRun);
+        await grainA.RecordProgressAsync(RunProgress(address, firstRun, ConversationEventKind.RunStatus, ConversationRunStatus.Completed));
 
-        await using (var host1 = await fixture.StartHostAsync(
-            store => new ThrowOnNthAppendEventStore(store, throwOnCallNumber: 2)))
-        {
-            var grain = host1.GetConversationGrain(address);
-            var command = new ConversationCommand(
-                commandId, address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", "goal", [], null);
+        // A second cluster over the same storage: its own activation of the same grain, the shape
+        // of a rolling deployment's overlap. It reads the state now and keeps that view.
+        CommitSeamEventStore? seamB = null;
+        await using var hostB = await fixture.StartHostAsync(
+            store => seamB = new CommitSeamEventStore(store), clusterId: $"stale-{Guid.NewGuid():N}");
+        var grainB = hostB.GetConversationGrain(address);
+        Assert.Null(DeserializeSnapshot(await grainB.GetSnapshotAsync()).ActiveRunId);
 
-            // The UserMessage append (call #1) succeeds and its PendingTransition is cleared; the
-            // RunStatus(Queued) append (call #2) fails after its PendingTransition was already
-            // durably written — a genuine crash-shaped dangling transition.
-            await Assert.ThrowsAsync<InvalidOperationException>(
-                () => grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(command))));
-        }
+        var winner = await grainA.AcceptFollowupCommandAsync(new ConversationFollowupCommandInput(Guid.NewGuid(), "winner"));
+        var loserCommandId = Guid.NewGuid();
+        var loser = await grainB.AcceptFollowupCommandAsync(new ConversationFollowupCommandInput(loserCommandId, "loser"));
 
-        await using var host2 = await fixture.StartHostAsync(); // fresh Silo, healthy store
-        var grain2 = host2.GetConversationGrain(address);
-        var events = DeserializeEvents(await grain2.ReadAfterAsync(0));
-
-        Assert.Equal(2, events.Count);
-        Assert.Equal(1, events[0].Sequence);
-        Assert.Equal(ConversationEventKind.UserMessage, events[0].Kind);
-        Assert.Equal(2, events[1].Sequence); // repaired exactly once — no gap, no duplicate row
-        Assert.Equal(ConversationEventKind.RunStatus, events[1].Kind);
-        Assert.Equal(ConversationRunStatus.Queued, events[1].RunStatus);
-
-        var snapshot = DeserializeSnapshot(await grain2.GetSnapshotAsync());
-        Assert.Equal(2, snapshot.LastSequence);
-        Assert.Equal(ConversationRunStatus.Queued, snapshot.Status);
+        Assert.Equal(ConversationCommandOutcome.Accepted, winner.Outcome);
+        Assert.Equal(ConversationCommandOutcome.Conflict, loser.Outcome);
+        Assert.Equal(1, seamB!.Conflicts); // B's commit lost on the stale ETag; the re-decide saw A's run.
+        Assert.Equal(winner.Acceptance!.RunId, DeserializeSnapshot(await grainB.GetSnapshotAsync()).ActiveRunId);
+        var events = DeserializeEvents(await grainA.ReadAfterAsync(0));
+        Assert.Equal(Enumerable.Range(1, events.Count).Select(i => (long)i), events.Select(e => e.Sequence));
+        Assert.DoesNotContain(events, e => e.EventId == loserCommandId);
+        Assert.Single(events, e => e.Kind == ConversationEventKind.UserMessage && e.Text == "winner");
+        Assert.Empty(hostB.Dispatcher.Sent);
     }
 
-    // ── 3c. PendingRunStart: the literal gap between the two start facts (Task 6) ────────
-    // The test above faults inside AppendAsync itself, after a Queued-side PendingTransition was
-    // already durably written. This one faults strictly BEFORE that — at the Queued event's own
-    // existence check inside CompletePendingRunStartAsync, which runs after the UserMessage is
-    // already fully durable/advanced but before any Queued-side PendingTransition would ever be
-    // written. Only PendingRunStart's own preallocated QueuedEventId/timestamp (durably written
-    // before either start fact was attempted) can recover this gap.
-
     [Fact]
-    public async Task StartPairCrash_BetweenUserMessageAndQueuedLookup_RepairedOnceOnActivation_NoGapOrDuplicate()
+    public async Task AmbiguousCommit_WriteLandsThenCallThrows_YieldsOneEventPairAndOneSend()
     {
         var address = NewAddress();
-        var runId = Guid.NewGuid();
-        var commandId = Guid.NewGuid();
         var command = new ConversationCommand(
-            commandId, address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", "goal", [], null);
+            Guid.NewGuid(), address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission, "Janus", "goal", [], null);
+        CommitSeamEventStore? seam = null;
+        await using var host = await fixture.StartHostAsync(store => seam = new CommitSeamEventStore(store, throwAfterCommitNumber: 1));
+        await using var subscription = host.Notifier.Subscribe(address);
+        var grain = host.GetConversationGrain(address);
 
-        await using (var host1 = await fixture.StartHostAsync(
-            store => new ThrowOnNthFindByEventIdEventStore(store, throwOnCallNumber: 3)))
-        {
-            var grain = host1.GetConversationGrain(address);
+        var result = await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(command)));
 
-            // Call #1: AcceptCommandAsync's own duplicate-check (not found — fresh conversation).
-            // Call #2: CompletePendingRunStartAsync's UserMessage-existence check (not found; the
-            // UserMessage is then appended and fully advanced for real). Call #3: the Queued
-            // event's OWN existence check — throws here, strictly before any Queued-side
-            // PendingTransition exists.
-            await Assert.ThrowsAsync<InvalidOperationException>(
-                () => grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(command))));
-        }
-
-        await using var host2 = await fixture.StartHostAsync(); // fresh Silo, healthy store
-        var grain2 = host2.GetConversationGrain(address);
-        var events = DeserializeEvents(await grain2.ReadAfterAsync(0));
-
-        Assert.Equal(2, events.Count);
-        Assert.Equal(1, events[0].Sequence);
-        Assert.Equal(ConversationEventKind.UserMessage, events[0].Kind);
-        Assert.Equal(2, events[1].Sequence); // repaired exactly once — no gap, no duplicate row
-        Assert.Equal(ConversationEventKind.RunStatus, events[1].Kind);
-        Assert.Equal(ConversationRunStatus.Queued, events[1].RunStatus);
-
-        // The paired n + 1 duplicate-acceptance formula survived the repair: a resubmission of the
-        // same CommandId still returns the identical, original acceptance, with no new event.
-        var retry = await grain2.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(command)));
-        Assert.Equal(ConversationCommandOutcome.Accepted, retry.Outcome);
-        Assert.Equal(2, retry.Acceptance!.AcceptedSequence);
-        Assert.Equal(ConversationRunStatus.Queued, retry.Acceptance.Status);
-        Assert.Equal(2, (await grain2.ReadAfterAsync(0)).EventJson.Length);
+        Assert.Equal(1, seam!.ThrownAfterCommit);
+        Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);
+        Assert.Equal(2, result.Acceptance!.AcceptedSequence);
+        var events = DeserializeEvents(await grain.ReadAfterAsync(0));
+        Assert.Equal([ConversationEventKind.UserMessage, ConversationEventKind.RunStatus], events.Select(e => e.Kind));
+        Assert.Equal(command.CommandId, Assert.Single(host.Dispatcher.Sent).Command.CommandId);
+        Assert.Empty((await host.EventStore.ReadStateAsync(address, default)).State.OwedDispatches);
+        // The ambiguous transition was never confirmed by this call, so it published nothing;
+        // a subscriber catches up from the Table.
+        Assert.False(subscription.Reader.TryRead(out _));
     }
 
-    private sealed class ThrowOnNthFindByEventIdEventStore(IConversationEventStore inner, int throwOnCallNumber) : IConversationEventStore
+    [Fact]
+    public async Task ProgressOverThe32KCharTableLimit_IsRejectedAtTheGrainBoundary_BeforeStorage()
     {
-        private int _callCount;
+        var address = NewAddress();
+        var runId = Guid.NewGuid();
+        await using var host = await fixture.StartHostAsync();
+        var grain = host.GetConversationGrain(address);
+        await AcceptStartCommandAsync(grain, address, runId);
+        var before = await host.EventStore.ReadStateAsync(address, default);
 
-        public Task<StoredConversationEvent?> FindByEventIdAsync(ConversationAddress address, Guid eventId, CancellationToken ct)
-        {
-            if (Interlocked.Increment(ref _callCount) == throwOnCallNumber)
-                throw new InvalidOperationException(
-                    "Simulated crash: strictly between the UserMessage's own completion and the Queued event's existence check.");
-            return inner.FindByEventIdAsync(address, eventId, ct);
-        }
+        await Assert.ThrowsAsync<InvalidOperationException>(() => grain.RecordProgressAsync(
+            RunProgress(address, runId, ConversationEventKind.ParticipantMessage, text: new string('x', 33_000))));
 
-        public Task<ConversationEvent> AppendAsync(
-            ConversationAddress address, ConversationEvent @event, string? associatedCommandJson, CancellationToken ct)
-            => inner.AppendAsync(address, @event, associatedCommandJson, ct);
-
-        public IAsyncEnumerable<ConversationEvent> ReadAfterAsync(ConversationAddress address, long sequence, CancellationToken ct)
-            => inner.ReadAfterAsync(address, sequence, ct);
-
-        public Task<ConversationEvent?> ReadLatestForRunAsync(ConversationAddress address, Guid runId, CancellationToken ct)
-            => inner.ReadLatestForRunAsync(address, runId, ct);
+        Assert.Equal(2, DeserializeEvents(await grain.ReadAfterAsync(0)).Count);
+        Assert.Equal(before.Token, (await host.EventStore.ReadStateAsync(address, default)).Token);
+        var next = await grain.RecordProgressAsync(RunProgress(address, runId, ConversationEventKind.ParticipantMessage, text: "fits"));
+        Assert.Equal(ConversationProgressOutcome.Appended, next.Outcome);
     }
 
-    private sealed class ThrowOnNthAppendEventStore(IConversationEventStore inner, int throwOnCallNumber) : IConversationEventStore
+    [Fact]
+    public async Task ReusedEventId_IsRejectedAtTheGrainBoundary_AndTheGrainStaysUsable()
     {
-        private int _callCount;
+        var address = NewAddress();
+        await using var host = await fixture.StartHostAsync();
+        var grain = host.GetConversationGrain(address);
+        var runId = Guid.NewGuid();
+        var command = new ConversationCommand(
+            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", "goal", [], null);
+        await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(command)));
+        const string definition = "mission Reuse";
+        var launch = new DurableMissionLaunch(Guid.NewGuid(), 1, Hash(definition), definition, MissionHandsProfile.ProjectWorkspace);
+        Assert.True((await grain.AttachMissionHandsAsync(AttachInput(
+            new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), launch)))).Accepted);
+
+        // A hands request whose id is an already-recorded event id: its receipt row exists, so the
+        // commit could never succeed. It fails here, loudly, instead of reaching storage.
+        var reused = new MissionToolRequest(command.CommandId, address.ConversationId, runId, "mission", "agent", "call", "Read",
+            JsonDocument.Parse("""{"file_path":"notes.md"}""").RootElement.Clone());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => grain.RecordMissionHandsRequestAsync(new MissionHandsRequestInput(
+            JsonSerializer.Serialize(reused, ConversationContractsJsonContext.Default.MissionToolRequest), "continuation")));
+
+        var fresh = reused with { ToolRequestId = Guid.NewGuid() };
+        Assert.True((await grain.RecordMissionHandsRequestAsync(new MissionHandsRequestInput(
+            JsonSerializer.Serialize(fresh, ConversationContractsJsonContext.Default.MissionToolRequest), "continuation"))).Accepted);
+        Assert.Equal(3, DeserializeEvents(await grain.ReadAfterAsync(0)).Count);
+    }
+
+    /// <summary>Table fault seam over the real store: counts commits that lost on a stale state
+    /// (<see cref="Conflicts"/>), and makes the <paramref name="throwAfterCommitNumber"/>th commit
+    /// reach the real Table and then throw — the write landed, but the caller cannot know it.</summary>
+    private sealed class CommitSeamEventStore(IConversationEventStore inner, int throwAfterCommitNumber = 0) : IConversationEventStore
+    {
+        private int _commits;
+        private int _conflicts;
+        private int _thrown;
+
+        public int Conflicts => Volatile.Read(ref _conflicts);
+        public int ThrownAfterCommit => Volatile.Read(ref _thrown);
 
         public Task<StoredConversationEvent?> FindByEventIdAsync(ConversationAddress address, Guid eventId, CancellationToken ct)
             => inner.FindByEventIdAsync(address, eventId, ct);
 
-        public Task<ConversationEvent> AppendAsync(
-            ConversationAddress address, ConversationEvent @event, string? associatedCommandJson, CancellationToken ct)
+        public Task<StoredConversationState> ReadStateAsync(ConversationAddress address, CancellationToken ct)
+            => inner.ReadStateAsync(address, ct);
+
+        public async Task<StoredStateToken?> CommitAsync(
+            ConversationAddress address, StoredStateToken? expected, ConversationState confirmed,
+            IReadOnlyList<ConversationTransition> updates, CancellationToken ct)
         {
-            if (Interlocked.Increment(ref _callCount) == throwOnCallNumber)
-                throw new InvalidOperationException(
-                    "Simulated crash: PendingTransition was durably persisted, but AppendAsync never completed.");
-            return inner.AppendAsync(address, @event, associatedCommandJson, ct);
+            var token = await inner.CommitAsync(address, expected, confirmed, updates, ct);
+            if (token is null)
+                Interlocked.Increment(ref _conflicts);
+            if (Interlocked.Increment(ref _commits) != throwAfterCommitNumber)
+                return token;
+            Interlocked.Increment(ref _thrown);
+            throw new TimeoutException("Simulated ambiguous commit: the transaction landed, the response was lost.");
         }
 
         public IAsyncEnumerable<ConversationEvent> ReadAfterAsync(ConversationAddress address, long sequence, CancellationToken ct)
@@ -977,157 +989,11 @@ public class ConversationGrainTests(AzuriteFixture fixture)
             => inner.ReadLatestForRunAsync(address, runId, ct);
     }
 
-    // ── 3b. Crash after the Table append, at the MissionRunGrain-notification stage ─────
-    // The test above faults inside AppendAsync itself, so it never exercises the "keep
-    // PendingTransition until the owed notification succeeds" rule — the event was never
-    // durably appended in that scenario. This one faults strictly AFTER a real, successful
-    // Table append, only at the MissionRunGrain.ApplyDurableEventAsync call, proving recovery:
-    // reuses the original event's sequence (no duplicate/gap), replays the owed notification,
-    // and clears PendingTransition so the next transition on this conversation succeeds cleanly.
-
-    [Fact]
-    public async Task NotificationFailureAfterTableAppend_RepairsOnFreshHost_ReplaysNotificationAndClearsPending()
-    {
-        var address = NewAddress();
-        var runId = Guid.NewGuid();
-
-        await using (var host1 = await fixture.StartHostAsync(
-            decorateGrainFactory: factory => new ThrowOnNthNotifyGrainFactory(factory, throwOnCallNumber: 3)))
-        {
-            var grain = host1.GetConversationGrain(address);
-
-            // Calls #1 (UserMessage) and #2 (RunStatus Queued) notify successfully.
-            await AcceptStartCommandAsync(grain, address, runId);
-
-            // Call #3: this ParticipantStarted progress's OWN Table append succeeds for real —
-            // only its MissionRunGrain notification fails, after the fact.
-            var progress = new ConversationProgress(
-                Guid.NewGuid(), address.ConversationId, runId, ConversationEventKind.ParticipantStarted,
-                ConversationParticipant.Proposer, 1, null, null, null, null, null, null, null, DateTimeOffset.UtcNow);
-
-            await Assert.ThrowsAsync<InvalidOperationException>(
-                () => grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(progress))));
-
-            // The event is durably in the Table despite the notification failure.
-            var eventsBeforeRepair = DeserializeEvents(await grain.ReadAfterAsync(0));
-            Assert.Equal(3, eventsBeforeRepair.Count);
-            Assert.Equal(ConversationEventKind.ParticipantStarted, eventsBeforeRepair[2].Kind);
-        }
-
-        // Fresh Host/Silo, healthy (undecorated) grain factory — activation repairs the dangling
-        // notify-only transition.
-        await using var host2 = await fixture.StartHostAsync();
-        var grain2 = host2.GetConversationGrain(address);
-        var events = DeserializeEvents(await grain2.ReadAfterAsync(0));
-
-        // Reuses the original event ID/sequence — no duplicate, no gap.
-        Assert.Equal(3, events.Count);
-        Assert.Equal([1L, 2L, 3L], events.Select(e => e.Sequence));
-        Assert.Equal(ConversationEventKind.ParticipantStarted, events[2].Kind);
-
-        // The owed MissionRunGrain notification was replayed during repair: ParticipantStarted
-        // maps to Running, which is not MissionRunCheckpoint's zero-value default — an
-        // unambiguous signal the notify actually ran (vs. merely coinciding with a default).
-        var runGrain2 = host2.GetMissionRunGrain(address.TenantId, runId);
-        Assert.Equal(ConversationRunStatus.Running, await runGrain2.GetStatusAsync());
-
-        // PendingTransition was cleared: a subsequent transition on this conversation succeeds
-        // cleanly at the correct next sequence, with no interference from the repaired one.
-        var followUp = new ConversationProgress(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationEventKind.ParticipantMessage,
-            ConversationParticipant.Proposer, 1, "proposal text", null, null, null, null, null, null,
-            DateTimeOffset.UtcNow);
-        var followUpAcceptance = await grain2.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(followUp)));
-
-        Assert.Equal(ConversationProgressOutcome.Appended, followUpAcceptance.Outcome);
-        Assert.Equal(4, followUpAcceptance.Sequence);
-    }
-
-    // Test-only IGrainFactory decorator (see AzuriteFixture.StartHostAsync's
-    // decorateGrainFactory parameter) — delegates every member to the real Orleans factory
-    // except IMissionRunGrain string-key resolution, which it wraps to fail the Nth
-    // ApplyDurableEventAsync call across this factory's whole lifetime. Production code (Program.cs,
-    // ConversationGrain, MissionRunGrain) is never touched by this seam.
-    private sealed class ThrowOnNthNotifyGrainFactory(IGrainFactory inner, int throwOnCallNumber) : IGrainFactory
-    {
-        private int _callCount;
-
-        public TGrainInterface GetGrain<TGrainInterface>(string primaryKey, string? grainClassNamePrefix = null)
-            where TGrainInterface : Orleans.IGrainWithStringKey
-        {
-            var grain = inner.GetGrain<TGrainInterface>(primaryKey, grainClassNamePrefix);
-            if (grain is IMissionRunGrain missionRunGrain)
-                return (TGrainInterface)(object)new ThrowOnNthCallMissionRunGrain(missionRunGrain, this);
-            return grain;
-        }
-
-        internal bool TryConsumeThrow() => Interlocked.Increment(ref _callCount) == throwOnCallNumber;
-
-        public TGrainInterface GetGrain<TGrainInterface>(Guid primaryKey, string? grainClassNamePrefix = null)
-            where TGrainInterface : Orleans.IGrainWithGuidKey
-            => inner.GetGrain<TGrainInterface>(primaryKey, grainClassNamePrefix);
-
-        public TGrainInterface GetGrain<TGrainInterface>(long primaryKey, string? grainClassNamePrefix = null)
-            where TGrainInterface : Orleans.IGrainWithIntegerKey
-            => inner.GetGrain<TGrainInterface>(primaryKey, grainClassNamePrefix);
-
-        public TGrainInterface GetGrain<TGrainInterface>(Guid primaryKey, string keyExtension, string? grainClassNamePrefix = null)
-            where TGrainInterface : Orleans.IGrainWithGuidCompoundKey
-            => inner.GetGrain<TGrainInterface>(primaryKey, keyExtension, grainClassNamePrefix);
-
-        public TGrainInterface GetGrain<TGrainInterface>(long primaryKey, string keyExtension, string? grainClassNamePrefix = null)
-            where TGrainInterface : Orleans.IGrainWithIntegerCompoundKey
-            => inner.GetGrain<TGrainInterface>(primaryKey, keyExtension, grainClassNamePrefix);
-
-        public TGrainObserverInterface CreateObjectReference<TGrainObserverInterface>(Orleans.IGrainObserver obj)
-            where TGrainObserverInterface : Orleans.IGrainObserver
-            => inner.CreateObjectReference<TGrainObserverInterface>(obj);
-
-        public void DeleteObjectReference<TGrainObserverInterface>(Orleans.IGrainObserver obj)
-            where TGrainObserverInterface : Orleans.IGrainObserver
-            => inner.DeleteObjectReference<TGrainObserverInterface>(obj);
-
-        public Orleans.IGrain GetGrain(Type grainInterfaceType, Guid grainPrimaryKey) => inner.GetGrain(grainInterfaceType, grainPrimaryKey);
-        public Orleans.IGrain GetGrain(Type grainInterfaceType, long grainPrimaryKey) => inner.GetGrain(grainInterfaceType, grainPrimaryKey);
-        public Orleans.IGrain GetGrain(Type grainInterfaceType, string grainPrimaryKey) => inner.GetGrain(grainInterfaceType, grainPrimaryKey);
-        public Orleans.IGrain GetGrain(Type grainInterfaceType, Guid grainPrimaryKey, string keyExtension) => inner.GetGrain(grainInterfaceType, grainPrimaryKey, keyExtension);
-        public Orleans.IGrain GetGrain(Type grainInterfaceType, long grainPrimaryKey, string keyExtension) => inner.GetGrain(grainInterfaceType, grainPrimaryKey, keyExtension);
-
-        public TGrainInterface GetGrain<TGrainInterface>(Orleans.Runtime.GrainId grainId)
-            where TGrainInterface : Orleans.Runtime.IAddressable
-            => inner.GetGrain<TGrainInterface>(grainId);
-
-        public Orleans.Runtime.IAddressable GetGrain(Orleans.Runtime.GrainId grainId) => inner.GetGrain(grainId);
-
-        public Orleans.Runtime.IAddressable GetGrain(Orleans.Runtime.GrainId grainId, Orleans.Runtime.GrainInterfaceType interfaceType)
-            => inner.GetGrain(grainId, interfaceType);
-
-        public Orleans.Runtime.IAddressable GetGrain(Type interfaceType, Orleans.Runtime.IdSpan grainKey, string grainClassNamePrefix)
-            => inner.GetGrain(interfaceType, grainKey, grainClassNamePrefix);
-
-        public Orleans.Runtime.IAddressable GetGrain(Type interfaceType, Orleans.Runtime.IdSpan grainKey)
-            => inner.GetGrain(interfaceType, grainKey);
-    }
-
-    private sealed class ThrowOnNthCallMissionRunGrain(IMissionRunGrain inner, ThrowOnNthNotifyGrainFactory factory) : IMissionRunGrain
-    {
-        public Task ApplyDurableEventAsync(MissionRunEventInput @event)
-        {
-            if (factory.TryConsumeThrow())
-                throw new InvalidOperationException(
-                    "Simulated crash: the event Table append already succeeded, but the MissionRunGrain notification never completed.");
-            return inner.ApplyDurableEventAsync(@event);
-        }
-
-        public Task<ConversationRunStatus> GetStatusAsync() => inner.GetStatusAsync();
-    }
-
-    // ── 4. MissionRunGrain reactivation: the runner owns the run outcome ─────────
-    // Incident 2026-09-30: a Host restart mid-turn left the run checkpoint at ExecutingProvider. On
-    // reactivation MissionRunGrain used to declare the run Interrupted and call back into
-    // ConversationGrain — from inside an activation ConversationGrain itself had started — so both
-    // grains waited on each other until Orleans' 30 s response timeout, on every retry. Each test
-    // bounds its calls well below that timeout, so a regression fails fast as a deadlock.
+    // ── 4. Silo restart mid-turn: the runner owns the run outcome ─────────
+    // Incident 2026-09-30: a Host restart mid-turn once deadlocked the conversation against a
+    // second grain until Orleans' 30 s response timeout, on every retry. ConversationGrain is now
+    // the only grain; the test bounds its calls well below that timeout, so a regression fails
+    // fast.
 
     private static readonly TimeSpan NoDeadlockBound = TimeSpan.FromSeconds(10);
 
@@ -1152,8 +1018,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
             Assert.Equal(ConversationProgressOutcome.Appended, started.Outcome);
         }
 
-        // Fresh Silo: the run grain's stored boundary is ExecutingProvider, and its first activation
-        // is started by ConversationGrain.AdvanceAsync inside RecordProgressAsync.
+        // Fresh Silo: the conversation reactivates from its s-state row mid-turn.
         await using var host2 = await fixture.StartHostAsync();
         var grain2 = host2.GetConversationGrain(address);
 
@@ -1167,59 +1032,8 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         await AssertCompletedByRunnerAsync(host2, address, runId);
     }
 
-    [Fact]
-    public async Task LegacyWedgedState_ReplaysPendingNotification_AndCompletes()
-    {
-        var address = NewAddress();
-        var runId = Guid.NewGuid();
-
-        // The conversation half of the incident state: ParticipantStarted notified the run grain
-        // (call #3), then the ParticipantMessage append succeeded but its run-grain notification
-        // (call #4) never completed — a PendingTransition with NotifyMissionRun = true.
-        await using (var host1 = await fixture.StartHostAsync(
-            decorateGrainFactory: factory => new ThrowOnNthNotifyGrainFactory(factory, throwOnCallNumber: 4)))
-        {
-            var grain = host1.GetConversationGrain(address);
-            await AcceptStartCommandAsync(grain, address, runId);
-            await grain.RecordProgressAsync(RunProgress(address, runId, ConversationEventKind.ParticipantStarted));
-            await Assert.ThrowsAsync<InvalidOperationException>(() => grain.RecordProgressAsync(
-                RunProgress(address, runId, ConversationEventKind.ParticipantMessage, text: "answer")));
-        }
-
-        await using var host2 = await fixture.StartHostAsync();
-
-        // The run half, exactly as Host 0.4.0 left it after its first failed activation:
-        // Interrupted/Terminal with a stable interruption ID that was never recorded.
-        await SeedLegacyInterruptedRunStateAsync(host2, address, runId);
-
-        var grain2 = host2.GetConversationGrain(address);
-        var completed = await grain2.RecordProgressAsync(
-            RunProgress(address, runId, ConversationEventKind.RunStatus, ConversationRunStatus.Completed)).WaitAsync(NoDeadlockBound);
-
-        Assert.Equal(ConversationProgressOutcome.Appended, completed.Outcome);
-        await AssertCompletedByRunnerAsync(host2, address, runId);
-    }
-
-    /// <summary>Read-modify-write through the Silo's own named grain-storage provider, so the stored
-    /// row is exactly what <c>MissionRunGrain</c>'s persistent state would have written.</summary>
-    private static async Task SeedLegacyInterruptedRunStateAsync(ConversationHostInstance host, ConversationAddress address, Guid runId)
-    {
-        var storage = host.Services.GetRequiredKeyedService<Orleans.Storage.IGrainStorage>("mission-run-checkpoint");
-        var grainId = Orleans.Runtime.GrainId.Create("missionrun", $"{address.TenantId}|{runId:N}");
-        var state = new Orleans.GrainState<MissionRunCheckpoint>(new MissionRunCheckpoint());
-        await storage.ReadStateAsync("mission-run-checkpoint", grainId, state);
-        Assert.True(state.RecordExists, "The run grain's stored checkpoint must exist before it is seeded.");
-        Assert.Equal(MissionRunExecutionBoundary.ExecutingProvider, state.State.ExecutionBoundary);
-
-        state.State.Status = ConversationRunStatus.Interrupted;
-        state.State.ExecutionBoundary = MissionRunExecutionBoundary.Terminal;
-        state.State.InterruptionEventId = Guid.NewGuid();
-        state.State.InterruptionOccurredAtUtc = DateTimeOffset.UtcNow;
-        await storage.WriteStateAsync("mission-run-checkpoint", grainId, state);
-    }
-
-    /// <summary>The runner's Completed fact is the outcome: the conversation closes the run, no
-    /// synthetic Interrupted fact exists, and the run grain mirrors Completed.</summary>
+    /// <summary>The runner's Completed fact is the outcome: the conversation closes the run and no
+    /// synthetic Interrupted fact exists.</summary>
     private static async Task AssertCompletedByRunnerAsync(ConversationHostInstance host, ConversationAddress address, Guid runId)
     {
         var grain = host.GetConversationGrain(address);
@@ -1231,31 +1045,9 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         Assert.Equal(Enumerable.Range(1, events.Count).Select(i => (long)i), events.Select(e => e.Sequence));
         Assert.Contains(events, e => e.Kind == ConversationEventKind.ParticipantMessage);
         Assert.DoesNotContain(events, e => e.RunStatus == ConversationRunStatus.Interrupted);
-
-        Assert.Equal(ConversationRunStatus.Completed, await host.GetMissionRunGrain(address.TenantId, runId).GetStatusAsync());
     }
 
-    [Fact]
-    public async Task WaitingForTool_RemainsWaiting_AfterReactivation()
-    {
-        var address = NewAddress();
-        var runId = Guid.NewGuid();
-
-        await using (var host1 = await fixture.StartHostAsync())
-        {
-            var runGrain = host1.GetMissionRunGrain(address.TenantId, runId);
-            await runGrain.ApplyDurableEventAsync(new MissionRunEventInput(
-                Guid.NewGuid(), runId, address.ConversationId, ConversationEventKind.ToolRequested, null));
-
-            Assert.Equal(ConversationRunStatus.WaitingForTool, await runGrain.GetStatusAsync());
-        }
-
-        await using var host2 = await fixture.StartHostAsync();
-        var runGrain2 = host2.GetMissionRunGrain(address.TenantId, runId);
-        Assert.Equal(ConversationRunStatus.WaitingForTool, await runGrain2.GetStatusAsync());
-    }
-
-    // ── ConversationCheckpoint snapshot reflects WaitingForTool (review fix) ────
+    // ── ConversationState snapshot reflects WaitingForTool (review fix) ────
 
     [Fact]
     public async Task ToolRequestedProgress_UpdatesSnapshotStatusToWaitingForTool_AndSurvivesReactivation()
@@ -1496,7 +1288,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(toolRequested)));
 
         var eventsBefore = await grain.ReadAfterAsync(0);
-        var oversizedContent = new string('y', 60_000); // pushes the derived ConversationProgress JSON past 48 KiB
+        var oversizedContent = new string('y', 60_000); // pushes the ToolResult event past the 30 KiB inline limit
         var result = await grain.AcceptToolResultAsync(new ConversationToolResultInput(Guid.NewGuid(), toolRequestId, oversizedContent, false));
 
         Assert.Equal(ConversationCommandOutcome.Invalid, result.Outcome);

@@ -353,7 +353,9 @@ public class ConversationApiTests(AzuriteFixture fixture)
     public async Task MissionConversation_TurnMemoryBudget_DropsOldestTurnsAndNeverTheNewMessage()
     {
         await using var host = await fixture.StartHostAsync();
-        var (conversationId, launch) = await CreateMissionConversationAsync(host);
+        // A launch near Core's 4 KiB definition bound makes the command itself large, so the
+        // low-budget case below is reached with a goal whose event still fits the 30 KiB inline cap.
+        var (conversationId, launch) = await CreateMissionConversationAsync(host, "approved\n" + new string('#', 3_500));
         var grain = host.GetConversationGrain(TestMembers.Address(conversationId));
         for (var i = 0; i < 15; i++)
         {
@@ -376,15 +378,46 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var shape = new ConversationCommand(commandId, conversationId, ConversationDeterministicIds.MissionTurnAttempt(commandId),
             ConversationCommandKind.StartMission, "Durable", "", [], null, Launch: launch, TurnId: ConversationDeterministicIds.MissionTurn(commandId));
         var longGoal = new string('y', 32 * 1024 - CommandBytes(shape) - 512);
+        Assert.True(longGoal.Length < 30 * 1024 - 1024, "The long goal's event must fit the inline cap.");
         var large = await SubmitTurnAsync(host, conversationId, longGoal, commandId);
         var largeStart = SentStart(host, large.TurnAttemptId);
         Assert.Null(largeStart.MissionInput);
         Assert.Equal(longGoal, largeStart.Goal);
     }
 
-    private static async Task<(Guid ConversationId, DurableMissionLaunch Launch)> CreateMissionConversationAsync(ConversationHostInstance host)
+    [Fact]
+    public async Task MissionConversation_GoalWhoseEventExceedsTheInlineCap_IsATypedRejection_CompletedWithNoStateChange()
     {
-        var request = NewMissionConversation(Guid.NewGuid(), MissionHandsProfile.NoHands);
+        await using var host = await fixture.StartHostAsync();
+        var (conversationId, _) = await CreateMissionConversationAsync(host);
+        var address = TestMembers.Address(conversationId);
+        var before = await host.EventStore.ReadStateAsync(address, default);
+
+        // Within the 32 KiB start-command bound, but its UserMessage event is over 30 KiB.
+        var goal = new string('z', 30_600);
+        var bus = new InMemoryIngress(host);
+        var message = InMemoryIngress.Message(BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(
+                new SubmitMissionTurnRequest(conversationId, Guid.NewGuid(), goal),
+                ConversationContractsJsonContext.Default.SubmitMissionTurnRequest)),
+            ConversationMessageNames.SubmitMissionTurn, TestMembers.Owner);
+
+        var (result, reply) = await bus.SendRawAsync(message);
+
+        // Replied: the consumer completes the message rather than abandoning it for retry. The
+        // grain's typed Invalid reaches the edge through the turn adapter's existing 409 mapping.
+        Assert.Equal(ConversationIngressOutcome.Replied, result.Outcome);
+        Assert.Equal(409, reply!.Status);
+        Assert.Equal("commandConflict", reply.Error!.Code);
+        Assert.Contains("inline limit", reply.Error!.Message);
+        Assert.Equal(before.Token, (await host.EventStore.ReadStateAsync(address, default)).Token);
+        Assert.Empty((await host.GetConversationGrain(address).ReadAfterAsync(0)).EventJson);
+        Assert.Empty(host.Dispatcher.Sent);
+    }
+
+    private static async Task<(Guid ConversationId, DurableMissionLaunch Launch)> CreateMissionConversationAsync(
+        ConversationHostInstance host, string definition = "approved")
+    {
+        var request = NewMissionConversation(Guid.NewGuid(), MissionHandsProfile.NoHands, Guid.NewGuid(), "experts/Researcher/expert.md", definition);
         var created = await host.SendCommandAsync(ConversationMessageNames.CreateMissionConversation, request,
             ConversationContractsJsonContext.Default.CreateMissionConversationRequest);
         Assert.Equal(HttpStatusCode.Created, created.StatusCode);
@@ -569,14 +602,13 @@ public class ConversationApiTests(AzuriteFixture fixture)
     /// build two admissible launches that differ ONLY deep inside the frozen package.
     /// <paramref name="lockPath"/> is validated for shape only but is hashed into the package.</summary>
     private static CreateMissionConversationRequest NewMissionConversation(
-        Guid projectId, MissionHandsProfile profile, Guid missionVersionId, string lockPath)
+        Guid projectId, MissionHandsProfile profile, Guid missionVersionId, string lockPath, string definition = "approved")
     {
         const string source = "mission Durable(task) = {\n Researcher\n}\n";
         const string expert = "---\nname: Researcher\nkind: llm\ninput: task\noutput: answer\n---\n{{task}}";
         var resolved = new DurableResolvedExpert("Researcher", "inline", lockPath, Hash(expert), expert);
         var input = new DurableMissionPackageInput(1, "", source, "Durable", "task", [new DurableResolvedExpertInput(resolved.Name, resolved.LockSource, resolved.LockPath, resolved.LockHash, resolved.ExpertMarkdown)]);
         var package = new DurableMissionPackage(1, DurableMissionPackageValidator.ComputeHash(input), source, "Durable", "task", [resolved]);
-        const string definition = "approved";
         var launch = new DurableMissionLaunch(missionVersionId, 1, Hash(definition), definition, profile, package);
         return new CreateMissionConversationRequest(projectId, Guid.NewGuid(), launch);
     }
@@ -1084,9 +1116,13 @@ public class ConversationApiTests(AzuriteFixture fixture)
         public Task<StoredConversationEvent?> FindByEventIdAsync(ConversationAddress address, Guid eventId, CancellationToken ct)
             => inner.FindByEventIdAsync(address, eventId, ct);
 
-        public Task<ConversationEvent> AppendAsync(
-            ConversationAddress address, ConversationEvent @event, string? associatedCommandJson, CancellationToken ct)
-            => inner.AppendAsync(address, @event, associatedCommandJson, ct);
+        public Task<StoredConversationState> ReadStateAsync(ConversationAddress address, CancellationToken ct)
+            => inner.ReadStateAsync(address, ct);
+
+        public Task<StoredStateToken?> CommitAsync(
+            ConversationAddress address, StoredStateToken? expected, ConversationState confirmed,
+            IReadOnlyList<ConversationTransition> updates, CancellationToken ct)
+            => inner.CommitAsync(address, expected, confirmed, updates, ct);
 
         public async IAsyncEnumerable<ConversationEvent> ReadAfterAsync(
             ConversationAddress address, long sequence, [EnumeratorCancellation] CancellationToken ct)

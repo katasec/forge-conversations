@@ -1,20 +1,22 @@
 namespace ForgeMission.ConversationHost.Persistence;
 
 /// <summary>
-/// Fixed payload bounds shared by the event store's own integrity backstop and the grain's
-/// public-facing client validation, so both sides check the SAME numbers rather than two
-/// independently maintained magic constants.
+/// Fixed payload bounds shared by the grain's boundary validation and the event store's own
+/// integrity backstop, so both sides check the SAME numbers rather than two independently
+/// maintained magic constants.
 /// </summary>
 internal static class ConversationJsonLimits
 {
-    /// <summary>Conservative vs. the Azure Table entity's 1 MiB row max — used both by
-    /// <see cref="AzureTableConversationEventStore"/>'s own <c>AppendAsync</c> integrity guard and
-    /// by <c>ConversationGrain</c>'s public-facing tool-result validation.</summary>
-    internal const int MaxInlineEventJsonBytes = 48 * 1024;
+    /// <summary>One event's JSON, UTF-8. An Azure Table string property holds at most 32K UTF-16
+    /// code units (64 KiB), and a UTF-8 byte count is never smaller than the UTF-16 unit count, so
+    /// 30 KiB always fits with margin (Phase 54, D13).</summary>
+    internal const int MaxInlineEventJsonBytes = 30 * 1024;
 
-    /// <summary>Leaves margin below the Azure Table-backed Orleans grain-state provider's 64 KiB
-    /// cell limit. <c>ConversationCheckpoint</c> retains at most one full start-command JSON copy
-    /// at a time, so this bound is enforced for both first and follow-up starts before any
-    /// checkpoint write.</summary>
+    /// <summary>A start command's JSON, UTF-8. Kept on the <c>UserMessage</c> receipt row as a Table
+    /// string property, so it must stay within the same 32K UTF-16 code-unit limit.</summary>
     internal const int MaxStartCommandJsonBytes = 32 * 1024;
+
+    /// <summary>The serialized <c>ConversationState</c>, UTF-8, stored in binary chunks on the
+    /// <c>s-state</c> row. Leaves margin below the 1 MiB Table entity limit.</summary>
+    internal const int MaxStateJsonBytes = 960 * 1024;
 }

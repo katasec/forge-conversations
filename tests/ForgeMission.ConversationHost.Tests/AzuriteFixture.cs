@@ -63,16 +63,14 @@ public sealed class AzuriteFixture : IAsyncLifetime
     /// Silo can coexist in this one test process without colliding with each other or with a
     /// parallel test's ports.
     /// </summary>
-    /// <param name="decorateEventStore">Optional wrapper around the real event store — used only
-    /// to simulate a crash mid-append for the pending-transition repair test. Null in every normal
-    /// call.</param>
-    /// <param name="decorateGrainFactory">Optional wrapper around Orleans' own grain factory —
-    /// used only to simulate a crash at the MissionRunGrain-notification stage (after the event
-    /// Table append already succeeded). Null in every normal call; this test-only seam never
-    /// touches Program.cs or any production type.</param>
+    /// <param name="decorateEventStore">Optional wrapper around the real event store — the Table
+    /// fault seam (a failed read, or a commit that lands and then throws). Null in every normal call.</param>
+    /// <param name="clusterId">Optional Orleans cluster id. A second Host in a different cluster gets
+    /// its own activation of the same grain against the same storage — the dual-silo rollover shape
+    /// the conditional commit must survive. Null uses the default cluster.</param>
     public async Task<ConversationHostInstance> StartHostAsync(
         Func<IConversationEventStore, IConversationEventStore>? decorateEventStore = null,
-        Func<IGrainFactory, IGrainFactory>? decorateGrainFactory = null)
+        string? clusterId = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         // Loopback, OS-assigned port — mirrors the Silo/Gateway "reserve a real free port" approach
@@ -84,6 +82,8 @@ public sealed class AzuriteFixture : IAsyncLifetime
             options.SerializerOptions.TypeInfoResolverChain.Insert(0, ConversationContractsJsonContext.Default));
 
         var storageOptions = new ConversationStorageOptions { ConnectionString = ConnectionString };
+        if (clusterId is not null)
+            storageOptions.OrleansClusterId = clusterId;
         storageOptions.Validate();
         builder.Services.AddSingleton(storageOptions);
 
@@ -129,42 +129,13 @@ public sealed class AzuriteFixture : IAsyncLifetime
                 options.GatewayPort = GetFreeTcpPort();
                 options.AdvertisedIPAddress = System.Net.IPAddress.Loopback;
             });
-            siloBuilder.AddAzureTableGrainStorage("conversation-checkpoint", options =>
-            {
-                options.TableServiceClient = tableServiceClient;
-                options.TableName = "OrleansConversationCheckpoints";
-            });
-            siloBuilder.AddAzureTableGrainStorage("mission-run-checkpoint", options =>
-            {
-                options.TableServiceClient = tableServiceClient;
-                options.TableName = "OrleansMissionRunCheckpoints";
-            });
+            siloBuilder.AddCustomStorageBasedLogConsistencyProvider(ConversationGrain.LogConsistencyProviderName);
             siloBuilder.UseAzureTableReminderService(options =>
             {
                 options.TableServiceClient = tableServiceClient;
                 options.TableName = "OrleansConversationReminders";
             });
         });
-
-        if (decorateGrainFactory is not null)
-        {
-            // Manual DI decoration (no Scrutor dependency): Orleans' own UseOrleans(...) call
-            // above already registered the real IGrainFactory singleton. Replace that
-            // registration with one that resolves the original factory the exact same way, then
-            // wraps it — a standard, test-only technique; nothing here reaches into Orleans
-            // internals or changes what production Program.cs registers.
-            var original = builder.Services.Single(d => d.ServiceType == typeof(IGrainFactory));
-            builder.Services.Remove(original);
-            builder.Services.AddSingleton<IGrainFactory>(sp =>
-            {
-                var real = original.ImplementationFactory is not null
-                    ? (IGrainFactory)original.ImplementationFactory(sp)
-                    : original.ImplementationInstance is not null
-                        ? (IGrainFactory)original.ImplementationInstance
-                        : (IGrainFactory)ActivatorUtilities.CreateInstance(sp, original.ImplementationType!);
-                return decorateGrainFactory(real);
-            });
-        }
 
         var app = builder.Build();
         app.MapConversationApi();
@@ -205,13 +176,10 @@ public sealed class ConversationHostInstance(WebApplication app, Uri baseAddress
     public IConversationGrain GetConversationGrain(ConversationAddress address)
         => app.Services.GetRequiredService<IGrainFactory>().GetGrain<IConversationGrain>(address.PartitionKey);
 
-    public IMissionRunGrain GetMissionRunGrain(string tenantId, Guid runId)
-        => app.Services.GetRequiredService<IGrainFactory>().GetGrain<IMissionRunGrain>($"{tenantId}|{runId:N}");
-
     public IConversationEventStore EventStore => app.Services.GetRequiredService<IConversationEventStore>();
 
-    /// <summary>The Silo's own service provider — used only to reach a named Orleans grain-storage
-    /// provider and seed a legacy stored grain state exactly as an older Host wrote it.</summary>
+    /// <summary>The Silo's own service provider — used to reach Orleans services such as the
+    /// reminder registry.</summary>
     public IServiceProvider Services => app.Services;
 
     public IConversationEventNotifier Notifier => app.Services.GetRequiredService<IConversationEventNotifier>();

@@ -72,18 +72,9 @@ builder.UseOrleans(siloBuilder =>
         options.ClusterId = storageOptions.OrleansClusterId;
         options.ServiceId = storageOptions.OrleansServiceId;
     });
-    // Physical Table names are alphanumeric-only (Azure Table rejects the hyphenated provider
-    // names below) and distinct from both the event table, each other, and the reminder table.
-    siloBuilder.AddAzureTableGrainStorage("conversation-checkpoint", options =>
-    {
-        options.TableServiceClient = tableServiceClient;
-        options.TableName = "OrleansConversationCheckpoints";
-    });
-    siloBuilder.AddAzureTableGrainStorage("mission-run-checkpoint", options =>
-    {
-        options.TableServiceClient = tableServiceClient;
-        options.TableName = "OrleansMissionRunCheckpoints";
-    });
+    // ConversationGrain is a journaled grain whose CustomStorage adapter is the event store: its
+    // state row, events and receipts commit together in the conversation's event partition.
+    siloBuilder.AddCustomStorageBasedLogConsistencyProvider(ConversationGrain.LogConsistencyProviderName);
     siloBuilder.UseAzureTableReminderService(options =>
     {
         options.TableServiceClient = tableServiceClient;

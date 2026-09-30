@@ -1,3 +1,6 @@
+using Orleans;
+using Orleans.Concurrency;
+
 namespace ForgeMission.ConversationHost.Grains;
 
 /// <summary>
@@ -52,26 +55,40 @@ public interface IConversationGrain : Orleans.IGrainWithStringKey
     Task<MissionHandsGrainResult> DetachMissionHandsAsync(MissionHandsJsonInput input);
     Task<MissionHandsGrainResult> RecordMissionHandsRequestAsync(MissionHandsRequestInput input);
     Task<MissionHandsGrainResult> AcceptMissionHandsResultAsync(MissionHandsJsonInput input);
+    // Phase 54 E1: a pure read of confirmed State or the store; overlaps only other ReadOnly calls.
+    [ReadOnly]
     Task<MissionHandsGrainResult> GetMissionHandsWorkAsync(MissionHandsJsonInput input);
     Task<MissionHandsGrainResult> ClaimMissionHandsWorkAsync(MissionHandsJsonInput input);
     Task<MissionHandsGrainResult> BeginMissionHandsConfirmationAsync(MissionHandsJsonInput input);
     Task<MissionHandsGrainResult> CancelMissionHandsAttemptAsync(MissionHandsJsonInput input);
     Task<MissionHandsGrainResult> RecoverMissionHandsInFlightAsync(MissionHandsJsonInput input);
 
+    // Phase 54 E3: a storage stall must not burn the 10 progress redeliveries at 30 s each; 2 min
+    // stays under the 5 min Service Bus lock auto-renewal. Every other method keeps the 30 s default.
+    [ResponseTimeout("00:02:00")]
     Task<ConversationProgressAcceptance> RecordProgressAsync(ConversationProgressInput progress);
 
     /// <summary>Publishes a live-only <c>ParticipantDelta</c> for the active run to this conversation's
     /// subscribers (Phase 53.8). No event row, no sequence, no state commit: the delta carries the
     /// last durable sequence. A delta for another conversation or run is
-    /// <see cref="ConversationProgressOutcome.Rejected"/>.</summary>
+    /// <see cref="ConversationProgressOutcome.Rejected"/>. ReadOnly (Phase 54 E1): it overlaps other
+    /// ReadOnly calls, never a commit, so its order against committed events is unchanged.</summary>
+    [ReadOnly]
     Task<ConversationProgressAcceptance> PublishDeltaAsync(ConversationProgressInput progress);
 
+    // Phase 54 E1: a pure read of confirmed State or the store; overlaps only other ReadOnly calls.
+    [ReadOnly]
     Task<ConversationSnapshotResult> GetSnapshotAsync();
 
+    // Phase 54 E1: a pure read of confirmed State or the store; overlaps only other ReadOnly calls.
+    [ReadOnly]
     Task<ConversationEventBatch> ReadAfterAsync(long sequence);
 
+    // ReadProjectRun* stay exclusive (Phase 54 E2): they advance the ETag-guarded run index.
     Task<ConversationProjectReadResult> ReadProjectRunsAsync(long? anchor, long? before);
     Task<ConversationProjectReadResult> ReadProjectRunAsync(Guid runId);
     Task<ConversationProjectReadResult> ReadProjectRunEventsAsync(Guid runId, long after, long? through);
+    // Phase 54 E1: a pure read of confirmed State or the store; overlaps only other ReadOnly calls.
+    [ReadOnly]
     Task<ConversationProjectReadResult> ReadProjectCommandAsync(Guid commandId);
 }

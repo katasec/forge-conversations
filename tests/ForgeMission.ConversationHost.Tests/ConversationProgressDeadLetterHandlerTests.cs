@@ -51,6 +51,26 @@ public class ConversationProgressDeadLetterHandlerTests(AzuriteFixture fixture)
         Assert.Equal(ConversationProgressUnaddressableCategory.MissingTenantProperty, result.DiscardCategory);
     }
 
+    // Phase 53.8: a dead-lettered delta is live-only text — it records nothing and never fails the
+    // run. The throwing factory proves no grain is called.
+    [Fact]
+    public async Task DeadLetteredDelta_IsIgnored_WithoutInvokingGrain()
+    {
+        var handler = new ConversationProgressDeadLetterHandler(new ThrowingGrainFactory());
+        var conversationId = Guid.NewGuid();
+        var eventId = Guid.NewGuid();
+        var delta = new ConversationProgress(eventId, conversationId, Guid.NewGuid(), ConversationEventKind.ParticipantDelta,
+            ConversationParticipant.Forge, 1, "partial", null, null, null, null, null, null, DateTimeOffset.UtcNow);
+        var body = System.Text.Json.JsonSerializer.Serialize(delta, ConversationContractsJsonContext.Default.ConversationProgress);
+
+        var result = await handler.HandleAsync(RawMessage(body, sessionId: conversationId.ToString("N"), messageId: eventId.ToString("N")),
+            CancellationToken.None);
+
+        Assert.True(result.WasAddressable);
+        Assert.Null(result.ErrorFactOutcome);
+        Assert.Null(result.FailedFactOutcome);
+    }
+
     [Fact]
     public async Task AddressableMessage_BothFactsApplied_RecordsErrorThenFailedInOrder()
     {

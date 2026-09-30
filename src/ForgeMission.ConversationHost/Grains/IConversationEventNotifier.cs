@@ -8,7 +8,9 @@ namespace ForgeMission.ConversationHost.Grains;
 /// transcript storage and <b>not</b> an Orleans Stream — <c>ConversationGrain</c> publishes only
 /// after <c>AppendAsync</c> has succeeded and <c>AdvanceAsync</c> has durably written the
 /// checkpoint; notifier failure or an absent subscriber must never change the grain transition, its
-/// outbox, or a Service Bus acknowledgement. The SSE writer is the only consumer.
+/// outbox, or a Service Bus acknowledgement. The SSE writer is the only consumer. The one exception to
+/// "post-durability" is a live-only <c>ParticipantDelta</c> (Phase 53.8), which is never stored and
+/// carries the last durable sequence rather than a new one.
 /// </summary>
 public interface IConversationEventNotifier
 {

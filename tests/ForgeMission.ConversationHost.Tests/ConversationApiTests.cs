@@ -939,6 +939,110 @@ public class ConversationApiTests(AzuriteFixture fixture)
         Assert.Empty(extra); // not duplicated
     }
 
+    // ── 6. Live-only deltas (Phase 53.8) ────────────────────────────────────────────
+
+    [Fact]
+    public async Task Sse_WithDeltas_WritesADeltaAtTheCursorWithoutAnId_AndNeverMovesTheCursor()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var (conversationId, runId, reader, cts) = await OpenStreamAfterFirstStepAsync(host, "&deltas=true");
+        using var _ = cts;
+        var address = TestMembers.Address(conversationId);
+        var grain = host.GetConversationGrain(address);
+
+        // A stale delta (behind the reader's cursor) is dropped; a delta at the cursor is written.
+        host.Notifier.Publish(address, DeltaEvent(conversationId, runId, sequence: 2, "stale"));
+        var published = await grain.PublishDeltaAsync(new ConversationProgressInput(SerializeProgress(Delta(conversationId, runId, "Hel"))));
+        Assert.Equal(ConversationProgressOutcome.Published, published.Outcome);
+        await RecordAsync(grain, conversationId, runId, ConversationEventKind.ParticipantMessage, "Hello");
+
+        var delta = await ReadFrameAsync(reader, cts.Token);
+        Assert.DoesNotContain(delta, line => line.StartsWith("id:", StringComparison.Ordinal));
+        var deltaEvent = FrameEvent(delta);
+        Assert.Equal(ConversationEventKind.ParticipantDelta, deltaEvent.Kind);
+        Assert.Equal("Hel", deltaEvent.Text);
+        Assert.Equal(3, deltaEvent.Sequence);
+
+        // The delta did not advance the cursor: the next durable event still follows, with its id.
+        var message = await ReadFrameAsync(reader, cts.Token);
+        Assert.Contains("id: 4", message);
+        Assert.Equal(ConversationEventKind.ParticipantMessage, FrameEvent(message).Kind);
+    }
+
+    [Fact]
+    public async Task Sse_WithoutDeltas_NeverWritesADelta()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var (conversationId, runId, reader, cts) = await OpenStreamAfterFirstStepAsync(host, "");
+        using var _ = cts;
+        var grain = host.GetConversationGrain(TestMembers.Address(conversationId));
+
+        await grain.PublishDeltaAsync(new ConversationProgressInput(SerializeProgress(Delta(conversationId, runId, "Hel"))));
+        await RecordAsync(grain, conversationId, runId, ConversationEventKind.ParticipantMessage, "Hello");
+
+        var next = FrameEvent(await ReadFrameAsync(reader, cts.Token));
+        Assert.Equal(ConversationEventKind.ParticipantMessage, next.Kind);
+        Assert.Equal(4, next.Sequence);
+    }
+
+    /// <summary>Starts a conversation (events 1–2), opens its stream, appends a step start (event 3)
+    /// and reads through it — after which the writer is certainly subscribed to live events.</summary>
+    private static async Task<(Guid ConversationId, Guid RunId, StreamReader Reader, CancellationTokenSource Cts)> OpenStreamAfterFirstStepAsync(
+        ConversationHostInstance host, string query)
+    {
+        var client = CreateClient(host);
+        var startResponse = await host.SendCommandAsync(ConversationMessageNames.StartConversation,
+            new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), ConversationContractsJsonContext.Default.StartConversationRequest);
+        var start = (await startResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartConversationResponse))!;
+        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var response = await client.SendAsync(new HttpRequestMessage(HttpMethod.Get, $"/conversations/{start.ConversationId}/events?after=0{query}"),
+            HttpCompletionOption.ResponseHeadersRead, cts.Token);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cts.Token));
+        Assert.Equal([1L, 2L], (await ReadSseEventsAsync(reader, expectedCount: 2, cts.Token)).Select(e => e.Sequence));
+
+        await RecordAsync(host.GetConversationGrain(TestMembers.Address(start.ConversationId)), start.ConversationId, start.RunId,
+            ConversationEventKind.ParticipantStarted, null);
+        Assert.Equal(3, Assert.Single(await ReadSseEventsAsync(reader, expectedCount: 1, cts.Token)).Sequence);
+        return (start.ConversationId, start.RunId, reader, cts);
+    }
+
+    private static async Task RecordAsync(IConversationGrain grain, Guid conversationId, Guid runId, ConversationEventKind kind, string? text)
+    {
+        var progress = new ConversationProgress(Guid.NewGuid(), conversationId, runId, kind, ConversationParticipant.Forge,
+            1, text, null, null, null, null, null, null, DateTimeOffset.UtcNow);
+        var acceptance = await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(progress)));
+        Assert.Equal(ConversationProgressOutcome.Appended, acceptance.Outcome);
+    }
+
+    private static ConversationProgress Delta(Guid conversationId, Guid runId, string text) => new(
+        Guid.NewGuid(), conversationId, runId, ConversationEventKind.ParticipantDelta, ConversationParticipant.Forge,
+        1, text, null, null, null, null, null, null, DateTimeOffset.UtcNow);
+
+    private static ConversationEvent DeltaEvent(Guid conversationId, Guid runId, long sequence, string text) => new(
+        Guid.NewGuid(), 1, conversationId, runId, sequence, ConversationEventKind.ParticipantDelta, ConversationParticipant.Forge,
+        1, text, null, null, null, null, null, null, DateTimeOffset.UtcNow);
+
+    /// <summary>The raw lines of the next SSE frame, up to its blank line.</summary>
+    private static async Task<List<string>> ReadFrameAsync(StreamReader reader, CancellationToken ct)
+    {
+        var lines = new List<string>();
+        while (await reader.ReadLineAsync(ct) is { } line)
+        {
+            if (line.Length == 0)
+            {
+                if (lines.Count > 0) return lines;
+                continue;
+            }
+            lines.Add(line);
+        }
+        throw new InvalidOperationException("The stream ended before a frame.");
+    }
+
+    private static ConversationEvent FrameEvent(List<string> frame) => JsonSerializer.Deserialize(
+        frame.Single(line => line.StartsWith("data: ", StringComparison.Ordinal))["data: ".Length..],
+        ConversationContractsJsonContext.Default.ConversationEvent)!;
+
     private static async Task<List<ConversationEvent>> ReadSseEventsAsync(StreamReader reader, int expectedCount, CancellationToken ct)
     {
         var events = new List<ConversationEvent>();

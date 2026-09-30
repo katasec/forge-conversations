@@ -188,12 +188,14 @@ public sealed record ConversationCommandAcceptance(
     [property: Id(4)] Guid? TurnId = null);
 
 /// <summary>Distinguishes a newly appended progress fact from an already-recorded equal one from a
-/// rejection (unknown/mismatched/already-completed tool result).</summary>
+/// rejection (unknown/mismatched/already-completed tool result). <see cref="Published"/> is a live-only
+/// delta sent to subscribers and never stored (Phase 53.8).</summary>
 public enum ConversationProgressOutcome
 {
     Appended,
     AlreadyRecorded,
     Rejected,
+    Published,
 }
 
 /// <summary>Result of <c>ConversationGrain.RecordProgressAsync</c>.</summary>

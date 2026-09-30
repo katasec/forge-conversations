@@ -22,10 +22,15 @@ namespace ForgeMission.ConversationHost.Api;
 /// durable read closes the subscribe race (an event appended between subscribe and the second read
 /// would otherwise arrive only via the live channel, which this second read already covers); the
 /// cursor removes the harmless duplicate an append landing in both sources could otherwise produce.
+///
+/// Live-only deltas (Phase 53.8): written only when the reader asked for them and only when the
+/// delta's sequence equals the cursor (it belongs after the last event this reader has seen). A
+/// delta never advances the cursor and has no <c>id:</c> line, so a reconnect resumes from the last
+/// durable event.
 /// </summary>
 public sealed class ConversationSseWriter(IConversationEventStore eventStore, IConversationEventNotifier notifier)
 {
-    public async Task WriteAsync(HttpResponse response, ConversationAddress address, long after, CancellationToken ct)
+    public async Task WriteAsync(HttpResponse response, ConversationAddress address, long after, bool includeDeltas, CancellationToken ct)
     {
         response.Headers.ContentType = "text/event-stream";
         response.Headers.CacheControl = "no-cache";
@@ -43,6 +48,13 @@ public sealed class ConversationSseWriter(IConversationEventStore eventStore, IC
 
         await foreach (var @event in subscription.Reader.ReadAllAsync(ct))
         {
+            if (@event.Kind == ConversationEventKind.ParticipantDelta)
+            {
+                if (includeDeltas && @event.Sequence == cursor)
+                    await WriteDeltaAsync(response, @event, ct);
+                continue;
+            }
+
             if (@event.Sequence <= cursor)
                 continue; // Already emitted by one of the two durable reads above — harmless overlap.
 
@@ -68,6 +80,13 @@ public sealed class ConversationSseWriter(IConversationEventStore eventStore, IC
     {
         var json = JsonSerializer.Serialize(@event, ConversationContractsJsonContext.Default.ConversationEvent);
         await response.WriteAsync($"event: conversation-event\nid: {@event.Sequence}\ndata: {json}\n\n", ct);
+        await response.Body.FlushAsync(ct);
+    }
+
+    private static async Task WriteDeltaAsync(HttpResponse response, ConversationEvent delta, CancellationToken ct)
+    {
+        var json = JsonSerializer.Serialize(delta, ConversationContractsJsonContext.Default.ConversationEvent);
+        await response.WriteAsync($"event: conversation-event\ndata: {json}\n\n", ct);
         await response.Body.FlushAsync(ct);
     }
 }

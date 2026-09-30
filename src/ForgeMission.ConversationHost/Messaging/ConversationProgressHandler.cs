@@ -44,6 +44,9 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory)
         var address = new ConversationAddress(addressable.TenantId, addressable.Progress.ConversationId);
         var grain = grainFactory.GetGrain<IConversationGrain>(address.ToString());
         var progressJson = JsonSerializer.Serialize(addressable.Progress, ConversationContractsJsonContext.Default.ConversationProgress);
+        if (addressable.Progress.Kind == ConversationEventKind.ParticipantDelta)
+            return await PublishDeltaAsync(grain, progressJson, ct);
+
         var acceptance = await grain.RecordProgressAsync(new ConversationProgressInput(progressJson));
 
         return acceptance.Outcome switch
@@ -54,5 +57,24 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory)
                 => new ConversationProgressHandlingResult(ConversationProgressHandlingOutcome.Rejected, acceptance.RejectionReason),
             _ => throw new InvalidOperationException($"Unhandled {nameof(ConversationProgressOutcome)} '{acceptance.Outcome}'."),
         };
+    }
+
+    /// <summary>A live-only delta (Phase 53.8): never stored, and never thrown — a failed publish is
+    /// a Rejected outcome, so the consumer completes the message and the broker never redelivers or
+    /// dead-letters a stale piece of text. The step's final message is the durable record.</summary>
+    private static async Task<ConversationProgressHandlingResult> PublishDeltaAsync(IConversationGrain grain, string progressJson, CancellationToken ct)
+    {
+        try
+        {
+            var acceptance = await grain.PublishDeltaAsync(new ConversationProgressInput(progressJson));
+            return acceptance.Outcome == ConversationProgressOutcome.Published
+                ? new ConversationProgressHandlingResult(ConversationProgressHandlingOutcome.Applied, null)
+                : new ConversationProgressHandlingResult(ConversationProgressHandlingOutcome.Rejected, acceptance.RejectionReason);
+        }
+        catch (Exception exception) when (!ct.IsCancellationRequested)
+        {
+            return new ConversationProgressHandlingResult(ConversationProgressHandlingOutcome.Rejected,
+                $"Delta publish failed: {exception.GetType().Name}.");
+        }
     }
 }

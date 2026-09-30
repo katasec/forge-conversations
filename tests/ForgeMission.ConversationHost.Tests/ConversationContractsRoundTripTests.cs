@@ -106,6 +106,10 @@ public class ConversationContractsRoundTripTests
                 null, null, "old Bob could not be proven stopped", null, null, null, null, null, occurredAt,
                 MissionHandsOutcome: MissionToolOutcome.Interrupted),
 
+            ConversationEventKind.ParticipantDelta => new ConversationEvent(
+                Guid.NewGuid(), 1, conversationId, runId, 16, kind, ConversationParticipant.Forge,
+                1, "Hello, wor", null, null, null, null, null, null, occurredAt),
+
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "unhandled ConversationEventKind"),
         };
     }
@@ -194,6 +198,23 @@ public class ConversationContractsRoundTripTests
         var older = JsonSerializer.Serialize(composed with { MissionInput = null }, ConversationContractsJsonContext.Default.ConversationCommand);
         Assert.DoesNotContain("missionInput", older);
         Assert.Null(JsonSerializer.Deserialize(older, ConversationContractsJsonContext.Default.ConversationCommand)!.MissionInput);
+    }
+
+    // Phase 53.8: the delta kind's wire name, and the opt-in flag that an older body omits.
+    [Fact]
+    public void ParticipantDelta_UsesItsWireName_AndIncludeDeltasDefaultsToFalse()
+    {
+        Assert.Equal("\"participantDelta\"",
+            JsonSerializer.Serialize(ConversationEventKind.ParticipantDelta, ConversationContractsJsonContext.Default.ConversationEventKind));
+
+        var conversationId = Guid.NewGuid();
+        var optedIn = new ReadConversationEventsRequest(conversationId, 4, IncludeDeltas: true);
+        AssertRoundTrips(optedIn);
+        Assert.Contains("\"includeDeltas\":true", JsonSerializer.Serialize(optedIn, ConversationContractsJsonContext.Default.ReadConversationEventsRequest));
+
+        var older = JsonSerializer.Deserialize($$"""{"conversationId":"{{conversationId}}","after":4}""",
+            ConversationContractsJsonContext.Default.ReadConversationEventsRequest)!;
+        Assert.False(older.IncludeDeltas);
     }
 
     [Fact]

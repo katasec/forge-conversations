@@ -210,6 +210,8 @@ public sealed class ConversationHostInstance(WebApplication app, Uri baseAddress
 
     public IConversationEventStore EventStore => app.Services.GetRequiredService<IConversationEventStore>();
 
+    public IConversationEventNotifier Notifier => app.Services.GetRequiredService<IConversationEventNotifier>();
+
     public IProjectRunIndexStore ProjectRunIndexStore => app.Services.GetRequiredService<IProjectRunIndexStore>();
 
     public IProjectMissionConversationDirectoryStore MissionConversationDirectory =>

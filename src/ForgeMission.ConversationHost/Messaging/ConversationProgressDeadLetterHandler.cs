@@ -10,7 +10,8 @@ namespace ForgeMission.ConversationHost.Messaging;
 /// poison input — no grain call was made, <paramref name="DiscardCategory"/> names why, and both
 /// fact outcomes are null. True means both the Error and the RunStatus:Failed fact were attempted
 /// against the grain; their outcomes are reported independently — a rejected terminal fact is never
-/// folded into a blanket "applied" (Phase 43.16 Task 8c).</summary>
+/// folded into a blanket "applied" (Phase 43.16 Task 8c). True with both outcomes null is a
+/// dead-lettered live-only delta, which records nothing (Phase 53.8).</summary>
 public sealed record ConversationProgressDeadLetterResult(
     bool WasAddressable,
     ConversationProgressUnaddressableCategory? DiscardCategory,
@@ -39,6 +40,10 @@ public sealed class ConversationProgressDeadLetterHandler(IGrainFactory grainFac
             return new ConversationProgressDeadLetterResult(false, unaddressable.Category, null, null, null, null);
 
         var addressable = (AddressableProgress)classification;
+        // A lost delta is harmless: the step's final message follows. It never fails the run.
+        if (addressable.Progress.Kind == ConversationEventKind.ParticipantDelta)
+            return new ConversationProgressDeadLetterResult(true, null, null, null, null, null);
+
         var address = new ConversationAddress(addressable.TenantId, addressable.Progress.ConversationId);
         var grain = grainFactory.GetGrain<IConversationGrain>(address.ToString());
 

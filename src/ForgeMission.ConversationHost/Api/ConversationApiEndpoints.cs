@@ -65,8 +65,8 @@ public static class ConversationApiEndpoints
     {
         api.MapGet("/conversations/{conversationId}", (string conversationId, HttpContext http, IGrainFactory grains) =>
             GetConversationAsync(MemberOf(http), conversationId, grains));
-        api.MapGet("/conversations/{conversationId}/events", (string conversationId, string? after, HttpContext http, IGrainFactory grains, ConversationSseWriter sseWriter, CancellationToken ct) =>
-            StreamEventsAsync(MemberOf(http), conversationId, after, grains, sseWriter, http.Response, ct));
+        api.MapGet("/conversations/{conversationId}/events", (string conversationId, string? after, bool? deltas, HttpContext http, IGrainFactory grains, ConversationSseWriter sseWriter, CancellationToken ct) =>
+            StreamEventsAsync(MemberOf(http), conversationId, after, deltas == true, grains, sseWriter, http.Response, ct));
         api.MapGet("/mission-conversations/{projectId}", (string projectId, HttpContext http, IGrainFactory grains, IProjectMissionConversationDirectoryStore directory) =>
             ProjectRouteAsync(() => ListMissionConversationsAsync(MemberOf(http), projectId, grains, directory)));
         api.MapGet("/evaluations/{evaluationResultId}", (string evaluationResultId, HttpContext http, IGrainFactory grains) =>
@@ -447,7 +447,7 @@ public static class ConversationApiEndpoints
     }
 
     private static async Task<IResult> StreamEventsAsync(
-        Guid memberId, string conversationId, string? after, IGrainFactory grainFactory, ConversationSseWriter sseWriter,
+        Guid memberId, string conversationId, string? after, bool includeDeltas, IGrainFactory grainFactory, ConversationSseWriter sseWriter,
         HttpResponse response, CancellationToken ct)
     {
         if (!TryParseRouteId(conversationId, out var id))
@@ -461,7 +461,7 @@ public static class ConversationApiEndpoints
         // non-HTTP caller would use. ConversationSseWriter then independently replays/subscribes —
         // it alone also needs the append-race-closing SECOND durable read and the live tail, which
         // this bounded, one-shot query does not attempt to provide.
-        var queryResult = await HandleReadConversationEventsAsync(memberId, new ReadConversationEventsRequest(id, afterSequence), grainFactory);
+        var queryResult = await HandleReadConversationEventsAsync(memberId, new ReadConversationEventsRequest(id, afterSequence, includeDeltas), grainFactory);
         var earlyResult = queryResult.Outcome switch
         {
             ConversationQueryOutcome.Found => (IResult?)null,
@@ -472,7 +472,7 @@ public static class ConversationApiEndpoints
         if (earlyResult is not null)
             return earlyResult;
 
-        await sseWriter.WriteAsync(response, ConversationAddress.ForMember(memberId, id), afterSequence, ct);
+        await sseWriter.WriteAsync(response, ConversationAddress.ForMember(memberId, id), afterSequence, includeDeltas, ct);
         return Results.Empty;
     }
 

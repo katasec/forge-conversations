@@ -2,9 +2,9 @@ using ForgeMission.Conversations.Contracts;
 
 namespace ForgeMission.ConversationHost.Grains;
 
-/// <summary>Where a run's execution stands relative to a completed safe boundary. Never
-/// <c>ExecutingProvider</c> after a repaired activation — an uncertain in-flight provider call
-/// becomes <c>Terminal</c>/<c>Interrupted</c>, never silently replayed.</summary>
+/// <summary>Where a run's execution stands relative to a completed safe boundary, as mirrored from
+/// recorded facts. Informational only: <c>ExecutingProvider</c> survives a Host restart unchanged,
+/// because the provider call runs in the runner, which owns the run outcome.</summary>
 public enum MissionRunExecutionBoundary
 {
     NotStarted,
@@ -15,9 +15,10 @@ public enum MissionRunExecutionBoundary
 
 /// <summary>
 /// <c>MissionRunGrain</c>'s Orleans persistent state. <see cref="InterruptionEventId"/>/
-/// <see cref="InterruptionOccurredAtUtc"/> are null until an activation needs to report an
-/// interruption, then stay stable across retries so the report to <c>ConversationGrain</c> is
-/// idempotent by event ID. A mutable class — imperatively updated in place, never compared by value.
+/// <see cref="InterruptionOccurredAtUtc"/> are legacy: written by Host 0.4.0 and earlier when a
+/// reactivation declared an interruption, never read now, and kept only so stored rows keep their
+/// shape and these serializer IDs are never reused. A mutable class — imperatively updated in
+/// place, never compared by value.
 /// </summary>
 [GenerateSerializer]
 public sealed class MissionRunCheckpoint

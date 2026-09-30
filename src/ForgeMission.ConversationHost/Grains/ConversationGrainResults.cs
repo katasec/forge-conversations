@@ -150,11 +150,8 @@ public sealed record ConversationProjectReadResult(
 /// appending an event — carries only the fields <see cref="MissionRunGrain"/> needs to update its
 /// <see cref="MissionRunExecutionBoundary"/>, never the full event (no <c>JsonElement</c> risk:
 /// <see cref="ConversationEventKind"/>/<see cref="ConversationRunStatus"/> are plain enums).
-/// <see cref="ConversationId"/> is carried here (an addition to the spoke's field list, flagged in
-/// the implementation summary) because it is the only channel through which
-/// <c>MissionRunCheckpoint.ConversationId</c> — required to reconstruct the
-/// <c>ConversationAddress</c> for interruption-reporting — can ever reach the grain: the grain key
-/// is fixed at <c>{TenantId}|{RunId:N}</c> and carries no conversation identity.
+/// <see cref="ConversationId"/> is carried because the grain key (<c>{TenantId}|{RunId:N}</c>)
+/// carries no conversation identity; it is recorded in <c>MissionRunCheckpoint.ConversationId</c>.
 /// </summary>
 [GenerateSerializer]
 public sealed record MissionRunEventInput(
@@ -163,18 +160,6 @@ public sealed record MissionRunEventInput(
     [property: Id(2)] Guid ConversationId,
     [property: Id(3)] ConversationEventKind Kind,
     [property: Id(4)] ConversationRunStatus? RunStatus);
-
-/// <summary>
-/// <c>MissionRunGrain</c>'s dedicated report to <c>ConversationGrain</c> after it has already
-/// persisted itself as <c>Interrupted</c>/<c>Terminal</c>. <see cref="EventId"/> is the stable ID
-/// generated once and retried unchanged on every subsequent activation until the fact is durably
-/// recorded — idempotent via the event store's own event-ID dedupe.
-/// </summary>
-[GenerateSerializer]
-public sealed record MissionRunInterruption(
-    [property: Id(0)] Guid RunId,
-    [property: Id(1)] Guid EventId,
-    [property: Id(2)] DateTimeOffset OccurredAtUtc);
 
 /// <summary>Result of <c>ConversationGrain.AcceptCommandAsync</c> — names the second (
 /// <c>RunStatus(Queued)</c>) planned event's sequence. <see cref="RunId"/> is null for a

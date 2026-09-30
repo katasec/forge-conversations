@@ -60,6 +60,12 @@ public interface IConversationGrain : Orleans.IGrainWithStringKey
 
     Task<ConversationProgressAcceptance> RecordProgressAsync(ConversationProgressInput progress);
 
+    /// <summary>Publishes a live-only <c>ParticipantDelta</c> for the active run to this conversation's
+    /// subscribers (Phase 53.8). No event row, no sequence, no checkpoint write: the delta carries the
+    /// last durable sequence. A delta for another conversation or run is
+    /// <see cref="ConversationProgressOutcome.Rejected"/>.</summary>
+    Task<ConversationProgressAcceptance> PublishDeltaAsync(ConversationProgressInput progress);
+
     /// <summary>Appends the matching deterministic <c>RunStatus(Interrupted)</c> fact through the
     /// normal pending-transition protocol. Deliberately never calls
     /// <see cref="IMissionRunGrain.ApplyDurableEventAsync"/> back — that grain already persisted

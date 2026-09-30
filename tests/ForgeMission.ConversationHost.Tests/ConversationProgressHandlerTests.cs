@@ -104,6 +104,114 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
         await Assert.ThrowsAsync<InvalidOperationException>(() => handler.HandleAsync(message, CancellationToken.None));
     }
 
+    // ── Live-only deltas (Phase 53.8) ─────────────────────────────────────────
+
+    [Fact]
+    public async Task Delta_IsPublishedAtTheLastSequence_AndNeverStored()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var handler = new ConversationProgressHandler(host.GrainFactory);
+        var address = new ConversationAddress("dev", Guid.NewGuid());
+        var runId = Guid.NewGuid();
+        await AcceptStartCommandAsync(host, address, runId);
+        var grain = host.GetConversationGrain(address);
+        var before = await SnapshotAsync(grain);
+        await using var subscription = host.Notifier.Subscribe(address);
+
+        var delta = Delta(address.ConversationId, runId, "Hello, wor");
+        var result = await handler.HandleAsync(Message(delta), CancellationToken.None);
+
+        Assert.Equal(ConversationProgressHandlingOutcome.Applied, result.Outcome);
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var live = await subscription.Reader.ReadAsync(wait.Token);
+        Assert.Equal(ConversationEventKind.ParticipantDelta, live.Kind);
+        Assert.Equal("Hello, wor", live.Text);
+        Assert.Equal(before.LastSequence, live.Sequence);
+
+        // Not stored: no row by its id, no row after the last sequence, no checkpoint change.
+        Assert.Null(await host.EventStore.FindByEventIdAsync(address, delta.EventId, CancellationToken.None));
+        await foreach (var _ in host.EventStore.ReadAfterAsync(address, before.LastSequence, CancellationToken.None))
+            Assert.Fail("A delta must not append an event row.");
+        var after = await SnapshotAsync(grain);
+        Assert.Equal(before.LastSequence, after.LastSequence);
+        Assert.Equal(before.UpdatedAtUtc, after.UpdatedAtUtc);
+    }
+
+    [Fact]
+    public async Task Delta_ForAnotherRun_IsRejected_AndNotPublished()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var handler = new ConversationProgressHandler(host.GrainFactory);
+        var address = new ConversationAddress("dev", Guid.NewGuid());
+        await AcceptStartCommandAsync(host, address, Guid.NewGuid());
+        await using var subscription = host.Notifier.Subscribe(address);
+
+        var result = await handler.HandleAsync(Message(Delta(address.ConversationId, Guid.NewGuid(), "stale")), CancellationToken.None);
+
+        Assert.Equal(ConversationProgressHandlingOutcome.Rejected, result.Outcome);
+        Assert.False(subscription.Reader.TryRead(out _));
+    }
+
+    [Fact]
+    public async Task Delta_WhoseGrainCallFails_IsRejected_NeverThrown()
+    {
+        var handler = new ConversationProgressHandler(DeltaThrowingGrainFactory());
+        var conversationId = Guid.NewGuid();
+
+        var result = await handler.HandleAsync(Message(Delta(conversationId, Guid.NewGuid(), "x")), CancellationToken.None);
+
+        Assert.Equal(ConversationProgressHandlingOutcome.Rejected, result.Outcome);
+        Assert.StartsWith("Delta publish failed", result.Reason);
+    }
+
+    [Fact]
+    public async Task RecordProgress_RejectsADelta_SoItCanNeverBeStored()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var address = new ConversationAddress("dev", Guid.NewGuid());
+        var runId = Guid.NewGuid();
+        await AcceptStartCommandAsync(host, address, runId);
+        var grain = host.GetConversationGrain(address);
+        var before = await SnapshotAsync(grain);
+        var delta = Delta(address.ConversationId, runId, "text");
+
+        var acceptance = await grain.RecordProgressAsync(new ConversationProgressInput(
+            System.Text.Json.JsonSerializer.Serialize(delta, ConversationContractsJsonContext.Default.ConversationProgress)));
+
+        Assert.Equal(ConversationProgressOutcome.Rejected, acceptance.Outcome);
+        Assert.Null(await host.EventStore.FindByEventIdAsync(address, delta.EventId, CancellationToken.None));
+        Assert.Equal(before.LastSequence, (await SnapshotAsync(grain)).LastSequence);
+    }
+
+    private static ConversationProgress Delta(Guid conversationId, Guid runId, string text) => new(
+        Guid.NewGuid(), conversationId, runId, ConversationEventKind.ParticipantDelta, ConversationParticipant.Forge,
+        1, text, null, null, null, null, null, null, DateTimeOffset.UtcNow);
+
+    private static ServiceBusReceivedMessage Message(ConversationProgress progress) => RawMessage(
+        System.Text.Json.JsonSerializer.Serialize(progress, ConversationContractsJsonContext.Default.ConversationProgress),
+        sessionId: progress.ConversationId.ToString("N"), messageId: progress.EventId.ToString("N"));
+
+    private static async Task<ConversationSnapshot> SnapshotAsync(IConversationGrain grain) =>
+        System.Text.Json.JsonSerializer.Deserialize((await grain.GetSnapshotAsync()).SnapshotJson,
+            ConversationContractsJsonContext.Default.ConversationSnapshot)!;
+
+    /// <summary>A grain factory whose conversation grain throws on every call, as a transient Orleans
+    /// failure would.</summary>
+    private static Orleans.IGrainFactory DeltaThrowingGrainFactory() =>
+        System.Reflection.DispatchProxy.Create<Orleans.IGrainFactory, ThrowingGrainFactoryProxy>();
+
+    public class ThrowingGrainFactoryProxy : System.Reflection.DispatchProxy
+    {
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args) =>
+            System.Reflection.DispatchProxy.Create<IConversationGrain, ThrowingGrainProxy>();
+    }
+
+    public class ThrowingGrainProxy : System.Reflection.DispatchProxy
+    {
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args) =>
+            throw new TimeoutException("Orleans call timed out.");
+    }
+
     private static ConversationProgress ValidProgress(Guid conversationId, Guid eventId) => new(
         eventId, conversationId, Guid.NewGuid(), ConversationEventKind.RunStatus, ConversationParticipant.Forge,
         null, null, null, null, null, null, null, ConversationRunStatus.Completed, DateTimeOffset.UtcNow);

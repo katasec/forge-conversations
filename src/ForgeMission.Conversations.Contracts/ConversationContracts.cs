@@ -70,6 +70,12 @@ public enum ConversationEventKind
     [JsonStringEnumMemberName("missionHandsCancelled")] MissionHandsCancelled,
     [JsonStringEnumMemberName("missionHandsInFlight")] MissionHandsInFlight,
     [JsonStringEnumMemberName("missionHandsInterrupted")] MissionHandsInterrupted,
+
+    /// <summary>A live-only piece of a participant's reply as it is generated (Phase 53.8). Never
+    /// stored or replayed; the step's <see cref="ParticipantMessage"/> stays the durable record. Sent
+    /// only to a reader that asked for it (<see cref="ReadConversationEventsRequest.IncludeDeltas"/>);
+    /// its <see cref="ConversationEvent.Sequence"/> is the conversation's last durable sequence.</summary>
+    [JsonStringEnumMemberName("participantDelta")] ParticipantDelta,
 }
 
 /// <summary>Terminal/in-flight status of one Janus run.</summary>
@@ -322,7 +328,10 @@ public sealed record GetConversationResponse(ConversationSnapshot Snapshot);
 
 /// <summary><c>GET /conversations/{conversationId}/events?after={sequence}</c> request. Projected
 /// as an SSE stream by the HTTP adapter; the message itself carries no transport framing.</summary>
-public sealed record ReadConversationEventsRequest(Guid ConversationId, long After);
+/// <param name="IncludeDeltas">Also stream live <see cref="ConversationEventKind.ParticipantDelta"/>
+/// events (Phase 53.8). Off by default: a reader on an older Contracts version fails on the unknown
+/// kind, so it must opt in.</param>
+public sealed record ReadConversationEventsRequest(Guid ConversationId, long After, bool IncludeDeltas = false);
 
 // --- Project Mission messages (43.21 task 1) ------------------------------------------------
 // The universal invocation path: a Project owns one Mission container, and every instruction a

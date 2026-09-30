@@ -878,6 +878,11 @@ public sealed class ConversationGrain(
         var progress = JsonSerializer.Deserialize(input.ProgressJson, ConversationContractsJsonContext.Default.ConversationProgress)
             ?? throw new InvalidOperationException("ProgressJson deserialized to null.");
 
+        // Structural backstop (Phase 53.8): a delta is live-only and must never become a stored fact.
+        if (progress.Kind == ConversationEventKind.ParticipantDelta)
+            return new ConversationProgressAcceptance(
+                ConversationProgressOutcome.Rejected, null, "A participant delta is live-only and is never recorded.");
+
         if (progress.ConversationId != Address.ConversationId)
             return new ConversationProgressAcceptance(
                 ConversationProgressOutcome.Rejected, null, "Progress does not match this conversation.");
@@ -972,6 +977,27 @@ public sealed class ConversationGrain(
 
         var stored = await PlanAppendAdvanceAsync(planned, null, notifyMissionRun: true, dispatchCommand, ct);
         return new ConversationProgressAcceptance(ConversationProgressOutcome.Appended, stored.Sequence, null);
+    }
+
+    public Task<ConversationProgressAcceptance> PublishDeltaAsync(ConversationProgressInput input)
+    {
+        var progress = JsonSerializer.Deserialize(input.ProgressJson, ConversationContractsJsonContext.Default.ConversationProgress)
+            ?? throw new InvalidOperationException("ProgressJson deserialized to null.");
+
+        if (progress.Kind != ConversationEventKind.ParticipantDelta
+            || progress.ConversationId != Address.ConversationId
+            || checkpoint.State.Purpose == ConversationPurpose.ProjectControl
+            || progress.RunId is null || progress.RunId != checkpoint.State.ActiveRunId)
+            return Task.FromResult(new ConversationProgressAcceptance(
+                ConversationProgressOutcome.Rejected, null, "Delta does not match this conversation's active run."));
+
+        var delta = new ConversationEvent(
+            progress.EventId, 1, progress.ConversationId, progress.RunId, checkpoint.State.LastSequence,
+            progress.Kind, progress.Participant, progress.Attempt, progress.Text, null,
+            null, null, null, null, null, progress.OccurredAtUtc);
+        notifier.Publish(Address, delta);
+        return Task.FromResult(new ConversationProgressAcceptance(
+            ConversationProgressOutcome.Published, checkpoint.State.LastSequence, null));
     }
 
     public async Task RecordRunInterruptionAsync(MissionRunInterruption interruption)

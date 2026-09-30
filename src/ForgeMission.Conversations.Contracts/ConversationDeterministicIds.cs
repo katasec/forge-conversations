@@ -118,6 +118,16 @@ public static class ConversationDeterministicIds
     public static Guid DeadLetter(Guid eventId, string kind)
         => Generate($"dead-letter:{kind}:{eventId:N}");
 
+    /// <summary>The one stored body of <paramref name="field"/> on the fact or command
+    /// <paramref name="ownerId"/> (Phase 54 Task 8): a retry names the same blob.</summary>
+    public static Guid Body(Guid ownerId, string field)
+        => Generate($"body:{ownerId:N}:{field}");
+
+    /// <summary>The <c>MessageId</c> of chunk <paramref name="index"/> of a body, so the broker's
+    /// duplicate detection drops a resent chunk.</summary>
+    public static Guid BodyChunk(Guid bodyId, int index)
+        => Generate($"body-chunk:{bodyId:N}:{index}");
+
     private static Guid Generate(string name) => Generate(Namespace, name);
 
     // RFC 4122 §4.3: SHA-1(namespace-bytes-in-network-order + name-bytes), version nibble set to

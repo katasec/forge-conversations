@@ -124,6 +124,18 @@ public sealed record MissionToolRequest(
     string ToolName,
     JsonElement Arguments);
 
+/// <summary>The wire form of a <see cref="MissionToolRequest"/> between services (Phase 54 Task 8):
+/// its arguments are a body.</summary>
+public sealed record MissionToolRequestWire(
+    Guid ToolRequestId,
+    Guid ConversationId,
+    Guid TurnAttemptId,
+    string MissionLocation,
+    string AgentLocation,
+    string ProviderToolCallId,
+    string ToolName,
+    ConversationBodyReference Arguments);
+
 public sealed record MissionHandsAttachment(
     Guid ConversationId,
     Guid AttachmentId,
@@ -143,6 +155,10 @@ public sealed record GetMissionHandsWorkRequest(
     Guid ConversationId, Guid AttachmentId, Guid ApplicationSessionId);
 public sealed record ClaimMissionHandsWorkRequest(
     Guid ConversationId, Guid AttachmentId, Guid ApplicationSessionId);
+/// <summary>The ClaimMissionHandsWork reply (B13): status only, never the request payload. Bob
+/// reads the claimed work item, with its arguments, through GetMissionHandsWork.</summary>
+public sealed record ClaimMissionHandsWorkResponse(
+    MissionHandsStatus Status, string? Reason, Guid? ToolRequestId);
 public sealed record MissionHandsWorkItem(
     MissionHandsStatus Status, MissionHandsAttachment? Attachment, MissionToolRequest? Request,
     long? Sequence, string? Reason = null);

@@ -222,22 +222,25 @@ public sealed record ConversationSnapshot(
 /// <param name="MissionInput">The model input the Host composed for a Mission Conversation turn:
 /// prior turns plus this turn's message (Phase 53.3). <see cref="Goal"/> keeps its one meaning —
 /// what the user typed. Null means the runner uses <see cref="Goal"/> alone.</param>
+/// <remarks>Phase 54 Task 8: every body field (<see cref="Goal"/>, the tool result content,
+/// <see cref="ProjectGoal"/>, <see cref="OpaqueContinuation"/>, <see cref="MissionInput"/>) is a
+/// <see cref="ConversationBodyReference"/>; the runner reads each through the Host body route.</remarks>
 public sealed record ConversationCommand(
     Guid CommandId,
     Guid ConversationId,
     Guid? RunId,
     ConversationCommandKind Kind,
     string MissionRef,
-    string Goal,
+    ConversationBodyReference Goal,
     ConversationCapabilityDeclaration[] Capabilities,
-    ConversationToolResult? ToolResult,
-    string? ProjectGoal = null,
+    ConversationToolResultWire? ToolResult,
+    ConversationBodyReference? ProjectGoal = null,
     DurableMissionLaunch? Launch = null,
-    string? OpaqueContinuation = null,
+    ConversationBodyReference? OpaqueContinuation = null,
     string? ProviderToolCallId = null,
     Guid? TurnId = null,
     Guid? MemberId = null,
-    string? MissionInput = null);
+    ConversationBodyReference? MissionInput = null);
 
 /// <summary>
 /// Progress queue body sent from the Worker to the Conversation service over the
@@ -248,6 +251,9 @@ public sealed record ConversationCommand(
 /// </summary>
 /// <param name="RunId">Non-null for active mission facts. Null remains parseable only for
 /// historic Project Control facts, which Host refuses to append after retirement.</param>
+/// <remarks>Phase 54 Task 8: every body field is a <see cref="ConversationBodyReference"/> whose
+/// chunks precede this fact in the same session. <see cref="DeltaText"/> is the only inline text,
+/// and only on a live <see cref="ConversationEventKind.ParticipantDelta"/>.</remarks>
 public sealed record ConversationProgress(
     Guid EventId,
     Guid ConversationId,
@@ -255,19 +261,34 @@ public sealed record ConversationProgress(
     ConversationEventKind Kind,
     ConversationParticipant Participant,
     int? Attempt,
-    string? Text,
-    string? Reason,
+    ConversationBodyReference? Text,
+    ConversationBodyReference? Reason,
     ConversationApproval? Approval,
-    ConversationToolRequest? ToolRequest,
-    ConversationToolResult? ToolResult,
+    ConversationToolRequestWire? ToolRequest,
+    ConversationToolResultWire? ToolResult,
     ConversationArtifactReference? Artifact,
     ConversationRunStatus? RunStatus,
     DateTimeOffset OccurredAtUtc,
-    MissionToolRequest? MissionHandsRequest = null,
+    MissionToolRequestWire? MissionHandsRequest = null,
     // Internal work-queue field, set only on MissionHandsRequested: the runner's saved Core
     // continuation. The Host keeps it in its checkpoint and never copies it into any
     // client-facing event, snapshot, or work item (Phase 52.1).
-    string? OpaqueContinuation = null);
+    ConversationBodyReference? OpaqueContinuation = null,
+    string? DeltaText = null);
+
+/// <summary>The wire form of a <see cref="ConversationToolRequest"/> between services: its
+/// arguments are a body.</summary>
+public sealed record ConversationToolRequestWire(
+    Guid RequestId,
+    string ToolName,
+    ConversationBodyReference Arguments);
+
+/// <summary>The wire form of a <see cref="ConversationToolResult"/> between services. A null
+/// <see cref="Content"/> is empty content.</summary>
+public sealed record ConversationToolResultWire(
+    Guid RequestId,
+    ConversationBodyReference? Content,
+    bool IsError);
 
 // --- HTTP request/response contract -------------------------------------------------------
 // Tenant/user identity is authenticated at Tier 1 (a later ForgeUI/ForgeAPI adapter) and is
@@ -457,6 +478,9 @@ public sealed record EvaluationProjection(Guid EvaluationResultId, Guid Conversa
     EvaluationTraceOriginWire? TraceOrigin, string? Reason);
 public enum EvaluationOutcomeWire { Succeeded, Failed }
 public sealed record EvaluationTraceOriginWire(Guid ConversationId, Guid TurnId, Guid TurnAttemptId);
-public sealed record StartEvaluationResponse(EvaluationProjection Projection);
+/// <summary>The StartEvaluation reply: ids and status only (B13 — command replies never carry
+/// bodies). The projection, with its summary and reason, is read through GetEvaluation.</summary>
+public sealed record StartEvaluationResponse(Guid EvaluationResultId, Guid ConversationId, Guid TurnId, Guid TurnAttemptId,
+    ConversationRunStatus Status);
 public sealed record GetEvaluationRequest(Guid EvaluationResultId);
 public sealed record GetEvaluationResponse(EvaluationProjection Projection);

@@ -15,14 +15,20 @@ namespace ForgeMission.ConversationHost.Grains;
 public sealed record ConversationCommandInput([property: Id(0)] string CommandJson);
 
 /// <summary>Grain-interface wrapper for a <see cref="ConversationProgress"/>, serialized by the
-/// caller with <see cref="ConversationContractsJsonContext"/>.</summary>
+/// caller with <see cref="ConversationContractsJsonContext"/>. <see cref="ForgeReason"/> is set only
+/// by the Host itself (dead-letter and missing-body failures): Forge-authored fixed text is not a
+/// body, and no queue message can carry it (Phase 54 Task 8).</summary>
 [GenerateSerializer]
-public sealed record ConversationProgressInput([property: Id(0)] string ProgressJson);
+public sealed record ConversationProgressInput(
+    [property: Id(0)] string ProgressJson,
+    [property: Id(1)] string? ForgeReason = null);
 
 /// <summary>Grain-interface wrapper for a <see cref="ConversationSnapshot"/>; the caller
 /// deserializes it with <see cref="ConversationContractsJsonContext"/>.</summary>
 [GenerateSerializer]
-public sealed record ConversationSnapshotResult([property: Id(0)] string SnapshotJson);
+public sealed record ConversationSnapshotResult(
+    [property: Id(0)] string SnapshotJson,
+    [property: Id(1)] string? BodiesJson = null);
 
 /// <summary>Grain-interface wrapper for a follow-up submission on an existing conversation's
 /// pinned mission (Task 6). The grain — never the caller — reconstructs the full
@@ -32,7 +38,7 @@ public sealed record ConversationSnapshotResult([property: Id(0)] string Snapsho
 [GenerateSerializer]
 public sealed record ConversationFollowupCommandInput(
     [property: Id(0)] Guid CommandId,
-    [property: Id(1)] string Text);
+    [property: Id(1)] string TextBodyJson);
 
 /// <summary>Grain-interface wrapper for a client-submitted tool result (Task 6). The grain
 /// constructs the matching <see cref="ConversationProgress"/> itself from its active run.</summary>
@@ -40,7 +46,7 @@ public sealed record ConversationFollowupCommandInput(
 public sealed record ConversationToolResultInput(
     [property: Id(0)] Guid CommandId,
     [property: Id(1)] Guid ToolRequestId,
-    [property: Id(2)] string Content,
+    [property: Id(2)] string ContentBodyJson,
     [property: Id(3)] bool IsError);
 
 /// <summary>Source-generated generic hands input retained at the canonical Conversation grain boundary.</summary>
@@ -51,13 +57,16 @@ public sealed record MissionHandsJsonInput([property: Id(0)] string Json);
 /// the client-facing request.</summary>
 [GenerateSerializer]
 public sealed record MissionHandsRequestInput(
-    [property: Id(0)] string RequestJson,
-    [property: Id(1)] string OpaqueContinuation);
+    [property: Id(0)] string RequestWireJson,
+    [property: Id(1)] string? ContinuationBodyJson);
 
+/// <summary><see cref="ArgumentsBodyJson"/> is the work item request's arguments reference, which the
+/// query adapter hydrates (Phase 54 Task 8); null for every other result.</summary>
 [GenerateSerializer]
 public sealed record MissionHandsGrainResult(
     [property: Id(0)] string ResultJson,
-    [property: Id(1)] bool Accepted);
+    [property: Id(1)] bool Accepted,
+    [property: Id(2)] string? ArgumentsBodyJson = null);
 
 /// <summary>Grain-interface wrapper for creating a Project's Mission container (43.21 task 1).
 /// It compares the pinned Project identity and goal on an exact retry and omits any mission or
@@ -66,7 +75,7 @@ public sealed record MissionHandsGrainResult(
 public sealed record ConversationProjectMissionCreateInput(
     [property: Id(0)] Guid CommandId,
     [property: Id(1)] Guid ProjectId,
-    [property: Id(2)] string ProjectGoal);
+    [property: Id(2)] string ProjectGoalBodyJson);
 
 /// <summary>Grain-interface wrapper for starting one child Mission Run under a Project's Mission
 /// container (43.21 task 1). Unlike <see cref="ConversationFollowupCommandInput"/>, the mission
@@ -81,7 +90,7 @@ public sealed record ConversationProjectMissionCreateInput(
 public sealed record ConversationProjectMissionRunInput(
     [property: Id(0)] Guid CommandId,
     [property: Id(1)] string Mission,
-    [property: Id(2)] string Input,
+    [property: Id(2)] string InputBodyJson,
     [property: Id(3)] string? LaunchJson = null);
 
 [GenerateSerializer]
@@ -95,7 +104,7 @@ public sealed record MissionConversationTurnInput(
     [property: Id(0)] Guid CommandId,
     [property: Id(1)] Guid? TurnId,
     [property: Id(2)] bool Retry,
-    [property: Id(3)] string? Text);
+    [property: Id(3)] string? TextBodyJson);
 
 [GenerateSerializer]
 public sealed record MissionConversationCancelInput([property: Id(0)] Guid CommandId, [property: Id(1)] Guid TurnId, [property: Id(2)] Guid TurnAttemptId);
@@ -106,7 +115,9 @@ public sealed record EvaluationCreateInput([property: Id(0)] string RequestJson)
 /// <summary>Grain-interface wrapper for an ordered <see cref="ConversationEvent"/> range; each
 /// element is deserialized individually by the caller with <see cref="ConversationContractsJsonContext"/>.</summary>
 [GenerateSerializer]
-public sealed record ConversationEventBatch([property: Id(0)] string[] EventJson);
+public sealed record ConversationEventBatch(
+    [property: Id(0)] string[] EventJson,
+    [property: Id(1)] string?[] BodiesJson);
 
 /// <summary>Task-2 read outcome across the Orleans boundary. JSON remains Host-contract JSON so
 /// Contracts stays free of Orleans annotations and the adapter owns response decoding.</summary>

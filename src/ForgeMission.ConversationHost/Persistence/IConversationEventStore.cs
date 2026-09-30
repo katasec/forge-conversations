@@ -38,21 +38,21 @@ public interface IConversationEventStore
         IReadOnlyList<ConversationTransition> updates, CancellationToken ct);
 
     /// <summary>Ascending order, only <c>Sequence &gt; after</c>. Idempotency rows are never transcript data.</summary>
-    IAsyncEnumerable<ConversationEvent> ReadAfterAsync(ConversationAddress address, long sequence, CancellationToken ct);
+    IAsyncEnumerable<ConversationEventRow> ReadAfterAsync(ConversationAddress address, long sequence, CancellationToken ct);
 
     /// <summary>Bounded, contiguous canonical-event range. Implementations must not return
     /// idempotency or derived-index rows. The default keeps decorators source-compatible while
     /// preserving the range contract; the Azure implementation owns the efficient Table query.</summary>
-    async Task<ConversationEvent[]> ReadRangeAsync(
+    async Task<ConversationEventRow[]> ReadRangeAsync(
         ConversationAddress address, long after, long through, int count, CancellationToken ct)
     {
         if (after < 0 || through < after || count <= 0)
             throw new ArgumentOutOfRangeException();
 
-        var result = new List<ConversationEvent>(count);
+        var result = new List<ConversationEventRow>(count);
         await foreach (var item in ReadAfterAsync(address, after, ct))
         {
-            if (item.Sequence > through) break;
+            if (item.Event.Sequence > through) break;
             result.Add(item);
             if (result.Count == count) break;
         }
@@ -67,7 +67,7 @@ public interface IConversationEventStore
 /// <summary>Host-local pairing of one durable event with its idempotency row's associated command
 /// JSON, when it has one. Never crosses an Orleans grain-interface boundary — this is a plain
 /// Host-internal service return type, not a wire contract.</summary>
-public sealed record StoredConversationEvent(ConversationEvent Event, string? AcceptedCommandJson);
+public sealed record StoredConversationEvent(ConversationEvent Event, string? AcceptedCommandJson, ConversationEventBodies? Bodies = null);
 
 /// <summary>The journal version the <c>s-state</c> row holds and the row ETag that proves it.</summary>
 public sealed record StoredStateToken(int Version, string ETag);

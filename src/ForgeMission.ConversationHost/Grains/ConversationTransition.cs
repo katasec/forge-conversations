@@ -17,11 +17,14 @@ public sealed record ConversationTransition(
     [property: Id(2)] DateTimeOffset? UpdatedAtUtc);
 
 /// <summary>One public event of a transition. <see cref="AcceptedCommandJson"/> is the full accepted
-/// command, recorded on this event's receipt row only for the <c>UserMessage</c> a command produced.</summary>
+/// command, recorded on this event's receipt row only for the <c>UserMessage</c> a command produced.
+/// <see cref="BodiesJson"/> is the event's body slots (Phase 54 Task 8), written to both rows'
+/// <c>Bodies</c> column; null when the event has no body.</summary>
 [GenerateSerializer]
 public sealed record ConversationTransitionEvent(
     [property: Id(0)] string EventJson,
-    [property: Id(1)] string? AcceptedCommandJson);
+    [property: Id(1)] string? AcceptedCommandJson,
+    [property: Id(2)] string? BodiesJson = null);
 
 /// <summary>The closed set of internal facts a transition may carry.</summary>
 [GenerateSerializer]
@@ -40,7 +43,7 @@ public sealed record ProjectMissionContainerCreated(
     [property: Id(0)] string TenantId,
     [property: Id(1)] Guid ConversationId,
     [property: Id(2)] Guid ProjectId,
-    [property: Id(3)] string ProjectGoal) : ConversationFact;
+    [property: Id(3)] string ProjectGoalBodyJson) : ConversationFact;
 
 [GenerateSerializer]
 public sealed record MissionConversationCreated(
@@ -67,11 +70,14 @@ public sealed record RunStarted(
     [property: Id(0)] string StartCommandJson,
     [property: Id(1)] Guid? HandsExpectedCommandId) : ConversationFact;
 
-/// <summary>The transition owes this mission command to the runner (the outbox, D10).</summary>
+/// <summary>The transition owes this mission command to the runner (the outbox, D10).
+/// <see cref="MissionInputText"/> is the Host-composed memory the command references; it is written
+/// to Blob from committed state just before the send (Phase 54 Task 8).</summary>
 [GenerateSerializer]
 public sealed record DispatchOwed(
     [property: Id(0)] Guid CommandId,
-    [property: Id(1)] string CommandJson) : ConversationFact;
+    [property: Id(1)] string CommandJson,
+    [property: Id(2)] string? MissionInputText = null) : ConversationFact;
 
 /// <summary>Service Bus accepted the owed command.</summary>
 [GenerateSerializer]
@@ -91,8 +97,8 @@ public sealed record HandsDetached([property: Id(0)] string? PromotedAttachmentJ
 
 [GenerateSerializer]
 public sealed record HandsRequested(
-    [property: Id(0)] string RequestJson,
-    [property: Id(1)] string Continuation) : ConversationFact;
+    [property: Id(0)] string RequestWireJson,
+    [property: Id(1)] string ContinuationBodyJson) : ConversationFact;
 
 [GenerateSerializer]
 public sealed record HandsClaimed : ConversationFact;

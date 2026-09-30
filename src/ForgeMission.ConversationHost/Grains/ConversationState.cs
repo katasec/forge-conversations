@@ -1,4 +1,5 @@
 using System.Text.Json;
+using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
 
 namespace ForgeMission.ConversationHost.Grains;
@@ -33,11 +34,13 @@ public sealed class ConversationState
 
     [Id(10)] public ConversationPurpose Purpose { get; set; }
     [Id(11)] public Guid? ProjectId { get; set; }
-    [Id(12)] public string? ProjectGoal { get; set; }
+    /// <summary>The container's pinned goal body reference (JSON).</summary>
+    [Id(12)] public string? ProjectGoalBodyJson { get; set; }
 
     // Generic mission hands. Only a Host-dispatched generic command may originate a hands pause.
     [Id(13)] public string? MissionHandsLaunchJson { get; set; }
     [Id(14)] public string? MissionHandsAttachmentJson { get; set; }
+    /// <summary>The outstanding request as <see cref="MissionToolRequestWire"/> JSON: its arguments are a body.</summary>
     [Id(15)] public string? MissionHandsRequestJson { get; set; }
     [Id(16)] public Guid? MissionHandsCompletedToolRequestId { get; set; }
     [Id(17)] public Guid? MissionHandsCompletedCommandId { get; set; }
@@ -53,7 +56,7 @@ public sealed class ConversationState
 
     /// <summary>The runner's saved continuation for the outstanding hands request. Host-only: never in
     /// an event, a snapshot, or a work item. Set and cleared with <see cref="MissionHandsRequestJson"/>.</summary>
-    [Id(27)] public string? MissionHandsContinuation { get; set; }
+    [Id(27)] public string? MissionHandsContinuationBodyJson { get; set; }
 
     // Phase 45.2 immutable conversation/evaluation provenance.
     [Id(28)] public string? MissionConversationLaunchJson { get; set; }
@@ -61,18 +64,21 @@ public sealed class ConversationState
     [Id(30)] public Guid? EvaluationCaseId { get; set; }
     [Id(31)] public Guid? EvaluationTurnId { get; set; }
     [Id(32)] public Guid? EvaluationTurnAttemptId { get; set; }
-    [Id(33)] public string? EvaluationTerminalSummary { get; set; }
+    [Id(33)] public string? EvaluationTerminalSummaryBodyJson { get; set; }
+    /// <summary>A Forge-authored terminal reason (inline); a runner reason is <see cref="EvaluationTerminalReasonBodyJson"/>.</summary>
     [Id(34)] public string? EvaluationTerminalReason { get; set; }
     [Id(35)] public MissionHandsProfile? EvaluationDeclaredProfile { get; set; }
 
     /// <summary>Mission commands committed as owed but not yet accepted by Service Bus (D10).</summary>
     [Id(36)] public List<OwedDispatch> OwedDispatches { get; set; } = [];
 
+    [Id(37)] public string? EvaluationTerminalReasonBodyJson { get; set; }
+
     /// <summary>Folds one transition: its events in order, then its facts.</summary>
     public void Apply(ConversationTransition transition)
     {
         foreach (var item in transition.Events)
-            ApplyEvent(DeserializeEvent(item.EventJson));
+            ApplyEvent(DeserializeEvent(item.EventJson), ConversationBodyJson.DeserializeEvent(item.BodiesJson));
         foreach (var fact in transition.Facts)
             ApplyFact(fact);
         if (transition.UpdatedAtUtc is { } updatedAt)
@@ -83,7 +89,7 @@ public sealed class ConversationState
         ConversationRunStatus.Completed or ConversationRunStatus.Rejected or
         ConversationRunStatus.Interrupted or ConversationRunStatus.Failed;
 
-    private void ApplyEvent(ConversationEvent stored)
+    private void ApplyEvent(ConversationEvent stored, ConversationEventBodies? bodies)
     {
         LastSequence = Math.Max(LastSequence, stored.Sequence);
         switch (stored.Kind)
@@ -97,11 +103,12 @@ public sealed class ConversationState
                 break;
             case ConversationEventKind.ParticipantMessage when Purpose == ConversationPurpose.Evaluation &&
                 stored.RunId == EvaluationTurnAttemptId:
-                EvaluationTerminalSummary = stored.Text;
+                EvaluationTerminalSummaryBodyJson = ConversationBodyJson.Serialize(bodies?.Text);
                 break;
             case ConversationEventKind.Error when Purpose == ConversationPurpose.Evaluation &&
                 stored.RunId == EvaluationTurnAttemptId:
                 EvaluationTerminalReason = stored.Reason;
+                EvaluationTerminalReasonBodyJson = ConversationBodyJson.Serialize(bodies?.Reason);
                 break;
             case ConversationEventKind.ToolRequested:
                 ExpectedToolRequestId = stored.ToolRequest?.RequestId;
@@ -126,7 +133,7 @@ public sealed class ConversationState
                 SetIdentity(container.TenantId, container.ConversationId);
                 Purpose = ConversationPurpose.ProjectMission;
                 ProjectId = container.ProjectId;
-                ProjectGoal = container.ProjectGoal;
+                ProjectGoalBodyJson = container.ProjectGoalBodyJson;
                 break;
             case MissionConversationCreated created:
                 SetIdentity(created.TenantId, created.ConversationId);
@@ -143,7 +150,7 @@ public sealed class ConversationState
                 break;
             case DispatchOwed owed:
                 if (!OwedDispatches.Exists(x => x.CommandId == owed.CommandId))
-                    OwedDispatches.Add(new OwedDispatch(owed.CommandId, owed.CommandJson));
+                    OwedDispatches.Add(new OwedDispatch(owed.CommandId, owed.CommandJson, owed.MissionInputText));
                 break;
             case DispatchSent sent:
                 OwedDispatches.RemoveAll(x => x.CommandId == sent.CommandId);
@@ -171,8 +178,8 @@ public sealed class ConversationState
                 MissionHandsInFlight = false;
                 break;
             case HandsRequested requested:
-                MissionHandsRequestJson = requested.RequestJson;
-                MissionHandsContinuation = requested.Continuation;
+                MissionHandsRequestJson = requested.RequestWireJson;
+                MissionHandsContinuationBodyJson = requested.ContinuationBodyJson;
                 MissionHandsCancelled = false;
                 MissionHandsInterrupted = false;
                 MissionHandsTerminalReason = null;
@@ -230,7 +237,7 @@ public sealed class ConversationState
     private void ClearOutstandingHandsRequest()
     {
         MissionHandsRequestJson = null;
-        MissionHandsContinuation = null;
+        MissionHandsContinuationBodyJson = null;
         MissionHandsAwaitingToolConfirmation = false;
         MissionHandsInFlight = false;
     }
@@ -252,4 +259,5 @@ public sealed class ConversationState
 [GenerateSerializer]
 public sealed record OwedDispatch(
     [property: Id(0)] Guid CommandId,
-    [property: Id(1)] string CommandJson);
+    [property: Id(1)] string CommandJson,
+    [property: Id(2)] string? MissionInputText = null);

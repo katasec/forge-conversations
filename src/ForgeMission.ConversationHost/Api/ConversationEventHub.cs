@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
 using System.Threading.Channels;
 using ForgeMission.ConversationHost.Grains;
-using ForgeMission.Conversations.Contracts;
+using ForgeMission.ConversationHost.Persistence;
 
 namespace ForgeMission.ConversationHost.Api;
 
@@ -29,14 +29,14 @@ public sealed class ConversationEventHub : IConversationEventNotifier
         return subscription;
     }
 
-    public void Publish(ConversationAddress address, ConversationEvent @event)
+    public void Publish(ConversationAddress address, ConversationEventRow row)
     {
         if (!_subscriptionsByAddress.TryGetValue(address.PartitionKey, out var bucket))
             return;
 
         foreach (var subscription in bucket.Keys)
         {
-            if (!subscription.Writer.TryWrite(@event))
+            if (!subscription.Writer.TryWrite(row))
                 Remove(subscription); // Full/closed channel: mark stale and drop it, never block.
         }
     }
@@ -51,7 +51,7 @@ public sealed class ConversationEventHub : IConversationEventNotifier
     private sealed class Subscription : IConversationEventSubscription
     {
         private readonly ConversationEventHub _hub;
-        private readonly Channel<ConversationEvent> _channel = Channel.CreateBounded<ConversationEvent>(
+        private readonly Channel<ConversationEventRow> _channel = Channel.CreateBounded<ConversationEventRow>(
             new BoundedChannelOptions(ChannelCapacity) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true, SingleWriter = false });
 
         public Subscription(ConversationEventHub hub, string partitionKey)
@@ -62,9 +62,9 @@ public sealed class ConversationEventHub : IConversationEventNotifier
 
         public string PartitionKey { get; }
 
-        public ChannelWriter<ConversationEvent> Writer => _channel.Writer;
+        public ChannelWriter<ConversationEventRow> Writer => _channel.Writer;
 
-        public ChannelReader<ConversationEvent> Reader => _channel.Reader;
+        public ChannelReader<ConversationEventRow> Reader => _channel.Reader;
 
         public ValueTask DisposeAsync()
         {

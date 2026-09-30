@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Azure.Messaging.ServiceBus;
 using ForgeMission.ConversationHost.Grains;
 using ForgeMission.Conversations.Contracts;
@@ -43,6 +42,10 @@ public sealed class ConversationProgressDeadLetterHandler(IGrainFactory grainFac
         if (classification is UnaddressableProgress unaddressable)
             return new ConversationProgressDeadLetterResult(false, unaddressable.Category, null, null, null, null);
 
+        // A dead-lettered chunk records nothing: its fact then finds the body incomplete and fails the run.
+        if (classification is AddressableChunk)
+            return new ConversationProgressDeadLetterResult(true, null, null, null, null, null);
+
         var addressable = (AddressableProgress)classification;
         // A lost delta is harmless: the step's final message follows. It never fails the run.
         if (addressable.Progress.Kind == ConversationEventKind.ParticipantDelta)
@@ -64,23 +67,13 @@ public sealed class ConversationProgressDeadLetterHandler(IGrainFactory grainFac
         var address = new ConversationAddress(addressable.TenantId, addressable.Progress.ConversationId);
         var grain = grainFactory.GetGrain<IConversationGrain>(address.ToString());
 
-        var errorProgress = new ConversationProgress(
-            ConversationDeterministicIds.DeadLetter(addressable.Progress.EventId, "progress-error"),
-            addressable.Progress.ConversationId, addressable.Progress.RunId, ConversationEventKind.Error, ConversationParticipant.Forge,
-            null, null, "Progress delivery exhausted retries and was dead-lettered.", null, null, null, null, null,
-            DateTimeOffset.UtcNow);
-        var errorAcceptance = await grain.RecordProgressAsync(new ConversationProgressInput(
-            JsonSerializer.Serialize(errorProgress, ConversationContractsJsonContext.Default.ConversationProgress)));
+        var recorded = await ConversationRunFailureRecorder.RecordAsync(
+            grain, addressable.Progress, "progress", "Progress delivery exhausted retries and was dead-lettered.");
+        var errorAcceptance = recorded.Error;
+        var failedAcceptance = recorded.Failed;
         var errorOutcome = errorAcceptance.Outcome == ConversationProgressOutcome.Rejected
             ? ConversationProgressHandlingOutcome.Rejected
             : ConversationProgressHandlingOutcome.Applied;
-
-        var failedProgress = new ConversationProgress(
-            ConversationDeterministicIds.DeadLetter(addressable.Progress.EventId, "progress-failed"),
-            addressable.Progress.ConversationId, addressable.Progress.RunId, ConversationEventKind.RunStatus, ConversationParticipant.Forge,
-            null, null, null, null, null, null, null, ConversationRunStatus.Failed, DateTimeOffset.UtcNow);
-        var failedAcceptance = await grain.RecordProgressAsync(new ConversationProgressInput(
-            JsonSerializer.Serialize(failedProgress, ConversationContractsJsonContext.Default.ConversationProgress)));
         var failedOutcome = failedAcceptance.Outcome == ConversationProgressOutcome.Rejected
             ? ConversationProgressHandlingOutcome.Rejected
             : ConversationProgressHandlingOutcome.Applied;

@@ -35,9 +35,14 @@ namespace ForgeMission.ConversationHost.Api;
 /// delta's sequence equals the cursor (it belongs after the last event this reader has seen). A
 /// delta never advances the cursor and has no <c>id:</c> line, so a reconnect resumes from the last
 /// durable event.
+///
+/// Bodies (Phase 54 Task 8): replayed and live rows carry body references; each event is hydrated
+/// before it is written, so the client sees the unchanged event JSON. A body that cannot be read
+/// ends the stream (logged); the client reconnects from its last <c>id:</c>.
 /// </summary>
 public sealed class ConversationSseWriter(
-    IConversationEventStore eventStore, IConversationEventNotifier notifier, ILogger<ConversationSseWriter> logger)
+    IConversationEventStore eventStore, IConversationEventNotifier notifier, ConversationBodyHydrator hydrator,
+    ILogger<ConversationSseWriter> logger)
 {
     public async Task WriteAsync(HttpResponse response, ConversationAddress address, long after, bool includeDeltas, CancellationToken ct)
     {
@@ -49,14 +54,27 @@ public sealed class ConversationSseWriter(
         // event when there happens to be none yet.
         await response.StartAsync(ct);
 
+        try
+        {
+            await StreamAsync(response, address, after, includeDeltas, ct);
+        }
+        catch (ConversationBodyUnavailableException ex)
+        {
+            logger.LogError(ex, "SSE for {Address} ended: a stored body could not be read.", address.PartitionKey);
+        }
+    }
+
+    private async Task StreamAsync(HttpResponse response, ConversationAddress address, long after, bool includeDeltas, CancellationToken ct)
+    {
         var cursor = await ReplayDurableEventsAsync(response, address, after, ct);
 
         await using var subscription = notifier.Subscribe(address);
 
         cursor = await ReplayDurableEventsAsync(response, address, cursor, ct);
 
-        await foreach (var @event in subscription.Reader.ReadAllAsync(ct))
+        await foreach (var row in subscription.Reader.ReadAllAsync(ct))
         {
+            var @event = row.Event;
             if (@event.Kind == ConversationEventKind.ParticipantDelta)
             {
                 if (includeDeltas && @event.Sequence == cursor)
@@ -78,7 +96,7 @@ public sealed class ConversationSseWriter(
                 continue; // The replay covered this event.
             }
 
-            await WriteEventAsync(response, @event, ct);
+            await WriteEventAsync(response, await hydrator.HydrateAsync(address, row, ct), ct);
             cursor = @event.Sequence;
         }
     }
@@ -93,10 +111,10 @@ public sealed class ConversationSseWriter(
     private async Task<long> ReplayDurableEventsAsync(HttpResponse response, ConversationAddress address, long after, CancellationToken ct)
     {
         var cursor = after;
-        await foreach (var @event in eventStore.ReadAfterAsync(address, after, ct))
+        await foreach (var row in eventStore.ReadAfterAsync(address, after, ct))
         {
-            await WriteEventAsync(response, @event, ct);
-            cursor = @event.Sequence;
+            await WriteEventAsync(response, await hydrator.HydrateAsync(address, row, ct), ct);
+            cursor = row.Event.Sequence;
         }
         return cursor;
     }

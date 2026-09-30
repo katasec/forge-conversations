@@ -1,6 +1,8 @@
 using System.Text.Json;
 using Azure.Messaging.ServiceBus;
 using ForgeMission.ConversationHost.Api;
+using ForgeMission.ConversationHost.Grains;
+using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
 
 namespace ForgeMission.ConversationHost.Messaging.Ingress;
@@ -27,8 +29,13 @@ public sealed record ConversationIngressResult(ConversationIngressOutcome Outcom
 /// A failure while running the command (storage or Orleans unavailable) is not caught: it reaches
 /// the consumer, which abandons the message for broker retry. Commands are idempotent by their own
 /// ids, so a redelivery repeats the same acceptance and sends the same reply again.
+///
+/// A body chunk (Phase 54 Task 8, <c>message_kind=bodyChunk</c>) is staged in Blob and answered
+/// with its own 202 reply, so the edge sends the next chunk, and finally the command, only after the
+/// Host holds the previous one. A chunk with a bad envelope is poison: 400 and dead-letter.
 /// </summary>
-public sealed class ConversationIngressHandler(ConversationCommandMessages commands, IConversationReplySender replies)
+public sealed class ConversationIngressHandler(
+    ConversationCommandMessages commands, IConversationReplySender replies, IConversationBodyStore bodies)
 {
     public async Task<ConversationIngressResult> HandleAsync(ServiceBusReceivedMessage message, CancellationToken ct)
     {
@@ -37,6 +44,9 @@ public sealed class ConversationIngressHandler(ConversationCommandMessages comma
 
         if (!TryReadMember(message, out var member))
             return await RejectAsync(message, "missingMember", "memberRequired", "The trusted edge must set member_id.", ct);
+
+        if (ConversationBodyChunkMessage.IsChunk(message.ApplicationProperties))
+            return await StageChunkAsync(message, member, ct);
 
         var name = message.ApplicationProperties.TryGetValue(ConversationBusProperties.MessageName, out var raw) ? raw as string : null;
         Task<ConversationReply>? command;
@@ -54,6 +64,18 @@ public sealed class ConversationIngressHandler(ConversationCommandMessages comma
 
         var reply = await command;
         await replies.SendAsync(message.ReplyToSessionId, message.MessageId, reply, ct);
+        return new ConversationIngressResult(ConversationIngressOutcome.Replied, null);
+    }
+
+    private async Task<ConversationIngressResult> StageChunkAsync(ServiceBusReceivedMessage message, Guid member, CancellationToken ct)
+    {
+        var chunk = ConversationBodyChunkMessage.TryRead(message.ApplicationProperties, message.MessageId, message.Body.ToMemory());
+        if (chunk is null ||
+            !ConversationBodyChunkMessage.TryGuid(message.ApplicationProperties, ConversationBodyChunkProperties.ConversationId, out var conversationId))
+            return await RejectAsync(message, "invalidChunk", "invalidRequest", "The body chunk envelope is invalid.", ct);
+
+        await bodies.StageAsync(ConversationAddress.ForMember(member, conversationId), chunk.BodyId, chunk.Index, chunk.Bytes, ct);
+        await replies.SendAsync(message.ReplyToSessionId, message.MessageId, new ConversationReply(202, null, null), ct);
         return new ConversationIngressResult(ConversationIngressOutcome.Replied, null);
     }
 

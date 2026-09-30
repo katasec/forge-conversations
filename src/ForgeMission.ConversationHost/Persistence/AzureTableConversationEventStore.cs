@@ -10,15 +10,23 @@ using ForgeMission.Conversations.Contracts;
 namespace ForgeMission.ConversationHost.Persistence;
 
 /// <summary>
-/// Row layout: an "Event" row (<c>0-{sequence:D19}</c>, holding <c>EventJson</c>/<c>RunId</c>/
-/// <c>OccurredAtUtc</c>) and an "Idempotency" row (<c>1-{eventId:N}</c>, holding
-/// <c>Sequence</c>/<c>EventJson</c>) in the same partition/transaction per append. Does not create
-/// the table — 350 IaC owns table existence in production; the Azurite test fixture owns it there.
+/// Row layout in one conversation partition: an "Event" row (<c>0-{sequence:D19}</c>, holding
+/// <c>EventJson</c>/<c>RunId</c>/<c>OccurredAtUtc</c>), an "Idempotency" receipt row
+/// (<c>1-{eventId:N}</c>, holding <c>Sequence</c>/<c>EventJson</c>/<c>AcceptedCommandJson</c>), and
+/// the one <c>s-state</c> row (journal <c>Version</c> plus the <c>ConversationState</c> JSON in
+/// 64 KiB binary chunks). Every commit writes all of them in one entity-group transaction (Phase 54,
+/// D3). Does not create the table — 350 IaC owns table existence in production; the Azurite test
+/// fixture owns it there.
 /// </summary>
 public sealed class AzureTableConversationEventStore : IConversationEventStore
 {
     private const string EventRowPrefix = "0-";
     private const string IdempotencyRowPrefix = "1-";
+    private const string StateRowKey = "s-state";
+    private const string StateVersionProperty = "Version";
+    private const string StateChunkCountProperty = "StateChunks";
+    private const string StateChunkPrefix = "State";
+    private const int StateChunkBytes = 64 * 1024;
 
     private readonly TableClient _table;
 
@@ -33,9 +41,86 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
         return raw is null ? null : new StoredConversationEvent(DeserializeEvent(raw.Value.EventJson), raw.Value.AcceptedCommandJson);
     }
 
-    public async Task<ConversationEvent> AppendAsync(
-        ConversationAddress address, ConversationEvent @event, string? associatedCommandJson, CancellationToken ct)
+    public async Task<StoredConversationState> ReadStateAsync(ConversationAddress address, CancellationToken ct)
     {
+        var response = await _table.GetEntityIfExistsAsync<TableEntity>(address.PartitionKey, StateRowKey, cancellationToken: ct);
+        if (!response.HasValue)
+            return new StoredConversationState(0, new ConversationState(), null);
+
+        var entity = response.Value!;
+        var version = entity.GetInt32(StateVersionProperty)
+            ?? throw new InvalidOperationException($"Conversation '{address}' state row has no {StateVersionProperty}.");
+        return new StoredConversationState(version, ConversationStateCodec.Deserialize(ReadStateChunks(entity)),
+            new StoredStateToken(version, entity.ETag.ToString()));
+    }
+
+    public async Task<StoredStateToken?> CommitAsync(
+        ConversationAddress address, StoredStateToken? expected, ConversationState confirmed,
+        IReadOnlyList<ConversationTransition> updates, CancellationToken ct)
+    {
+        var next = ConversationStateCodec.NextState(confirmed, updates);
+        var nextVersion = (expected?.Version ?? 0) + updates.Count;
+        var actions = new List<TableTransactionAction> { StateAction(address, expected, next, nextVersion) };
+        foreach (var update in updates)
+            actions.AddRange(EventActions(address, update));
+
+        try
+        {
+            var response = await _table.SubmitTransactionAsync(actions, ct);
+            return new StoredStateToken(nextVersion, await CommittedStateETagAsync(address, response.Value[0], ct));
+        }
+        catch (TableTransactionFailedException ex) when (IsStateConflict(ex))
+        {
+            return null;
+        }
+    }
+
+    private static TableTransactionAction StateAction(
+        ConversationAddress address, StoredStateToken? expected, ConversationState next, int nextVersion)
+    {
+        var json = ConversationStateCodec.Serialize(next);
+        if (json.Length > ConversationJsonLimits.MaxStateJsonBytes)
+            throw new InvalidOperationException(
+                $"Conversation '{address}' state serializes to {json.Length} bytes, exceeding the " +
+                $"{ConversationJsonLimits.MaxStateJsonBytes}-byte limit.");
+
+        var entity = new TableEntity(address.PartitionKey, StateRowKey) { [StateVersionProperty] = nextVersion };
+        WriteStateChunks(entity, json);
+        return expected is null
+            ? new TableTransactionAction(TableTransactionActionType.Add, entity)
+            : new TableTransactionAction(TableTransactionActionType.UpdateReplace, entity, new ETag(expected.ETag));
+    }
+
+    private static IEnumerable<TableTransactionAction> EventActions(ConversationAddress address, ConversationTransition update)
+    {
+        foreach (var item in update.Events)
+        {
+            var @event = ValidateEvent(address, item.EventJson);
+            var eventEntity = new TableEntity(address.PartitionKey, EventRowKey(@event.Sequence))
+            {
+                ["EventJson"] = item.EventJson,
+                ["OccurredAtUtc"] = @event.OccurredAtUtc,
+            };
+            if (@event.RunId is { } runId)
+                eventEntity["RunId"] = runId;
+
+            var idempotencyEntity = new TableEntity(address.PartitionKey, IdempotencyRowKey(@event.EventId))
+            {
+                ["Sequence"] = @event.Sequence,
+                ["EventJson"] = item.EventJson,
+            };
+            if (item.AcceptedCommandJson is not null)
+                idempotencyEntity["AcceptedCommandJson"] = item.AcceptedCommandJson;
+
+            yield return new TableTransactionAction(TableTransactionActionType.Add, eventEntity);
+            yield return new TableTransactionAction(TableTransactionActionType.Add, idempotencyEntity);
+        }
+    }
+
+    // Integrity backstop only: the grain validates every one of these before raising a transition.
+    private static ConversationEvent ValidateEvent(ConversationAddress address, string eventJson)
+    {
+        var @event = DeserializeEvent(eventJson);
         if (@event.ConversationId != address.ConversationId)
             throw new InvalidOperationException(
                 $"Event conversation id '{@event.ConversationId}' does not match address '{address.ConversationId}'.");
@@ -44,58 +129,47 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
         if (@event.Sequence <= 0)
             throw new InvalidOperationException($"ConversationEvent.Sequence must be positive; got {@event.Sequence}.");
 
-        var eventJson = JsonSerializer.Serialize(@event, ConversationContractsJsonContext.Default.ConversationEvent);
         var byteCount = Encoding.UTF8.GetByteCount(eventJson);
         if (byteCount > ConversationJsonLimits.MaxInlineEventJsonBytes)
             throw new InvalidOperationException(
                 $"ConversationEvent {@event.EventId} serializes to {byteCount} bytes, exceeding the " +
-                $"{ConversationJsonLimits.MaxInlineEventJsonBytes}-byte inline limit. Large content must go through " +
-                "IConversationArtifactStore before its reference event is appended.");
-
-        var existing = await FindIdempotencyRowAsync(address, @event.EventId, ct);
-        if (existing is not null)
-            return AcceptExistingOrThrow(existing.Value, @event, eventJson, associatedCommandJson);
-
-        var eventEntity = new TableEntity(address.PartitionKey, EventRowKey(@event.Sequence))
-        {
-            ["EventJson"] = eventJson,
-            ["OccurredAtUtc"] = @event.OccurredAtUtc,
-        };
-        if (@event.RunId is { } runId)
-            eventEntity["RunId"] = runId;
-
-        var idempotencyEntity = new TableEntity(address.PartitionKey, IdempotencyRowKey(@event.EventId))
-        {
-            ["Sequence"] = @event.Sequence,
-            ["EventJson"] = eventJson,
-        };
-        if (associatedCommandJson is not null)
-            idempotencyEntity["AcceptedCommandJson"] = associatedCommandJson;
-
-        try
-        {
-            await _table.SubmitTransactionAsync(
-                [
-                    new TableTransactionAction(TableTransactionActionType.Add, eventEntity),
-                    new TableTransactionAction(TableTransactionActionType.Add, idempotencyEntity),
-                ], ct);
-        }
-        catch (RequestFailedException ex) when (ex.Status == (int)HttpStatusCode.Conflict)
-        {
-            // Concurrent duplicate append. Resolve the event-ID row again: only a complete, equal
-            // event (and equal associated command, when either side has one) counts as the same
-            // duplicate. No matching row means this was a genuine sequence/row-key collision,
-            // never classified as a duplicate.
-            var raced = await FindIdempotencyRowAsync(address, @event.EventId, ct);
-            if (raced is not null)
-                return AcceptExistingOrThrow(raced.Value, @event, eventJson, associatedCommandJson);
-
-            throw new InvalidOperationException(
-                $"Table conflict appending event {@event.EventId} at sequence {@event.Sequence} with no " +
-                "matching event-ID row — a sequence/row-key collision, not a duplicate.", ex);
-        }
-
+                $"{ConversationJsonLimits.MaxInlineEventJsonBytes}-byte inline limit.");
         return @event;
+    }
+
+    // The state row is always action 0, so a stale ETag (412) or a concurrent first write (409 on
+    // the state Add) is reported there. A 409 on any later action means an event or receipt row
+    // already exists under a matching state — never a conflict to retry.
+    private static bool IsStateConflict(TableTransactionFailedException ex) =>
+        ex.Status == (int)HttpStatusCode.PreconditionFailed ||
+        (ex.Status == (int)HttpStatusCode.Conflict && ex.FailedTransactionActionIndex == 0);
+
+    private async Task<string> CommittedStateETagAsync(ConversationAddress address, Response stateResponse, CancellationToken ct)
+    {
+        if (stateResponse.Headers.ETag is { } etag)
+            return etag.ToString();
+
+        var entity = await _table.GetEntityAsync<TableEntity>(address.PartitionKey, StateRowKey, cancellationToken: ct);
+        return entity.Value.ETag.ToString();
+    }
+
+    private static void WriteStateChunks(TableEntity entity, byte[] json)
+    {
+        var chunks = 0;
+        for (var offset = 0; offset < json.Length; offset += StateChunkBytes, chunks++)
+            entity[$"{StateChunkPrefix}{chunks}"] = json.AsSpan(offset, Math.Min(StateChunkBytes, json.Length - offset)).ToArray();
+        entity[StateChunkCountProperty] = chunks;
+    }
+
+    private static byte[] ReadStateChunks(TableEntity entity)
+    {
+        var count = entity.GetInt32(StateChunkCountProperty)
+            ?? throw new InvalidOperationException($"State row has no {StateChunkCountProperty}.");
+        using var buffer = new MemoryStream();
+        for (var i = 0; i < count; i++)
+            buffer.Write(entity.GetBinary($"{StateChunkPrefix}{i}")
+                ?? throw new InvalidOperationException($"State row is missing chunk {i} of {count}."));
+        return buffer.ToArray();
     }
 
     public async IAsyncEnumerable<ConversationEvent> ReadAfterAsync(
@@ -154,27 +228,6 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
             ? (response.Value!.GetInt64("Sequence")!.Value, response.Value!.GetString("EventJson")!,
                response.Value!.GetString("AcceptedCommandJson"))
             : null;
-    }
-
-    // Compares serialized EventJson text rather than record equality: ConversationEvent.ToolRequest
-    // is a JsonElement whose default equality is not content-based, but the persisted JSON text is
-    // the actual authoritative representation and is deterministic for the same object graph. Also
-    // compares the associated command JSON when either side has one, so a reused CommandId with
-    // changed command content (MissionRef/Goal/Kind/Capabilities/ToolResult) is never silently
-    // accepted as the same duplicate.
-    private static ConversationEvent AcceptExistingOrThrow(
-        (long Sequence, string EventJson, string? AcceptedCommandJson) existing,
-        ConversationEvent proposed, string proposedJson, string? proposedCommandJson)
-    {
-        var eventMatches = string.Equals(existing.EventJson, proposedJson, StringComparison.Ordinal);
-        var commandMatches = string.Equals(existing.AcceptedCommandJson, proposedCommandJson, StringComparison.Ordinal);
-
-        if (eventMatches && commandMatches)
-            return DeserializeEvent(existing.EventJson);
-
-        throw new InvalidOperationException(
-            $"Event {proposed.EventId} was already recorded with different content — refusing to " +
-            "silently accept a mismatched retry.");
     }
 
     private static ConversationEvent DeserializeEvent(string json)

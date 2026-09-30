@@ -23,7 +23,7 @@ public interface IConversationGrain : Orleans.IGrainWithStringKey
     Task<ConversationCommandOutcomeResult> AcceptToolResultAsync(ConversationToolResultInput input);
 
     /// <summary>Creates this conversation as a Project's Mission container (43.21 task 1), pinning
-    /// its purpose, Project ID and goal in ONE checkpoint write and appending NO event, so a newly
+    /// its purpose, Project ID and goal in ONE state-only commit and appending NO event, so a newly
     /// created container's accepted sequence is <c>0</c>. Unlike a control conversation it pins NO
     /// mission and NO capabilities — each child run carries its own — so
     /// <see cref="ConversationPurpose.ProjectMission"/> plus a non-null Project ID is what makes it
@@ -35,8 +35,8 @@ public interface IConversationGrain : Orleans.IGrainWithStringKey
     /// <summary>Starts one child Mission Run under this Project's Mission container (43.21 task 1).
     /// The mission and capabilities come from <paramref name="input"/> rather than from pinned
     /// state, which is what lets one Project alternate between Janus and Naive; everything else —
-    /// run identity, the UserMessage/RunStatus(Queued) pair, the MissionRunGrain notification, the
-    /// outbox dispatch — goes through the SAME <c>BeginRunAsync</c> a Janus start uses, so both
+    /// run identity, the UserMessage/RunStatus(Queued) pair, the
+    /// outbox dispatch — goes through the SAME run-start planning a Janus start uses, so both
     /// missions produce an identically shaped run. An equal retry returns the original run; the
     /// same command ID with a different mission or input is a
     /// <see cref="ConversationCommandOutcome.Conflict"/>; a second submission while a run is still
@@ -61,7 +61,7 @@ public interface IConversationGrain : Orleans.IGrainWithStringKey
     Task<ConversationProgressAcceptance> RecordProgressAsync(ConversationProgressInput progress);
 
     /// <summary>Publishes a live-only <c>ParticipantDelta</c> for the active run to this conversation's
-    /// subscribers (Phase 53.8). No event row, no sequence, no checkpoint write: the delta carries the
+    /// subscribers (Phase 53.8). No event row, no sequence, no state commit: the delta carries the
     /// last durable sequence. A delta for another conversation or run is
     /// <see cref="ConversationProgressOutcome.Rejected"/>.</summary>
     Task<ConversationProgressAcceptance> PublishDeltaAsync(ConversationProgressInput progress);

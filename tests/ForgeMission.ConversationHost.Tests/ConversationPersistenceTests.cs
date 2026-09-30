@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using Azure.Data.Tables;
 using Azure.Storage.Blobs;
 using ForgeMission.ConversationHost.Grains;
@@ -33,66 +34,132 @@ public class ConversationPersistenceTests(AzuriteFixture fixture)
         => new(Guid.NewGuid(), 1, address.ConversationId, runId, sequence, ConversationEventKind.RunStatus,
                ConversationParticipant.Forge, null, null, null, null, null, null, null, status, DateTimeOffset.UtcNow);
 
+    private static ConversationTransition Transition(params ConversationEvent[] events) => new(
+        [.. events.Select(e => new ConversationTransitionEvent(
+            JsonSerializer.Serialize(e, ConversationContractsJsonContext.Default.ConversationEvent), null))],
+        [], DateTimeOffset.UtcNow);
+
+    /// <summary>Commits one transition on top of whatever the partition holds and returns the token.</summary>
+    private static async Task<StoredStateToken> CommitAsync(
+        IConversationEventStore store, ConversationAddress address, ConversationTransition transition)
+    {
+        var current = await store.ReadStateAsync(address, default);
+        return await store.CommitAsync(address, current.Token, current.State, [transition], default)
+            ?? throw new InvalidOperationException("Unexpected commit conflict.");
+    }
+
+    private static async Task<List<ConversationEvent>> ReadAllAsync(IConversationEventStore store, ConversationAddress address)
+    {
+        var events = new List<ConversationEvent>();
+        await foreach (var e in store.ReadAfterAsync(address, 0, default))
+            events.Add(e);
+        return events;
+    }
+
     [Fact]
-    public async Task AppendAsync_ThenReadAfter_ReturnsInOrder()
+    public async Task CommitAsync_FirstAddsThenReplaces_StateVersionAndEventsReadBackInOrder()
     {
         var store = CreateEventStore();
         var address = NewAddress();
         var runId = Guid.NewGuid();
         var e1 = UserMessage(address, runId, 1, "first");
-        var e2 = UserMessage(address, runId, 2, "second");
+        var e2 = RunStatusEvent(address, runId, 2, ConversationRunStatus.Queued);
+        var e3 = UserMessage(address, runId, 3, "third");
 
-        await store.AppendAsync(address, e1, null, default);
-        await store.AppendAsync(address, e2, null, default);
+        Assert.Null((await store.ReadStateAsync(address, default)).Token);
+        var first = await CommitAsync(store, address, Transition(e1, e2));
+        var second = await CommitAsync(store, address, Transition(e3));
 
-        var events = new List<ConversationEvent>();
-        await foreach (var e in store.ReadAfterAsync(address, 0, default))
-            events.Add(e);
-
-        Assert.Equal([e1.EventId, e2.EventId], events.Select(e => e.EventId));
-        Assert.Equal([1L, 2L], events.Select(e => e.Sequence));
+        Assert.Equal(1, first.Version);
+        Assert.Equal(2, second.Version);
+        var stored = await store.ReadStateAsync(address, default);
+        Assert.Equal(second, stored.Token);
+        Assert.Equal(3, stored.State.LastSequence);
+        Assert.Equal(runId, stored.State.ActiveRunId);
+        Assert.Equal([e1.EventId, e2.EventId, e3.EventId], (await ReadAllAsync(store, address)).Select(e => e.EventId));
+        Assert.Equal(2, (await store.FindByEventIdAsync(address, e2.EventId, default))!.Event.Sequence);
     }
 
     [Fact]
-    public async Task AppendAsync_RepeatingEventId_ReturnsTheSameStoredEvent_NoDuplicateRow()
+    public async Task CommitAsync_StaleToken_ReturnsNull_AndWritesNoEventOrReceipt()
     {
         var store = CreateEventStore();
         var address = NewAddress();
-        var e1 = UserMessage(address, Guid.NewGuid(), 1);
+        var runId = Guid.NewGuid();
+        await CommitAsync(store, address, Transition(UserMessage(address, runId, 1)));
+        var stale = await store.ReadStateAsync(address, default);
+        await CommitAsync(store, address, Transition(UserMessage(address, runId, 2)));
 
-        var first = await store.AppendAsync(address, e1, null, default);
-        var second = await store.AppendAsync(address, e1, null, default);
+        var loser = UserMessage(address, runId, 3);
+        var result = await store.CommitAsync(address, stale.Token, stale.State, [Transition(loser)], default);
 
-        Assert.Equal(first.EventId, second.EventId);
-        Assert.Equal(first.Sequence, second.Sequence);
-
-        var count = 0;
-        await foreach (var _ in store.ReadAfterAsync(address, 0, default)) count++;
-        Assert.Equal(1, count);
+        Assert.Null(result);
+        Assert.Equal(2, (await ReadAllAsync(store, address)).Count);
+        Assert.Null(await store.FindByEventIdAsync(address, loser.EventId, default));
+        Assert.Equal(2, (await store.ReadStateAsync(address, default)).Version);
     }
 
     [Fact]
-    public async Task AppendAsync_SameEventIdDifferentContent_ThrowsLoudly()
+    public async Task CommitAsync_ConcurrentFirstWrite_ReturnsNullForTheLoser()
+    {
+        var store = CreateEventStore();
+        var address = NewAddress();
+        var runId = Guid.NewGuid();
+        await store.CommitAsync(address, null, new ConversationState(), [Transition(UserMessage(address, runId, 1))], default);
+
+        var loser = UserMessage(address, runId, 1, "other");
+        var result = await store.CommitAsync(address, null, new ConversationState(), [Transition(loser)], default);
+
+        Assert.Null(result);
+        Assert.Null(await store.FindByEventIdAsync(address, loser.EventId, default));
+    }
+
+    [Fact]
+    public async Task CommitAsync_DuplicateReceiptUnderMatchingState_ThrowsAndChangesNothing()
     {
         var store = CreateEventStore();
         var address = NewAddress();
         var original = UserMessage(address, Guid.NewGuid(), 1, "original text");
-        await store.AppendAsync(address, original, null, default);
+        await CommitAsync(store, address, Transition(original));
 
-        var mismatched = original with { Text = "different text" };
+        // Same event id at a fresh sequence: the state row matches, so this is an integrity
+        // violation, never a conflict to retry.
+        var reused = original with { Sequence = 2, Text = "different text" };
+        var current = await store.ReadStateAsync(address, default);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => store.AppendAsync(address, mismatched, null, default));
+        await Assert.ThrowsAnyAsync<Azure.RequestFailedException>(
+            () => store.CommitAsync(address, current.Token, current.State, [Transition(reused)], default));
+        Assert.Single(await ReadAllAsync(store, address));
+        Assert.Equal(1, (await store.ReadStateAsync(address, default)).Version);
     }
 
     [Fact]
-    public async Task AppendAsync_OversizedInlinePayload_Throws()
+    public async Task CommitAsync_EventJsonAtTheInlineLimit_Commits_AndOneByteOver_Throws()
     {
         var store = CreateEventStore();
         var address = NewAddress();
-        var hugeText = new string('x', 60 * 1024); // 60 KiB > the 48 KiB inline limit
-        var huge = UserMessage(address, Guid.NewGuid(), 1, hugeText);
+        var runId = Guid.NewGuid();
+        var atLimit = SizedUserMessage(address, runId, 1, ConversationJsonLimits.MaxInlineEventJsonBytes);
+        var overLimit = SizedUserMessage(address, runId, 2, ConversationJsonLimits.MaxInlineEventJsonBytes + 1);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => store.AppendAsync(address, huge, null, default));
+        await CommitAsync(store, address, Transition(atLimit));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => CommitAsync(store, address, Transition(overLimit)));
+
+        var stored = Assert.Single(await ReadAllAsync(store, address));
+        Assert.Equal(atLimit.Text, stored.Text);
+    }
+
+    [Fact]
+    public async Task ReadStateAsync_RoundTripsAStateLargerThanOneChunk()
+    {
+        var store = CreateEventStore();
+        var address = NewAddress();
+        var command = new string('c', 100 * 1024); // > one 64 KiB chunk
+        var transition = new ConversationTransition([], [new RunStarted(command, null)], DateTimeOffset.UtcNow);
+
+        await CommitAsync(store, address, transition);
+
+        Assert.Equal(command, (await store.ReadStateAsync(address, default)).State.ActiveStartCommandJson);
     }
 
     [Fact]
@@ -102,14 +169,25 @@ public class ConversationPersistenceTests(AzuriteFixture fixture)
         var address = NewAddress();
         var runId = Guid.NewGuid();
 
-        await store.AppendAsync(address, RunStatusEvent(address, runId, 1, ConversationRunStatus.Queued), null, default);
-        await store.AppendAsync(address, RunStatusEvent(address, runId, 2, ConversationRunStatus.Running), null, default);
-        await store.AppendAsync(address, UserMessage(address, runId, 3, "not a run status"), null, default);
+        await CommitAsync(store, address, Transition(
+            RunStatusEvent(address, runId, 1, ConversationRunStatus.Queued),
+            RunStatusEvent(address, runId, 2, ConversationRunStatus.Running)));
+        await CommitAsync(store, address, Transition(UserMessage(address, runId, 3, "not a run status")));
 
         var latest = await store.ReadLatestForRunAsync(address, runId, default);
 
         Assert.NotNull(latest);
         Assert.Equal(ConversationRunStatus.Running, latest!.RunStatus);
+    }
+
+    /// <summary>A UserMessage whose serialized EventJson is exactly <paramref name="bytes"/> UTF-8 bytes.</summary>
+    private static ConversationEvent SizedUserMessage(ConversationAddress address, Guid runId, long sequence, int bytes)
+    {
+        var empty = UserMessage(address, runId, sequence, "");
+        var overhead = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(empty, ConversationContractsJsonContext.Default.ConversationEvent));
+        var sized = empty with { Text = new string('x', bytes - overhead) };
+        Assert.Equal(bytes, Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(sized, ConversationContractsJsonContext.Default.ConversationEvent)));
+        return sized;
     }
 
     [Fact]

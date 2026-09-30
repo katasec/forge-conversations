@@ -78,7 +78,8 @@ public class ConversationContractsBoundaryTests
         // pinned versions — no other Orleans/Azure package, no serializer package/codec of any kind.
         Assert.Contains("""<PackageReference Include="Microsoft.Orleans.Server" Version="10.0.0" />""", text);
         Assert.Contains("""<PackageReference Include="Microsoft.Orleans.Clustering.AzureStorage" Version="10.0.0" />""", text);
-        Assert.Contains("""<PackageReference Include="Microsoft.Orleans.Persistence.AzureStorage" Version="10.0.0" />""", text);
+        Assert.Contains("""<PackageReference Include="Microsoft.Orleans.EventSourcing" Version="10.0.0" />""", text);
+        Assert.DoesNotContain("Microsoft.Orleans.Persistence.AzureStorage", text);
         Assert.Contains("""<PackageReference Include="Microsoft.Orleans.Reminders.AzureStorage" Version="10.0.0" />""", text);
         Assert.Contains("""<PackageReference Include="Azure.Data.Tables" Version="12.11.0" />""", text);
         Assert.Contains("""<PackageReference Include="Azure.Storage.Blobs" Version="12.29.1" />""", text);

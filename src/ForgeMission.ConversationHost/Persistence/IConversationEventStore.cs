@@ -4,9 +4,10 @@ using ForgeMission.Conversations.Contracts;
 namespace ForgeMission.ConversationHost.Persistence;
 
 /// <summary>
-/// The only application-level reader/writer of <c>forgeconversationevents</c>. Does not generate
-/// IDs, sequences, timestamps, or Table keys — those are grain-owned; this store only persists and
-/// replays what the grain already decided. A plain Host-internal service: every method here takes
+/// The only application-level reader/writer of a conversation's event partition in
+/// <c>forgeconversationevents</c>, and <c>ConversationGrain</c>'s CustomStorage adapter (Phase 54,
+/// D4). Does not generate IDs, sequences, or timestamps — those are grain-owned; this store only
+/// persists and replays what the grain already decided. A plain Host-internal service: every method here takes
 /// and returns real Contracts types directly, because a call to this interface never crosses an
 /// Orleans grain boundary.
 /// </summary>
@@ -15,26 +16,26 @@ public interface IConversationEventStore
     /// <summary>Resolves one event by its stable ID together with whatever
     /// <see cref="ConversationCommand"/> JSON was recorded alongside it (non-null only for the
     /// deterministic <c>UserMessage</c> a start/follow-up command produced) — so a caller can
-    /// compare full command content itself rather than relying on <see cref="AppendAsync"/>'s own
-    /// equality-throw for duplicate-command classification.</summary>
+    /// compare full command content itself when classifying a duplicate command.</summary>
     Task<StoredConversationEvent?> FindByEventIdAsync(ConversationAddress address, Guid eventId, CancellationToken ct);
 
+    /// <summary>Point-reads the conversation's <c>s-state</c> row. A conversation that has never
+    /// committed returns version 0, a fresh <see cref="ConversationState"/>, and no token.</summary>
+    Task<StoredConversationState> ReadStateAsync(ConversationAddress address, CancellationToken ct);
+
     /// <summary>
-    /// Rejects a wrong conversation ID, <c>Version != 1</c>, a non-positive sequence, or an
-    /// oversized inline payload. Resolves <paramref name="event"/>'s <c>EventId</c> first: if an
-    /// idempotency row already exists for it, returns the stored event only when it is the
-    /// complete, equal event <em>and</em> <paramref name="associatedCommandJson"/> equals whatever
-    /// was recorded alongside it — otherwise throws a clear invariant violation, so a reused
-    /// CommandId with changed command content never silently returns the prior acceptance. A Table
-    /// conflict with no matching event-ID row is a sequence/row-key collision, never a duplicate,
-    /// and also fails loudly.
+    /// Commits <paramref name="updates"/> on top of <paramref name="confirmed"/> in ONE entity-group
+    /// transaction: the <c>s-state</c> row (Add when <paramref name="expected"/> is null, otherwise
+    /// Replace with its ETag) plus every transition event's <c>0-{sequence}</c> row and
+    /// <c>1-{eventId}</c> receipt row (Add). The new state is recomputed here with the same
+    /// <see cref="ConversationState.Apply"/> Orleans confirms. Returns the new token, or null when the
+    /// stored state moved (a stale ETag, or a concurrent first write) — nothing was written. Any other
+    /// failure throws: a duplicate event or receipt row under a matching state is an integrity
+    /// violation, never a conflict.
     /// </summary>
-    /// <param name="associatedCommandJson">The full accepted <see cref="ConversationCommand"/>,
-    /// source-generated to JSON, when this event is the deterministic <c>UserMessage</c> a command
-    /// produced — persisted on the idempotency row (never transcript data) so a later duplicate
-    /// CommandId can be validated against it. Null for every other event.</param>
-    Task<ConversationEvent> AppendAsync(
-        ConversationAddress address, ConversationEvent @event, string? associatedCommandJson, CancellationToken ct);
+    Task<StoredStateToken?> CommitAsync(
+        ConversationAddress address, StoredStateToken? expected, ConversationState confirmed,
+        IReadOnlyList<ConversationTransition> updates, CancellationToken ct);
 
     /// <summary>Ascending order, only <c>Sequence &gt; after</c>. Idempotency rows are never transcript data.</summary>
     IAsyncEnumerable<ConversationEvent> ReadAfterAsync(ConversationAddress address, long sequence, CancellationToken ct);
@@ -67,3 +68,9 @@ public interface IConversationEventStore
 /// JSON, when it has one. Never crosses an Orleans grain-interface boundary — this is a plain
 /// Host-internal service return type, not a wire contract.</summary>
 public sealed record StoredConversationEvent(ConversationEvent Event, string? AcceptedCommandJson);
+
+/// <summary>The journal version the <c>s-state</c> row holds and the row ETag that proves it.</summary>
+public sealed record StoredStateToken(int Version, string ETag);
+
+/// <summary>One read of the <c>s-state</c> row; <see cref="Token"/> is null when no row exists.</summary>
+public sealed record StoredConversationState(int Version, ConversationState State, StoredStateToken? Token);

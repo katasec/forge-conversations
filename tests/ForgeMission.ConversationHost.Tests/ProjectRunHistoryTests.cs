@@ -147,7 +147,7 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
     [Fact]
     public async Task StorageFailureOnProjectStartIsAbandonedForBrokerRetryWithoutAReply()
     {
-        await using var host = await fixture.StartHostAsync(_ => new UnavailableEventStore());
+        await using var host = await fixture.StartHostAsync(inner => new UnavailableReceiptLookupEventStore(inner));
         var projectId = Guid.NewGuid();
         var create = new CreateProjectMissionContainerRequest(projectId,
             ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "Goal");
@@ -168,12 +168,16 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         Assert.Empty(host.Dispatcher.Sent);
     }
 
-    private sealed class UnavailableEventStore : IConversationEventStore
+    /// <summary>Table fault seam: every receipt lookup fails as an unavailable store would, while
+    /// the state commit (a container create needs no lookup) still reaches the real Table.</summary>
+    private sealed class UnavailableReceiptLookupEventStore(IConversationEventStore inner) : IConversationEventStore
     {
         private static RequestFailedException Failure() => new(503, "Unavailable", "ServiceUnavailable", null);
         public Task<StoredConversationEvent?> FindByEventIdAsync(ConversationAddress address, Guid eventId, CancellationToken ct) => Task.FromException<StoredConversationEvent?>(Failure());
-        public Task<ConversationEvent> AppendAsync(ConversationAddress address, ConversationEvent item, string? command, CancellationToken ct) => Task.FromException<ConversationEvent>(Failure());
-        public async IAsyncEnumerable<ConversationEvent> ReadAfterAsync(ConversationAddress address, long sequence, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct) { await Task.CompletedTask; yield break; }
+        public Task<StoredConversationState> ReadStateAsync(ConversationAddress address, CancellationToken ct) => inner.ReadStateAsync(address, ct);
+        public Task<StoredStateToken?> CommitAsync(ConversationAddress address, StoredStateToken? expected, ConversationState confirmed,
+            IReadOnlyList<ConversationTransition> updates, CancellationToken ct) => inner.CommitAsync(address, expected, confirmed, updates, ct);
+        public IAsyncEnumerable<ConversationEvent> ReadAfterAsync(ConversationAddress address, long sequence, CancellationToken ct) => inner.ReadAfterAsync(address, sequence, ct);
         public Task<ConversationEvent?> ReadLatestForRunAsync(ConversationAddress address, Guid runId, CancellationToken ct) => Task.FromException<ConversationEvent?>(Failure());
     }
 }

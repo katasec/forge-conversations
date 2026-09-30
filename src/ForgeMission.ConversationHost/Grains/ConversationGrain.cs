@@ -6,92 +6,69 @@ using ForgeMission.ConversationHost.Messaging;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
 using Orleans;
+using Orleans.EventSourcing;
+using Orleans.EventSourcing.CustomStorage;
+using Orleans.Providers;
 using Orleans.Runtime;
 
 namespace ForgeMission.ConversationHost.Grains;
 
 /// <summary>
-/// The sole sequence allocator and event appender for one conversation. Fixed protocol for every
-/// accept/record operation: (1) repair any prior pending transition (and, for the two commands that
-/// begin a new run, any prior pending run start), (2) plan one event at <c>LastSequence + 1</c> and
-/// persist it in <c>PendingTransition</c> first, (3) idempotently append it, (4) advance
-/// <c>LastSequence</c>/update snapshot fields, publish it to <see cref="IConversationEventNotifier"/>,
-/// and notify <c>MissionRunGrain</c> (a one-way mirror that never calls back) — then (5) if the transition owes a mission-command send, dispatch it
-/// (a resend after a broker accept is safe: the queue dedupes on <c>MessageId</c>) and only then
-/// clear <c>PendingTransition</c>. A transition that owes a dispatch also owns a durable Orleans
-/// reminder (<see cref="OutboxReminderName"/>) so a crash between steps is retried even if this
-/// activation never restarts on its own.
+/// The sole sequence allocator and event appender for one conversation (Phase 54). A journaled
+/// grain: every mutating call decides one <see cref="ConversationTransition"/> against the confirmed
+/// <see cref="ConversationState"/> — all ids, sequences and timestamps allocated up front — and raises
+/// it as a conditional event. The CustomStorage adapter (<see cref="IConversationEventStore"/>)
+/// commits the state row, the events and their receipts in ONE entity-group transaction, so a crash
+/// can never leave them apart. A conditional event that loses to a concurrent writer (a stale ETag,
+/// or an ambiguous commit that actually landed) is dropped by Orleans; the call then re-decides once
+/// against the freshly read state, where the receipt row decides "already accepted".
 ///
-/// <see cref="AcceptCommandAsync"/>, <see cref="AcceptFollowupCommandAsync"/>, and
-/// <see cref="AcceptToolResultAsync"/> (Task 6) classify every expected client conflict — an active
-/// run already existing, a mismatched/unknown/already-completed tool request, or a reused
-/// command/event ID with different content — as a typed <see cref="ConversationCommandOutcomeResult"/>
-/// they compare explicitly themselves. None of them call or catch exceptions from
-/// <c>IConversationEventStore.AppendAsync</c> for that classification; <c>AppendAsync</c>'s own
-/// equality guard remains only a storage-level integrity backstop for repair paths.
+/// A call returns only after its transition is confirmed (D8). Only then are its events published
+/// to <see cref="IConversationEventNotifier"/> (D11) and any owed mission command sent (D10): the
+/// command is durable in <see cref="ConversationState.OwedDispatches"/> first, a reminder registered
+/// before the raise retries it, and a send failure propagates to the caller for broker redelivery.
 /// </summary>
+[LogConsistencyProvider(ProviderName = LogConsistencyProviderName)]
 public sealed class ConversationGrain(
-    [PersistentState("conversation-checkpoint", "conversation-checkpoint")] IPersistentState<ConversationCheckpoint> checkpoint,
     IConversationEventStore eventStore,
     IProjectRunIndexStore projectRunIndexStore,
-    IGrainFactory grainFactory,
     IConversationCommandDispatcher dispatcher,
-    IConversationEventNotifier notifier)
-    : Grain, IConversationGrain, IRemindable
+    IConversationEventNotifier notifier,
+    ILogger<ConversationGrain> logger)
+    : JournaledGrain<ConversationState, ConversationTransition>, IConversationGrain, IRemindable,
+      ICustomStorageInterface<ConversationState, ConversationTransition>
 {
+    /// <summary>The CustomStorage log-consistency provider name the composition root registers.</summary>
+    public const string LogConsistencyProviderName = "conversation-state";
+
     private const string OutboxReminderName = "mission-command-outbox";
 
     private static readonly TimeSpan OutboxReminderDueTime = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan OutboxReminderPeriod = TimeSpan.FromMinutes(1);
 
+    // The s-state row version and ETag this activation last read or wrote — the concurrency proof
+    // the adapter commits against. Per activation, because the store is a shared singleton.
+    private StoredStateToken? _stateToken;
+
     private ConversationAddress Address => ConversationAddress.Parse(this.GetPrimaryKeyString());
     private ProjectRunIndex ProjectRuns => new(eventStore, projectRunIndexStore);
 
-    public override async Task OnActivateAsync(CancellationToken cancellationToken)
-    {
-        await RepairPendingTransitionIfAnyAsync(cancellationToken);
-        await RepairPendingRunStartIfAnyAsync(cancellationToken);
-
-        // A Table sequence beyond the checkpoint without the matching planned event is
-        // corruption — it must not guess a missing transition.
-        var address = Address;
-        await foreach (var _ in eventStore.ReadAfterAsync(address, checkpoint.State.LastSequence, cancellationToken))
-        {
-            throw new InvalidOperationException(
-                $"Conversation '{address}' has a Table event beyond checkpoint LastSequence " +
-                $"{checkpoint.State.LastSequence} with no pending transition to explain it — refusing to guess.");
-        }
-
-        await base.OnActivateAsync(cancellationToken);
-    }
-
-    /// <summary>The durable retry driver for the mission-command outbox beyond activation-triggered
-    /// repair alone — fires periodically while a dispatch is owed. A tick with no pending
-    /// transition means the reminder outlived its transition (an earlier unregister was lost); it
-    /// is unregistered here as a safety net rather than left to fire forever.</summary>
+    /// <summary>The durable retry driver for owed mission commands. A tick with nothing owed means
+    /// the reminder outlived its commands; it is unregistered here rather than left to fire forever.</summary>
     public async Task ReceiveReminder(string reminderName, TickStatus status)
     {
         if (reminderName != OutboxReminderName)
             return;
 
-        if (checkpoint.State.PendingTransition is null)
-        {
-            var reminder = await this.GetReminder(OutboxReminderName);
-            if (reminder is not null)
-                await this.UnregisterReminder(reminder);
-            return;
-        }
-
-        await RepairPendingTransitionIfAnyAsync(CancellationToken.None);
+        await DrainOutboxAsync(unregisterWhenEmpty: true);
     }
 
-    public async Task<ConversationCommandOutcomeResult> AcceptCommandAsync(ConversationCommandInput input)
-    {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
-        await RepairPendingRunStartIfAnyAsync(ct);
+    // -- Mission-run starts --
 
+    public Task<ConversationCommandOutcomeResult> AcceptCommandAsync(ConversationCommandInput input)
+    {
         var command = JsonSerializer.Deserialize(input.CommandJson, ConversationContractsJsonContext.Default.ConversationCommand)
             ?? throw new InvalidOperationException("CommandJson deserialized to null.");
 
@@ -99,376 +76,312 @@ public sealed class ConversationGrain(
             throw new InvalidOperationException(
                 $"Command conversation id '{command.ConversationId}' does not match this grain's address.");
 
-        if (checkpoint.State.Purpose == ConversationPurpose.ProjectControl)
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.Conflict, null,
-                "This legacy Project Control conversation is read-only.");
+        return CommitTransitionAsync(() => DecideStartCommandAsync(command));
+    }
+
+    private async Task<Decision<ConversationCommandOutcomeResult>> DecideStartCommandAsync(ConversationCommand command)
+    {
+        if (State.Purpose == ConversationPurpose.ProjectControl)
+            return CommandOutcome(ConversationCommandOutcome.Conflict, "This legacy Project Control conversation is read-only.");
 
         // A MissionRun command names a run and carries no project goal. Both are guaranteed by the
-        // HTTP adapter (StartConversationRequest has neither field), so these guard any OTHER
-        // caller of this grain rather than a live route.
+        // adapter (StartConversationRequest has neither field), so these guard any OTHER caller.
         if (command.RunId is null)
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.Invalid, null, "A mission-run command requires a run id.");
+            return CommandOutcome(ConversationCommandOutcome.Invalid, "A mission-run command requires a run id.");
 
         if (command.ProjectGoal is not null)
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.Invalid, null,
-                "A mission-run command cannot carry a project goal.");
+            return CommandOutcome(ConversationCommandOutcome.Invalid, "A mission-run command cannot carry a project goal.");
 
-        // Duplicate command acceptance resolves through the durable event-ID row (the UserMessage
-        // event's EventId is the command's CommandId) — checked before allocating any new
-        // sequence, so a retry never fights a fresh (wrong) sequence number against the original.
-        var existing = await eventStore.FindByEventIdAsync(Address, command.CommandId, ct);
+        // Duplicate command acceptance resolves through the durable receipt row (the UserMessage
+        // event's EventId is the command's CommandId) — checked before allocating any sequence.
+        var existing = await eventStore.FindByEventIdAsync(Address, command.CommandId, CancellationToken.None);
         if (existing is not null)
-            return ResolveDuplicateStart(existing, command);
+            return Done(ResolveDuplicateStart(existing, command));
 
-        // Unreachable via the Task 6 HTTP adapter: POST /conversations derives a fresh, previously
-        // unused deterministic address per CommandId, so no live caller can present a NEW CommandId
-        // against an ALREADY-pinned conversation with a different mission. Retained as a genuine
-        // programming-error guard for any other caller of this grain.
-        if (checkpoint.State.MissionRef is { Length: > 0 } pinned && pinned != command.MissionRef)
+        // A programming-error guard: POST /conversations derives a fresh address per CommandId, so no
+        // live caller can present a new command with a different mission to a pinned conversation.
+        if (State.MissionRef is { Length: > 0 } pinned && pinned != command.MissionRef)
             throw new InvalidOperationException(
                 $"Conversation is pinned to mission '{pinned}'; cannot accept '{command.MissionRef}'.");
 
-        if (checkpoint.State.ActiveRunId is not null)
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.Conflict, null,
-                $"Conversation already has an active run '{checkpoint.State.ActiveRunId}'.");
+        if (State.ActiveRunId is not null)
+            return CommandOutcome(ConversationCommandOutcome.Conflict, $"Conversation already has an active run '{State.ActiveRunId}'.");
 
-        // Pinned once, on the conversation's first-ever accepted start; folded into the SAME
-        // checkpoint write BeginRunAsync performs below for ActiveStartCommandJson/PendingRunStart.
-        if (string.IsNullOrEmpty(checkpoint.State.MissionRef))
-        {
-            checkpoint.State.TenantId = Address.TenantId;
-            checkpoint.State.ConversationId = Address.ConversationId;
-            checkpoint.State.MissionRef = command.MissionRef;
-            checkpoint.State.PinnedCapabilitiesJson = JsonSerializer.Serialize(
-                command.Capabilities, ConversationContractsJsonContext.Default.ConversationCapabilityDeclarationArray);
-        }
+        // Pinned once, on the conversation's first-ever accepted start, in the same transition.
+        if (!string.IsNullOrEmpty(State.MissionRef))
+            return PlanRunStart(command);
 
-        return await BeginRunAsync(command, ct);
+        var capabilitiesJson = JsonSerializer.Serialize(
+            command.Capabilities, ConversationContractsJsonContext.Default.ConversationCapabilityDeclarationArray);
+        return PlanRunStart(command, new MissionPinned(Address.TenantId, Address.ConversationId, command.MissionRef, capabilitiesJson));
     }
 
-    public async Task<ConversationCommandOutcomeResult> AcceptFollowupCommandAsync(ConversationFollowupCommandInput input)
+    public Task<ConversationCommandOutcomeResult> AcceptFollowupCommandAsync(ConversationFollowupCommandInput input) =>
+        CommitTransitionAsync(() => DecideFollowupAsync(input));
+
+    private async Task<Decision<ConversationCommandOutcomeResult>> DecideFollowupAsync(ConversationFollowupCommandInput input)
     {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
-        await RepairPendingRunStartIfAnyAsync(ct);
+        if (State.Purpose == ConversationPurpose.ProjectControl)
+            return CommandOutcome(ConversationCommandOutcome.Conflict, "This legacy Project Control conversation is read-only.");
 
-        if (checkpoint.State.Purpose == ConversationPurpose.ProjectControl)
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.Conflict, null,
-                "This legacy Project Control conversation is read-only.");
-
-        var existing = await eventStore.FindByEventIdAsync(Address, input.CommandId, ct);
+        var existing = await eventStore.FindByEventIdAsync(Address, input.CommandId, CancellationToken.None);
         if (existing is not null)
-            return ResolveDuplicateFollowup(existing, input);
+            return Done(ResolveDuplicateFollowup(existing, input));
 
-        if (string.IsNullOrEmpty(checkpoint.State.MissionRef))
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Conflict, null, "Conversation has no pinned mission.");
+        if (string.IsNullOrEmpty(State.MissionRef))
+            return CommandOutcome(ConversationCommandOutcome.Conflict, "Conversation has no pinned mission.");
 
-        if (checkpoint.State.ActiveRunId is not null)
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.Conflict, null,
-                $"Conversation already has an active run '{checkpoint.State.ActiveRunId}'.");
+        if (State.ActiveRunId is not null)
+            return CommandOutcome(ConversationCommandOutcome.Conflict, $"Conversation already has an active run '{State.ActiveRunId}'.");
 
         // The grain — never the caller — reconstructs mission/capabilities from what is already
         // pinned, so a follow-up can never select a different mission or replace capabilities.
         var capabilities = JsonSerializer.Deserialize(
-            checkpoint.State.PinnedCapabilitiesJson ?? "[]",
+            State.PinnedCapabilitiesJson ?? "[]",
             ConversationContractsJsonContext.Default.ConversationCapabilityDeclarationArray) ?? [];
 
         var command = new ConversationCommand(
             input.CommandId, Address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission,
-            checkpoint.State.MissionRef, input.Text, capabilities, null, ProjectGoal: null);
+            State.MissionRef, input.Text, capabilities, null, ProjectGoal: null);
 
-        return await BeginRunAsync(command, ct);
+        return PlanRunStart(command);
     }
 
     // -- Project Mission acceptance (43.21 task 1) --
 
-    public async Task<ConversationCommandOutcomeResult> AcceptProjectMissionContainerCreateAsync(
-        ConversationProjectMissionCreateInput input)
-    {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
+    public Task<ConversationCommandOutcomeResult> AcceptProjectMissionContainerCreateAsync(
+        ConversationProjectMissionCreateInput input) =>
+        CommitTransitionAsync(() => Task.FromResult(DecideProjectMissionContainerCreate(input)));
 
+    private Decision<ConversationCommandOutcomeResult> DecideProjectMissionContainerCreate(ConversationProjectMissionCreateInput input)
+    {
         if (input.CommandId == Guid.Empty || input.ProjectId == Guid.Empty || string.IsNullOrWhiteSpace(input.ProjectGoal))
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.Invalid, null,
+            return CommandOutcome(ConversationCommandOutcome.Invalid,
                 "A Project Mission container requires a command id, a project id, and a non-blank goal.");
 
         if (input.CommandId != ConversationDeterministicIds.ProjectMissionContainerCreate(input.ProjectId))
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.Invalid, null,
+            return CommandOutcome(ConversationCommandOutcome.Invalid,
                 "The Project Mission container command id does not match its Project id.");
 
         // Existence is read from purpose + Project ID, NOT from MissionRef: a container pins no
-        // mission, so MissionRef stays null and cannot serve as the "already created" signal the
-        // control path uses. An exact retry is recognised by the create's own content.
-        if (checkpoint.State.Purpose == ConversationPurpose.ProjectMission && checkpoint.State.ProjectId is not null)
+        // mission. An exact retry is recognised by the create's own content.
+        if (State.Purpose == ConversationPurpose.ProjectMission && State.ProjectId is not null)
         {
-            var isSameContainer =
-                checkpoint.State.ProjectId == input.ProjectId &&
-                string.Equals(checkpoint.State.ProjectGoal, input.ProjectGoal, StringComparison.Ordinal);
-
+            var isSameContainer = State.ProjectId == input.ProjectId &&
+                string.Equals(State.ProjectGoal, input.ProjectGoal, StringComparison.Ordinal);
             return isSameContainer
-                ? ContainerAccepted()
-                : new ConversationCommandOutcomeResult(
-                    ConversationCommandOutcome.Conflict, null,
-                    "This container is already pinned to a different Project or goal.");
+                ? Done(ContainerAccepted())
+                : CommandOutcome(ConversationCommandOutcome.Conflict, "This container is already pinned to a different Project or goal.");
         }
 
-        // Any OTHER already-initialised conversation — a Janus run, a control conversation — is a
-        // conflict rather than being converted. Nothing repoints an existing conversation.
-        if (!string.IsNullOrEmpty(checkpoint.State.MissionRef) || checkpoint.State.ProjectId is not null)
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.Conflict, null,
-                "This conversation is already pinned to a different purpose.");
-
-        checkpoint.State.TenantId = Address.TenantId;
-        checkpoint.State.ConversationId = Address.ConversationId;
-        checkpoint.State.Purpose = ConversationPurpose.ProjectMission;
-        checkpoint.State.ProjectId = input.ProjectId;
-        checkpoint.State.ProjectGoal = input.ProjectGoal;
-        checkpoint.State.UpdatedAtUtc = DateTimeOffset.UtcNow;
-        await checkpoint.WriteStateAsync();
+        // Any OTHER already-initialised conversation is a conflict rather than being converted.
+        if (!string.IsNullOrEmpty(State.MissionRef) || State.ProjectId is not null)
+            return CommandOutcome(ConversationCommandOutcome.Conflict, "This conversation is already pinned to a different purpose.");
 
         // No event, nothing to dispatch, no run to begin — a newly created container is empty.
-        return ContainerAccepted();
+        var created = new ProjectMissionContainerCreated(Address.TenantId, Address.ConversationId, input.ProjectId, input.ProjectGoal);
+        return new(ContainerAccepted(), new ConversationTransition([], [created], DateTimeOffset.UtcNow));
 
-        ConversationCommandOutcomeResult ContainerAccepted() =>
-            new(ConversationCommandOutcome.Accepted,
-                new ConversationCommandAcceptance(
-                    Address.ConversationId, null, checkpoint.State.LastSequence, checkpoint.State.Status),
-                null);
+        ConversationCommandOutcomeResult ContainerAccepted() => new(ConversationCommandOutcome.Accepted,
+            new ConversationCommandAcceptance(Address.ConversationId, null, State.LastSequence, State.Status), null);
     }
 
-    public async Task<ConversationCommandOutcomeResult> AcceptProjectMissionRunAsync(ConversationProjectMissionRunInput input)
-    {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
-        await RepairPendingRunStartIfAnyAsync(ct);
+    public Task<ConversationCommandOutcomeResult> AcceptProjectMissionRunAsync(ConversationProjectMissionRunInput input) =>
+        CommitTransitionAsync(() => DecideProjectMissionRunAsync(input));
 
-        // Message-shape validation comes first, before state and duplicate checks:
-        // these are properties of the message, and a malformed one must never reach the
+    private async Task<Decision<ConversationCommandOutcomeResult>> DecideProjectMissionRunAsync(ConversationProjectMissionRunInput input)
+    {
+        // Message-shape validation comes first: a malformed message must never reach the
         // idempotency lookup under Guid.Empty where unrelated bad commands would collide.
         if (input.CommandId == Guid.Empty || string.IsNullOrWhiteSpace(input.Mission) || string.IsNullOrWhiteSpace(input.Input))
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.Invalid, null,
+            return CommandOutcome(ConversationCommandOutcome.Invalid,
                 "A Project Mission run requires a command id, a mission, and non-blank input.");
 
         var launch = string.IsNullOrWhiteSpace(input.LaunchJson) ? null : JsonSerializer.Deserialize(
             input.LaunchJson, ConversationContractsJsonContext.Default.DurableMissionLaunch);
         string? packageReason = null;
         if (launch is null && !ProjectMissionNames.IsKnown(input.Mission))
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Invalid, null,
-                "The Project Mission is not supported.");
+            return CommandOutcome(ConversationCommandOutcome.Invalid, "The Project Mission is not supported.");
         if (launch is not null && (!string.Equals(input.Mission, "Durable", StringComparison.Ordinal) ||
             !DurableMissionPackageAdmission.TryValidate(launch, out packageReason)))
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Invalid, null,
-                packageReason ?? "The immutable durable package is invalid.");
+            return CommandOutcome(ConversationCommandOutcome.Invalid, packageReason ?? "The immutable durable package is invalid.");
 
-        if (checkpoint.State.Purpose != ConversationPurpose.ProjectMission)
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.Conflict, null, "This conversation is not a Project Mission container.");
+        if (State.Purpose != ConversationPurpose.ProjectMission)
+            return CommandOutcome(ConversationCommandOutcome.Conflict, "This conversation is not a Project Mission container.");
 
-        // The command is built BEFORE the duplicate lookup so a retry can be compared against what
-        // this call would have produced — mission and input included, which is what makes "same
-        // command id, changed mission" a conflict rather than a silently accepted second run.
-        // ProjectGoal comes from the container's pinned checkpoint state and from nowhere else —
-        // StartProjectMissionRunRequest has no such member, so no caller can supply or replace it.
-        // It is set for BOTH missions rather than only the one that reads it: every child command
-        // of a Project is then identically shaped, which is the property this task exists to
-        // establish. Janus simply ignores a value it has no parameter for.
+        // Built BEFORE the duplicate lookup so a retry is compared against what this call would have
+        // produced. ProjectGoal comes only from the container's pinned state; capabilities are ZERO,
+        // always — opening or invoking a Project grants no local tool authority (43.21).
         var command = new ConversationCommand(
             input.CommandId, Address.ConversationId,
             ConversationDeterministicIds.ProjectMissionRun(input.CommandId),
             ConversationCommandKind.StartMission,
-            // ZERO capabilities, always. Opening or invoking a Project grants no local tool
-            // authority (43.21), so this is an empty literal rather than a value read from
-            // anywhere: there is no member on the input, and no checkpoint state, that could make
-            // it non-empty. A direct Host caller therefore has nothing to smuggle a tool
-            // declaration through.
-            input.Mission, input.Input, [], null, checkpoint.State.ProjectGoal, launch);
+            input.Mission, input.Input, [], null, State.ProjectGoal, launch);
 
-        var existing = await eventStore.FindByEventIdAsync(Address, input.CommandId, ct);
+        var existing = await eventStore.FindByEventIdAsync(Address, input.CommandId, CancellationToken.None);
         if (existing is not null)
-            return ResolveDuplicateStart(existing, command);
+            return Done(ResolveDuplicateStart(existing, command));
 
-        // One active run per Project (43.21 MVP). Reported as its own outcome rather than a
-        // generic conflict: it is an ordinary product state a surface explains, not a malformed
-        // request, and it appends nothing.
-        if (checkpoint.State.ActiveRunId is not null)
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.RunAlreadyActive, null,
-                $"This Project already has an active mission run '{checkpoint.State.ActiveRunId}'.");
+        // One active run per Project (43.21 MVP): an ordinary product state, not a malformed request.
+        if (State.ActiveRunId is not null)
+            return CommandOutcome(ConversationCommandOutcome.RunAlreadyActive,
+                $"This Project already has an active mission run '{State.ActiveRunId}'.");
 
-        // Deliberately no MissionRef or PinnedCapabilitiesJson write: the container pins neither,
-        // and a run's mission lives in its own command. That is the whole reason a Project can
-        // alternate between Janus and Naive without a second container.
-        return await BeginRunAsync(command, ct);
+        return PlanRunStart(command);
     }
 
     // -- Phase 45.2 Mission Conversation / hidden Evaluation acceptance --
 
-    public async Task<ConversationCommandOutcomeResult> AcceptMissionConversationCreateAsync(MissionConversationCreateInput input)
+    public Task<ConversationCommandOutcomeResult> AcceptMissionConversationCreateAsync(MissionConversationCreateInput input) =>
+        CommitTransitionAsync(() => Task.FromResult(DecideMissionConversationCreate(input)));
+
+    private Decision<ConversationCommandOutcomeResult> DecideMissionConversationCreate(MissionConversationCreateInput input)
     {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
         var launch = JsonSerializer.Deserialize(input.LaunchJson, ConversationContractsJsonContext.Default.DurableMissionLaunch);
         string? reason = null;
         if (input.CommandId == Guid.Empty || input.ProjectId == Guid.Empty || !DurableMissionPackageAdmission.TryValidate(launch, out reason))
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Invalid, null, reason ?? "A Mission Conversation requires a valid immutable launch.");
-        if (checkpoint.State.Purpose == ConversationPurpose.MissionConversation)
+            return CommandOutcome(ConversationCommandOutcome.Invalid, reason ?? "A Mission Conversation requires a valid immutable launch.");
+        if (State.Purpose == ConversationPurpose.MissionConversation)
         {
-            var pinned = DeserializeMissionHands(checkpoint.State.MissionConversationLaunchJson,
+            var pinned = DeserializeMissionHands(State.MissionConversationLaunchJson,
                 ConversationContractsJsonContext.Default.DurableMissionLaunch);
-            return checkpoint.State.ProjectId == input.ProjectId && pinned is not null && DurableMissionLaunchComparison.SameLaunch(pinned, launch!)
-                ? new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
-                    new ConversationCommandAcceptance(Address.ConversationId, null, checkpoint.State.LastSequence, checkpoint.State.Status), null)
-                : new ConversationCommandOutcomeResult(ConversationCommandOutcome.Conflict, null, "This Mission Conversation is already pinned differently.");
+            return State.ProjectId == input.ProjectId && pinned is not null && DurableMissionLaunchComparison.SameLaunch(pinned, launch!)
+                ? Done(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
+                    new ConversationCommandAcceptance(Address.ConversationId, null, State.LastSequence, State.Status), null))
+                : CommandOutcome(ConversationCommandOutcome.Conflict, "This Mission Conversation is already pinned differently.");
         }
         if (Exists)
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Conflict, null, "This conversation is already pinned to another purpose.");
-        checkpoint.State.TenantId = Address.TenantId;
-        checkpoint.State.ConversationId = Address.ConversationId;
-        checkpoint.State.Purpose = ConversationPurpose.MissionConversation;
-        checkpoint.State.ProjectId = input.ProjectId;
-        checkpoint.State.MissionConversationLaunchJson = JsonSerializer.Serialize(launch, ConversationContractsJsonContext.Default.DurableMissionLaunch);
-        checkpoint.State.UpdatedAtUtc = DateTimeOffset.UtcNow;
-        await checkpoint.WriteStateAsync();
-        return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
-            new ConversationCommandAcceptance(Address.ConversationId, null, 0, checkpoint.State.Status), null);
+            return CommandOutcome(ConversationCommandOutcome.Conflict, "This conversation is already pinned to another purpose.");
+
+        var created = new MissionConversationCreated(Address.TenantId, Address.ConversationId, input.ProjectId,
+            JsonSerializer.Serialize(launch, ConversationContractsJsonContext.Default.DurableMissionLaunch));
+        return new(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
+                new ConversationCommandAcceptance(Address.ConversationId, null, 0, State.Status), null),
+            new ConversationTransition([], [created], DateTimeOffset.UtcNow));
     }
 
-    public async Task<ConversationCommandOutcomeResult> AcceptMissionConversationTurnAsync(MissionConversationTurnInput input)
+    public Task<ConversationCommandOutcomeResult> AcceptMissionConversationTurnAsync(MissionConversationTurnInput input) =>
+        CommitTransitionAsync(() => DecideMissionConversationTurnAsync(input));
+
+    private async Task<Decision<ConversationCommandOutcomeResult>> DecideMissionConversationTurnAsync(MissionConversationTurnInput input)
     {
         var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
-        await RepairPendingRunStartIfAnyAsync(ct);
-        if (checkpoint.State.Purpose != ConversationPurpose.MissionConversation || checkpoint.State.ProjectId is null)
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Conflict, null, "This conversation is not a Mission Conversation.");
+        if (State.Purpose != ConversationPurpose.MissionConversation || State.ProjectId is null)
+            return CommandOutcome(ConversationCommandOutcome.Conflict, "This conversation is not a Mission Conversation.");
         if (input.CommandId == Guid.Empty || (!input.Retry && string.IsNullOrWhiteSpace(input.Text)))
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Invalid, null, "A turn requires a command id and text.");
-        var launch = DeserializeMissionHands(checkpoint.State.MissionConversationLaunchJson,
+            return CommandOutcome(ConversationCommandOutcome.Invalid, "A turn requires a command id and text.");
+        var launch = DeserializeMissionHands(State.MissionConversationLaunchJson,
             ConversationContractsJsonContext.Default.DurableMissionLaunch);
         string? reason = null;
         if (!DurableMissionPackageAdmission.TryValidate(launch, out reason))
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Conflict, null, reason ?? "The pinned launch is invalid.");
+            return CommandOutcome(ConversationCommandOutcome.Conflict, reason ?? "The pinned launch is invalid.");
         var turnId = input.Retry ? input.TurnId : ConversationDeterministicIds.MissionTurn(input.CommandId);
         if (turnId is null || turnId == Guid.Empty)
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Invalid, null, "A retry requires its original turn id.");
+            return CommandOutcome(ConversationCommandOutcome.Invalid, "A retry requires its original turn id.");
         var original = input.Retry ? await FindMissionTurnAsync(turnId.Value, ct) : null;
         if (input.Retry && original is null)
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.NotFound, null, "The turn was not found.");
+            return CommandOutcome(ConversationCommandOutcome.NotFound, "The turn was not found.");
         var existing = await eventStore.FindByEventIdAsync(Address, input.CommandId, ct);
         if (existing is not null)
         {
             var accepted = existing.AcceptedCommandJson is null ? null : JsonSerializer.Deserialize(existing.AcceptedCommandJson, ConversationContractsJsonContext.Default.ConversationCommand);
             return accepted is not null && accepted.TurnId == turnId
-                ? new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
-                    new ConversationCommandAcceptance(Address.ConversationId, accepted.RunId, existing.Event.Sequence + 1, ConversationRunStatus.Queued, accepted.TurnId), null)
-                : new ConversationCommandOutcomeResult(ConversationCommandOutcome.Conflict, null, "The command id was already used differently.");
+                ? Done(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
+                    new ConversationCommandAcceptance(Address.ConversationId, accepted.RunId, existing.Event.Sequence + 1, ConversationRunStatus.Queued, accepted.TurnId), null))
+                : CommandOutcome(ConversationCommandOutcome.Conflict, "The command id was already used differently.");
         }
-        if (checkpoint.State.ActiveRunId is not null)
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.RunAlreadyActive, null, "This Mission Conversation already has an active turn.");
-        var text = input.Text;
-        if (input.Retry)
-        {
-            text = original!.Goal;
-        }
+        if (State.ActiveRunId is not null)
+            return CommandOutcome(ConversationCommandOutcome.RunAlreadyActive, "This Mission Conversation already has an active turn.");
+        var text = input.Retry ? original!.Goal : input.Text;
         var command = new ConversationCommand(input.CommandId, Address.ConversationId,
             ConversationDeterministicIds.MissionTurnAttempt(input.CommandId), ConversationCommandKind.StartMission,
             "Durable", text!, [], null, Launch: launch, TurnId: turnId);
         command = command with { MissionInput = await ComposeMissionInputAsync(command, turnId.Value, ct) };
-        return await BeginRunAsync(command, ct);
+        return PlanRunStart(command);
     }
 
-    public async Task<ConversationCommandOutcomeResult> AcceptEvaluationCreateAsync(EvaluationCreateInput input)
+    public Task<ConversationCommandOutcomeResult> AcceptEvaluationCreateAsync(EvaluationCreateInput input)
     {
         var request = JsonSerializer.Deserialize(input.RequestJson, ConversationContractsJsonContext.Default.StartEvaluationRequest);
         if (request is null || request.EvaluationResultId == Guid.Empty || request.ProjectId == Guid.Empty || request.MissionId == Guid.Empty ||
             request.MissionVersionId == Guid.Empty || request.EvaluationCaseId == Guid.Empty || request.CandidateRevision <= 0 || string.IsNullOrWhiteSpace(request.Input) ||
             request.Launch.MissionVersionId != request.MissionVersionId || !string.Equals(request.Launch.DefinitionHash, request.DefinitionHash, StringComparison.Ordinal))
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Invalid, null, "The evaluation request is invalid.");
+            return Task.FromResult(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Invalid, null, "The evaluation request is invalid."));
         if (!DurableMissionPackageAdmission.TryValidate(request.Launch, out var reason))
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Invalid, null, reason ?? "The evaluation launch is invalid.");
-        if (checkpoint.State.Purpose == ConversationPurpose.Evaluation)
-            return checkpoint.State.EvaluationResultId == request.EvaluationResultId
-                ? new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
-                    new ConversationCommandAcceptance(Address.ConversationId, checkpoint.State.ActiveRunId, checkpoint.State.LastSequence, checkpoint.State.Status), null)
-                : new ConversationCommandOutcomeResult(ConversationCommandOutcome.Conflict, null, "This evaluation is already pinned differently.");
-        if (Exists) return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Conflict, null, "This conversation is already pinned to another purpose.");
-        checkpoint.State.TenantId = Address.TenantId;
-        checkpoint.State.ConversationId = Address.ConversationId;
-        checkpoint.State.Purpose = ConversationPurpose.Evaluation;
-        checkpoint.State.ProjectId = request.ProjectId;
-        checkpoint.State.EvaluationResultId = request.EvaluationResultId;
-        checkpoint.State.EvaluationCaseId = request.EvaluationCaseId;
-        checkpoint.State.EvaluationTurnId = ConversationDeterministicIds.EvaluationTurn(request.EvaluationResultId);
-        checkpoint.State.EvaluationTurnAttemptId = ConversationDeterministicIds.MissionTurnAttempt(request.EvaluationResultId);
-        checkpoint.State.EvaluationDeclaredProfile = request.Launch.Profile;
+            return Task.FromResult(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Invalid, null, reason ?? "The evaluation launch is invalid."));
+        return CommitTransitionAsync(() => Task.FromResult(DecideEvaluationCreate(request)));
+    }
+
+    private Decision<ConversationCommandOutcomeResult> DecideEvaluationCreate(StartEvaluationRequest request)
+    {
+        if (State.Purpose == ConversationPurpose.Evaluation)
+            return State.EvaluationResultId == request.EvaluationResultId
+                ? Done(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
+                    new ConversationCommandAcceptance(Address.ConversationId, State.ActiveRunId, State.LastSequence, State.Status), null))
+                : CommandOutcome(ConversationCommandOutcome.Conflict, "This evaluation is already pinned differently.");
+        if (Exists)
+            return CommandOutcome(ConversationCommandOutcome.Conflict, "This conversation is already pinned to another purpose.");
+
+        var turnId = ConversationDeterministicIds.EvaluationTurn(request.EvaluationResultId);
+        var attemptId = ConversationDeterministicIds.MissionTurnAttempt(request.EvaluationResultId);
         // Candidate profile is provenance only. Text-only evaluations always execute through the
         // already accepted generic Worker path with NoHands and no Bob attachment.
         var executionLaunch = request.Launch with { Profile = MissionHandsProfile.NoHands };
-        checkpoint.State.MissionConversationLaunchJson = JsonSerializer.Serialize(executionLaunch, ConversationContractsJsonContext.Default.DurableMissionLaunch);
-        await checkpoint.WriteStateAsync();
-        var command = new ConversationCommand(request.EvaluationResultId, Address.ConversationId, checkpoint.State.EvaluationTurnAttemptId,
-            ConversationCommandKind.StartMission, "Durable", request.Input, [], null, Launch: executionLaunch, TurnId: checkpoint.State.EvaluationTurnId);
-        return await BeginRunAsync(command, CancellationToken.None);
+        var created = new EvaluationCreated(Address.TenantId, Address.ConversationId, request.ProjectId,
+            request.EvaluationResultId, request.EvaluationCaseId, turnId, attemptId, request.Launch.Profile,
+            JsonSerializer.Serialize(executionLaunch, ConversationContractsJsonContext.Default.DurableMissionLaunch));
+        var command = new ConversationCommand(request.EvaluationResultId, Address.ConversationId, attemptId,
+            ConversationCommandKind.StartMission, "Durable", request.Input, [], null, Launch: executionLaunch, TurnId: turnId);
+        return PlanRunStart(command, created);
     }
 
-    public async Task<ConversationCommandOutcomeResult> CancelMissionConversationTurnAsync(MissionConversationCancelInput input)
+    public Task<ConversationCommandOutcomeResult> CancelMissionConversationTurnAsync(MissionConversationCancelInput input) =>
+        CommitTransitionAsync(() => DecideCancelMissionConversationTurnAsync(input));
+
+    private async Task<Decision<ConversationCommandOutcomeResult>> DecideCancelMissionConversationTurnAsync(MissionConversationCancelInput input)
     {
         var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
-        if (checkpoint.State.Purpose != ConversationPurpose.MissionConversation || input.CommandId == Guid.Empty || input.TurnId == Guid.Empty || input.TurnAttemptId == Guid.Empty)
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Invalid, null, "The cancellation request is invalid.");
+        if (State.Purpose != ConversationPurpose.MissionConversation || input.CommandId == Guid.Empty || input.TurnId == Guid.Empty || input.TurnAttemptId == Guid.Empty)
+            return CommandOutcome(ConversationCommandOutcome.Invalid, "The cancellation request is invalid.");
         var existing = await eventStore.FindByEventIdAsync(Address, input.CommandId, ct);
         if (existing is not null)
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
-                new ConversationCommandAcceptance(Address.ConversationId, input.TurnAttemptId, existing.Event.Sequence, existing.Event.RunStatus ?? checkpoint.State.Status), null);
-        if (checkpoint.State.ActiveRunId != input.TurnAttemptId)
+            return Done(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
+                new ConversationCommandAcceptance(Address.ConversationId, input.TurnAttemptId, existing.Event.Sequence, existing.Event.RunStatus ?? State.Status), null));
+        if (State.ActiveRunId != input.TurnAttemptId)
         {
             var terminal = await ReadTerminalMissionTurnAsync(input.TurnId, input.TurnAttemptId, ct);
             return terminal is null
-                ? new ConversationCommandOutcomeResult(ConversationCommandOutcome.Conflict, null, "The cancellation does not match an active or terminal turn.")
-                : new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
-                    new ConversationCommandAcceptance(Address.ConversationId, input.TurnAttemptId, terminal.Sequence, terminal.RunStatus!.Value, input.TurnId), null);
+                ? CommandOutcome(ConversationCommandOutcome.Conflict, "The cancellation does not match an active or terminal turn.")
+                : Done(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
+                    new ConversationCommandAcceptance(Address.ConversationId, input.TurnAttemptId, terminal.Sequence, terminal.RunStatus!.Value, input.TurnId), null));
         }
-        var start = checkpoint.State.ActiveStartCommandJson is null ? null : JsonSerializer.Deserialize(checkpoint.State.ActiveStartCommandJson, ConversationContractsJsonContext.Default.ConversationCommand);
+        var start = State.ActiveStartCommandJson is null ? null : JsonSerializer.Deserialize(State.ActiveStartCommandJson, ConversationContractsJsonContext.Default.ConversationCommand);
         if (start?.TurnId != input.TurnId)
-            return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Conflict, null, "The cancellation does not match the active turn.");
-        var cancelled = new ConversationEvent(input.CommandId, 1, Address.ConversationId, input.TurnAttemptId, checkpoint.State.LastSequence + 1,
+            return CommandOutcome(ConversationCommandOutcome.Conflict, "The cancellation does not match the active turn.");
+        var cancelled = new ConversationEvent(input.CommandId, 1, Address.ConversationId, input.TurnAttemptId, State.LastSequence + 1,
             ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, "Cancelled by operator.", null, null, null, null,
             ConversationRunStatus.Interrupted, DateTimeOffset.UtcNow);
-        var stored = await PlanAppendAdvanceAsync(cancelled, null, notifyMissionRun: true, dispatchCommand: null, ct);
-        return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
-            new ConversationCommandAcceptance(Address.ConversationId, input.TurnAttemptId, stored.Sequence, ConversationRunStatus.Interrupted, input.TurnId), null);
+        return new(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
+                new ConversationCommandAcceptance(Address.ConversationId, input.TurnAttemptId, cancelled.Sequence, ConversationRunStatus.Interrupted, input.TurnId), null),
+            EventTransition(cancelled));
     }
 
     public async Task<ConversationCommandOutcomeResult> AcceptToolResultAsync(ConversationToolResultInput input)
     {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
-
         // Resolved BEFORE checking current run state — an exact replay of an already-accepted tool
-        // result must return its original acceptance even after the run has since gone terminal and
-        // ExpectedToolRequestId/ActiveRunId no longer reflect it.
-        if (checkpoint.State.Purpose == ConversationPurpose.ProjectControl)
+        // result must return its original acceptance even after the run has since gone terminal.
+        if (State.Purpose == ConversationPurpose.ProjectControl)
             return new ConversationCommandOutcomeResult(
                 ConversationCommandOutcome.Conflict, null, "This legacy Project Control conversation is read-only.");
 
-        var existing = await eventStore.FindByEventIdAsync(Address, input.CommandId, ct);
+        var existing = await eventStore.FindByEventIdAsync(Address, input.CommandId, CancellationToken.None);
         if (existing is not null)
             return ResolveDuplicateToolResult(existing, input);
 
-        if (checkpoint.State.ActiveRunId is not { } activeRunId)
+        if (State.ActiveRunId is not { } activeRunId)
             return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Conflict, null, "No active run.");
 
-        if (checkpoint.State.ExpectedToolRequestId is not { } expected || expected != input.ToolRequestId)
+        if (State.ExpectedToolRequestId is not { } expected || expected != input.ToolRequestId)
             return new ConversationCommandOutcomeResult(
                 ConversationCommandOutcome.Conflict, null, "Tool result does not match the expected outstanding tool request.");
 
@@ -478,17 +391,15 @@ public sealed class ConversationGrain(
             input.CommandId, Address.ConversationId, activeRunId, ConversationEventKind.ToolResult, ConversationParticipant.Implementer,
             null, null, null, null, null,
             new ConversationToolResult(input.ToolRequestId, input.Content, input.IsError), null, null, DateTimeOffset.UtcNow);
-        var progressJson = JsonSerializer.Serialize(progress, ConversationContractsJsonContext.Default.ConversationProgress);
-        var progressByteCount = Encoding.UTF8.GetByteCount(progressJson);
-        if (progressByteCount > ConversationJsonLimits.MaxInlineEventJsonBytes)
+        if (!FitsInline(ProgressEvent(progress, State.LastSequence + 1), out var eventByteCount))
             return new ConversationCommandOutcomeResult(
                 ConversationCommandOutcome.Invalid, null,
-                $"Tool result content ({progressByteCount} bytes) exceeds the " +
+                $"Tool result content ({eventByteCount} bytes as an event) exceeds the " +
                 $"{ConversationJsonLimits.MaxInlineEventJsonBytes}-byte limit.");
+        var progressJson = JsonSerializer.Serialize(progress, ConversationContractsJsonContext.Default.ConversationProgress);
 
-        // Reuses RecordProgressAsync's existing expected-request/deterministic-continuation
-        // semantics rather than forking them; its own duplicate check is a harmless no-op re-read
-        // here, since the lookup above already proved input.CommandId is not yet recorded.
+        // Reuses RecordProgressAsync's expected-request/deterministic-continuation semantics rather
+        // than forking them.
         var progressAcceptance = await RecordProgressAsync(new ConversationProgressInput(progressJson));
 
         return progressAcceptance.Outcome switch
@@ -505,149 +416,142 @@ public sealed class ConversationGrain(
         };
     }
 
-    // Generic mission hands is deliberately part of this grain: ConversationGrain remains the
-    // sole canonical event/sequence owner. Task C supplies requests from the generic Worker; it
-    // cannot create a second durable ledger or bypass these exact correlation checks.
-    public async Task<MissionHandsGrainResult> AttachMissionHandsAsync(MissionHandsJsonInput input)
+    // -- Generic mission hands --
+    // Deliberately part of this grain: ConversationGrain remains the sole canonical event/sequence
+    // owner. The generic runner supplies requests; it cannot create a second durable ledger or
+    // bypass these exact correlation checks.
+
+    public Task<MissionHandsGrainResult> AttachMissionHandsAsync(MissionHandsJsonInput input) =>
+        CommitTransitionAsync(() => Task.FromResult(DecideAttachMissionHands(input)));
+
+    private Decision<MissionHandsGrainResult> DecideAttachMissionHands(MissionHandsJsonInput input)
     {
-        await RepairPendingTransitionIfAnyAsync(CancellationToken.None);
         var attachment = JsonSerializer.Deserialize(input.Json, ConversationContractsJsonContext.Default.AttachMissionHandsRequest);
         if (!Exists || attachment is null || attachment.ConversationId != Address.ConversationId || attachment.AttachmentId == Guid.Empty ||
             attachment.ApplicationSessionId == Guid.Empty || !ValidMissionHandsLaunch(attachment.Launch))
-            return MissionHandsReject("Invalid mission hands attachment.");
-        var pinned = DeserializeMissionHands(checkpoint.State.MissionHandsLaunchJson,
+            return Done(MissionHandsReject("Invalid mission hands attachment."));
+        var pinned = DeserializeMissionHands(State.MissionHandsLaunchJson,
             ConversationContractsJsonContext.Default.DurableMissionLaunch);
         if (pinned is not null && !DurableMissionLaunchComparison.SameLaunch(pinned, attachment.Launch))
-            return MissionHandsReject("The attachment launch does not match the pinned approved launch.");
+            return Done(MissionHandsReject("The attachment launch does not match the pinned approved launch."));
 
-        checkpoint.State.MissionHandsLaunchJson ??= JsonSerializer.Serialize(
-            attachment.Launch, ConversationContractsJsonContext.Default.DurableMissionLaunch);
-        var priorAttachment = DeserializeMissionHands(checkpoint.State.MissionHandsAttachmentJson,
+        var priorAttachment = DeserializeMissionHands(State.MissionHandsAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        var freshAttachment = new MissionHandsAttachment(
-            attachment.ConversationId, attachment.AttachmentId, attachment.ApplicationSessionId, attachment.Launch, DateTimeOffset.UtcNow);
-        if (priorAttachment is null || priorAttachment.AttachmentId == attachment.AttachmentId)
+        var now = DateTimeOffset.UtcNow;
+        var freshJson = JsonSerializer.Serialize(new MissionHandsAttachment(
+            attachment.ConversationId, attachment.AttachmentId, attachment.ApplicationSessionId, attachment.Launch, now),
+            ConversationContractsJsonContext.Default.MissionHandsAttachment);
+
+        // While the old Bob may still hold a real side effect, a different fresh attachment waits as
+        // pending: it has no work until old Bob drains and the old attachment durably detaches.
+        var asPending = priorAttachment is not null && priorAttachment.AttachmentId != attachment.AttachmentId &&
+            State.MissionHandsInFlight;
+        if (asPending)
         {
-            checkpoint.State.MissionHandsAttachmentJson = JsonSerializer.Serialize(freshAttachment,
+            var pendingAttachment = DeserializeMissionHands(State.MissionHandsPendingAttachmentJson,
                 ConversationContractsJsonContext.Default.MissionHandsAttachment);
+            if (pendingAttachment is not null && pendingAttachment.AttachmentId != attachment.AttachmentId)
+                return Done(MissionHandsReject("A mission hands attachment handoff is already pending."));
         }
-        else if (checkpoint.State.MissionHandsInFlight)
-        {
-            // The old Bob may still hold a real side effect. Preserve its active attachment and
-            // retain the claim; this fresh registration has no work until old Bob drains and the
-            // old attachment durably detaches.
-            var pendingAttachment = DeserializeMissionHands(checkpoint.State.MissionHandsPendingAttachmentJson,
-                ConversationContractsJsonContext.Default.MissionHandsAttachment);
-            if (pendingAttachment is not null && pendingAttachment.AttachmentId != freshAttachment.AttachmentId)
-                return MissionHandsReject("A mission hands attachment handoff is already pending.");
-            checkpoint.State.MissionHandsPendingAttachmentJson = JsonSerializer.Serialize(freshAttachment,
-                ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        }
-        else
-        {
-            checkpoint.State.MissionHandsAttachmentJson = JsonSerializer.Serialize(freshAttachment,
-                ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        }
-        checkpoint.State.UpdatedAtUtc = DateTimeOffset.UtcNow;
-        await checkpoint.WriteStateAsync();
-        return MissionHandsAccept(checkpoint.State.MissionHandsInFlight ? MissionHandsStatus.InFlight : MissionHandsStatus.Attached,
-            checkpoint.State.LastSequence);
+
+        var pinLaunch = State.MissionHandsLaunchJson is null
+            ? JsonSerializer.Serialize(attachment.Launch, ConversationContractsJsonContext.Default.DurableMissionLaunch)
+            : null;
+        return new(MissionHandsAccept(State.MissionHandsInFlight ? MissionHandsStatus.InFlight : MissionHandsStatus.Attached, State.LastSequence),
+            new ConversationTransition([], [new HandsAttached(pinLaunch, freshJson, asPending)], now));
     }
 
-    public async Task<MissionHandsGrainResult> DetachMissionHandsAsync(MissionHandsJsonInput input)
+    public Task<MissionHandsGrainResult> DetachMissionHandsAsync(MissionHandsJsonInput input) =>
+        CommitTransitionAsync(() => Task.FromResult(DecideDetachMissionHands(input)));
+
+    private Decision<MissionHandsGrainResult> DecideDetachMissionHands(MissionHandsJsonInput input)
     {
-        await RepairPendingTransitionIfAnyAsync(CancellationToken.None);
         var request = JsonSerializer.Deserialize(input.Json, ConversationContractsJsonContext.Default.DetachMissionHandsRequest);
-        var attachment = DeserializeMissionHands(checkpoint.State.MissionHandsAttachmentJson,
+        var attachment = DeserializeMissionHands(State.MissionHandsAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
         if (request is null || request.ConversationId != Address.ConversationId || attachment?.AttachmentId != request.AttachmentId)
-            return MissionHandsReject("The mission hands attachment is stale or foreign.");
-        var pendingAttachment = DeserializeMissionHands(checkpoint.State.MissionHandsPendingAttachmentJson,
+            return Done(MissionHandsReject("The mission hands attachment is stale or foreign."));
+        var pendingAttachment = DeserializeMissionHands(State.MissionHandsPendingAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        checkpoint.State.MissionHandsAttachmentJson = pendingAttachment is null ? null : JsonSerializer.Serialize(
-            pendingAttachment, ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        checkpoint.State.MissionHandsPendingAttachmentJson = null;
+
         // A detach is the durable acknowledgement that Application has already cancelled/drained
         // this attachment's Bob. Only here may its claim be requeued for a pending fresh attach.
-        checkpoint.State.MissionHandsInFlight = false;
-        checkpoint.State.UpdatedAtUtc = DateTimeOffset.UtcNow;
-        await checkpoint.WriteStateAsync();
-        return MissionHandsAccept(checkpoint.State.MissionHandsRequestJson is null ? MissionHandsStatus.Completed :
-            pendingAttachment is null ? MissionHandsStatus.AwaitingHands : MissionHandsStatus.Attached,
-            checkpoint.State.LastSequence);
+        var promoted = pendingAttachment is null ? null : JsonSerializer.Serialize(
+            pendingAttachment, ConversationContractsJsonContext.Default.MissionHandsAttachment);
+        var status = State.MissionHandsRequestJson is null ? MissionHandsStatus.Completed :
+            pendingAttachment is null ? MissionHandsStatus.AwaitingHands : MissionHandsStatus.Attached;
+        return new(MissionHandsAccept(status, State.LastSequence),
+            new ConversationTransition([], [new HandsDetached(promoted)], DateTimeOffset.UtcNow));
     }
 
-    public async Task<MissionHandsGrainResult> RecordMissionHandsRequestAsync(MissionHandsRequestInput input)
+    public Task<MissionHandsGrainResult> RecordMissionHandsRequestAsync(MissionHandsRequestInput input) =>
+        CommitTransitionAsync(() => Task.FromResult(DecideMissionHandsRequest(input)));
+
+    private Decision<MissionHandsGrainResult> DecideMissionHandsRequest(MissionHandsRequestInput input)
     {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
         var request = JsonSerializer.Deserialize(input.RequestJson, ConversationContractsJsonContext.Default.MissionToolRequest);
         if (!Exists || request is null || request.ConversationId != Address.ConversationId || request.ToolRequestId == Guid.Empty ||
             request.TurnAttemptId == Guid.Empty || string.IsNullOrWhiteSpace(request.ToolName) ||
-            string.IsNullOrWhiteSpace(input.OpaqueContinuation) || checkpoint.State.MissionHandsLaunchJson is null)
-            return MissionHandsReject("Invalid mission hands request.");
-        var outstanding = DeserializeMissionHands(checkpoint.State.MissionHandsRequestJson,
+            string.IsNullOrWhiteSpace(input.OpaqueContinuation) || State.MissionHandsLaunchJson is null)
+            return Done(MissionHandsReject("Invalid mission hands request."));
+        var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
             ConversationContractsJsonContext.Default.MissionToolRequest);
         if (outstanding is not null)
-            return outstanding.ToolRequestId == request.ToolRequestId
-                ? MissionHandsAccept(checkpoint.State.MissionHandsAttachmentJson is null ? MissionHandsStatus.AwaitingHands : MissionHandsStatus.Attached,
-                    checkpoint.State.LastSequence)
-                : MissionHandsReject("A mission attempt already has an outstanding hands request.");
-        if (checkpoint.State.MissionHandsCompletedToolRequestId == request.ToolRequestId)
-            return MissionHandsReject("The mission hands request is late.");
+            return Done(outstanding.ToolRequestId == request.ToolRequestId
+                ? MissionHandsAccept(State.MissionHandsAttachmentJson is null ? MissionHandsStatus.AwaitingHands : MissionHandsStatus.Attached,
+                    State.LastSequence)
+                : MissionHandsReject("A mission attempt already has an outstanding hands request."));
+        if (State.MissionHandsCompletedToolRequestId == request.ToolRequestId)
+            return Done(MissionHandsReject("The mission hands request is late."));
 
-        checkpoint.State.MissionHandsRequestJson = JsonSerializer.Serialize(request,
-            ConversationContractsJsonContext.Default.MissionToolRequest);
-        checkpoint.State.MissionHandsContinuation = input.OpaqueContinuation;
-        checkpoint.State.MissionHandsCancelled = false;
-        checkpoint.State.MissionHandsInterrupted = false;
-        checkpoint.State.MissionHandsTerminalReason = null;
-        checkpoint.State.MissionHandsInFlight = false;
-        var requested = new ConversationEvent(request.ToolRequestId, 1, Address.ConversationId, checkpoint.State.ActiveRunId,
-            checkpoint.State.LastSequence + 1, ConversationEventKind.MissionHandsRequested, ConversationParticipant.Forge,
-            null, null, null, null, null, null, null, null, DateTimeOffset.UtcNow, MissionHandsRequest: request);
-        await PlanAppendAdvanceAsync(requested, null, notifyMissionRun: false, dispatchCommand: null, ct);
-        if (checkpoint.State.MissionHandsAttachmentJson is not null)
-            return MissionHandsAccept(MissionHandsStatus.Attached, checkpoint.State.LastSequence);
+        var now = DateTimeOffset.UtcNow;
+        var requested = new ConversationEvent(request.ToolRequestId, 1, Address.ConversationId, State.ActiveRunId,
+            State.LastSequence + 1, ConversationEventKind.MissionHandsRequested, ConversationParticipant.Forge,
+            null, null, null, null, null, null, null, null, now, MissionHandsRequest: request);
+        var fact = new HandsRequested(JsonSerializer.Serialize(request, ConversationContractsJsonContext.Default.MissionToolRequest),
+            input.OpaqueContinuation);
+        if (State.MissionHandsAttachmentJson is not null)
+            return new(MissionHandsAccept(MissionHandsStatus.Attached, requested.Sequence), EventTransition(requested, fact));
 
         var awaiting = new ConversationEvent(ConversationDeterministicIds.MissionHandsAwaiting(request.ToolRequestId), 1,
-            Address.ConversationId, checkpoint.State.ActiveRunId, checkpoint.State.LastSequence + 1,
+            Address.ConversationId, State.ActiveRunId, requested.Sequence + 1,
             ConversationEventKind.MissionHandsAwaiting, ConversationParticipant.Forge, null, null,
-            "Awaiting a live Application/Bob attachment.", null, null, null, null, null, DateTimeOffset.UtcNow);
-        await PlanAppendAdvanceAsync(awaiting, null, notifyMissionRun: false, dispatchCommand: null, ct);
-        return MissionHandsAccept(MissionHandsStatus.AwaitingHands, checkpoint.State.LastSequence);
+            "Awaiting a live Application/Bob attachment.", null, null, null, null, null, now);
+        return new(MissionHandsAccept(MissionHandsStatus.AwaitingHands, awaiting.Sequence),
+            new ConversationTransition([ToTransitionEvent(requested), ToTransitionEvent(awaiting)], [fact], now));
     }
 
-    public async Task<MissionHandsGrainResult> AcceptMissionHandsResultAsync(MissionHandsJsonInput input)
+    public Task<MissionHandsGrainResult> AcceptMissionHandsResultAsync(MissionHandsJsonInput input) =>
+        CommitTransitionAsync(() => DecideMissionHandsResultAsync(input));
+
+    private async Task<Decision<MissionHandsGrainResult>> DecideMissionHandsResultAsync(MissionHandsJsonInput input)
     {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
         var result = JsonSerializer.Deserialize(input.Json, ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest);
         if (!Exists || result is null || result.ConversationId != Address.ConversationId || result.AttachmentId == Guid.Empty ||
             result.TurnAttemptId == Guid.Empty || result.CommandId == Guid.Empty || result.ToolRequestId == Guid.Empty ||
             !Enum.IsDefined(result.Outcome))
-            return MissionHandsReject("Invalid mission hands result.");
+            return Done(MissionHandsReject("Invalid mission hands result."));
         var canonicalResult = JsonSerializer.Serialize(result,
             ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest);
-        if (checkpoint.State.MissionHandsCompletedCommandId == result.CommandId &&
-            checkpoint.State.MissionHandsCompletedToolRequestId == result.ToolRequestId)
-            return checkpoint.State.MissionHandsCompletedResultJson == canonicalResult
-                ? MissionHandsAccept(MissionHandsStatus.Completed, checkpoint.State.MissionHandsResultSequence)
-                : MissionHandsReject("A replayed mission hands result does not exactly match the accepted result.");
-        if (checkpoint.State.MissionHandsCompletedToolRequestId == result.ToolRequestId)
-            return MissionHandsReject("The mission hands result is late or uses a different command.");
-        var attachment = DeserializeMissionHands(checkpoint.State.MissionHandsAttachmentJson,
+        if (State.MissionHandsCompletedCommandId == result.CommandId &&
+            State.MissionHandsCompletedToolRequestId == result.ToolRequestId)
+            return Done(State.MissionHandsCompletedResultJson == canonicalResult
+                ? MissionHandsAccept(MissionHandsStatus.Completed, State.MissionHandsResultSequence)
+                : MissionHandsReject("A replayed mission hands result does not exactly match the accepted result."));
+        if (State.MissionHandsCompletedToolRequestId == result.ToolRequestId)
+            return Done(MissionHandsReject("The mission hands result is late or uses a different command."));
+        var attachment = DeserializeMissionHands(State.MissionHandsAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        var outstanding = DeserializeMissionHands(checkpoint.State.MissionHandsRequestJson,
+        var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
             ConversationContractsJsonContext.Default.MissionToolRequest);
         if (attachment?.AttachmentId != result.AttachmentId || outstanding is null ||
             outstanding.ToolRequestId != result.ToolRequestId || outstanding.TurnAttemptId != result.TurnAttemptId ||
-            !checkpoint.State.MissionHandsInFlight)
-            return MissionHandsReject("The mission hands result is wrong, late, or detached.");
-        if (string.IsNullOrWhiteSpace(checkpoint.State.MissionHandsContinuation))
-            return MissionHandsReject("The outstanding mission hands request has no saved continuation; retry the turn.");
+            !State.MissionHandsInFlight)
+            return Done(MissionHandsReject("The mission hands result is wrong, late, or detached."));
+        if (string.IsNullOrWhiteSpace(State.MissionHandsContinuation))
+            return Done(MissionHandsReject("The outstanding mission hands request has no saved continuation; retry the turn."));
 
-        var startCommand = JsonSerializer.Deserialize(checkpoint.State.ActiveStartCommandJson
+        var startCommand = JsonSerializer.Deserialize(State.ActiveStartCommandJson
                 ?? throw new InvalidOperationException("No active generic start command for a mission hands result."),
             ConversationContractsJsonContext.Default.ConversationCommand)
             ?? throw new InvalidOperationException("Active generic start command deserialized to null.");
@@ -657,323 +561,303 @@ public sealed class ConversationGrain(
             Kind = ConversationCommandKind.ContinueAfterTool,
             ToolResult = new ConversationToolResult(result.ToolRequestId, result.Content ?? result.Reason ?? string.Empty,
                 result.Outcome != MissionToolOutcome.Succeeded),
-            OpaqueContinuation = checkpoint.State.MissionHandsContinuation,
+            OpaqueContinuation = State.MissionHandsContinuation,
             ProviderToolCallId = outstanding.ProviderToolCallId,
             // The runner resumes from the continuation; turn memory is start-only (Phase 53.3).
             MissionInput = null,
         };
-        checkpoint.State.MissionHandsExpectedCommandId = continuation.CommandId;
-        var fact = new ConversationEvent(result.CommandId, 1, Address.ConversationId, checkpoint.State.ActiveRunId,
-            checkpoint.State.LastSequence + 1, ConversationEventKind.MissionHandsResult, ConversationParticipant.Forge,
+        var fact = new ConversationEvent(result.CommandId, 1, Address.ConversationId, State.ActiveRunId,
+            State.LastSequence + 1, ConversationEventKind.MissionHandsResult, ConversationParticipant.Forge,
             null, result.Content, result.Reason, null, null, null, null, null, DateTimeOffset.UtcNow,
             MissionHandsOutcome: result.Outcome);
-        await PlanAppendAdvanceAsync(fact, null, notifyMissionRun: false, dispatchCommand: continuation, ct);
-        checkpoint.State.MissionHandsRequestJson = null;
-        checkpoint.State.MissionHandsContinuation = null;
-        checkpoint.State.MissionHandsAwaitingToolConfirmation = false;
-        checkpoint.State.MissionHandsInFlight = false;
-        checkpoint.State.MissionHandsCompletedToolRequestId = result.ToolRequestId;
-        checkpoint.State.MissionHandsCompletedCommandId = result.CommandId;
-        checkpoint.State.MissionHandsResultSequence = checkpoint.State.LastSequence;
-        checkpoint.State.MissionHandsCompletedResultJson = canonicalResult;
-        await checkpoint.WriteStateAsync();
-        // Task C uses MissionHandsContinuation(toolRequestId) once, after this canonical fact;
-        // no second result can reach that later dispatch because this state is terminalized here.
-        return MissionHandsAccept(MissionHandsStatus.Completed, checkpoint.State.LastSequence);
+        // The result's command id is client-chosen and becomes an event id: a reuse of any recorded
+        // event id, or content past the inline bound, is a typed rejection, never a storage failure.
+        if (await eventStore.FindByEventIdAsync(Address, result.CommandId, CancellationToken.None) is not null)
+            return Done(MissionHandsReject("The mission hands result command id was already used."));
+        if (!FitsInline(fact, out _))
+            return Done(MissionHandsReject(
+                $"The mission hands result exceeds the {ConversationJsonLimits.MaxInlineEventJsonBytes}-byte inline limit."));
+        // The one deterministic continuation is owed in the same transition that terminalizes the
+        // request, so no second result can ever reach a later dispatch.
+        return new(MissionHandsAccept(MissionHandsStatus.Completed, fact.Sequence), EventTransition(fact,
+            new HandsResultAccepted(result.ToolRequestId, result.CommandId, canonicalResult, fact.Sequence, continuation.CommandId),
+            Owed(continuation)));
     }
 
     /// <summary>Returns the one Host-owned outstanding request only to its exact live
     /// Application attachment.  This is deliberately a grain query rather than an adapter
     /// reconstruction: a caller cannot manufacture a tool name, arguments, continuation, or
     /// correlation that Bob might execute.</summary>
-    public async Task<MissionHandsGrainResult> GetMissionHandsWorkAsync(MissionHandsJsonInput input)
+    public Task<MissionHandsGrainResult> GetMissionHandsWorkAsync(MissionHandsJsonInput input)
     {
-        await RepairPendingTransitionIfAnyAsync(CancellationToken.None);
         var query = JsonSerializer.Deserialize(input.Json, ConversationContractsJsonContext.Default.GetMissionHandsWorkRequest);
-        var attachment = DeserializeMissionHands(checkpoint.State.MissionHandsAttachmentJson,
+        var attachment = DeserializeMissionHands(State.MissionHandsAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        var pendingAttachment = DeserializeMissionHands(checkpoint.State.MissionHandsPendingAttachmentJson,
+        var pendingAttachment = DeserializeMissionHands(State.MissionHandsPendingAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        var outstanding = DeserializeMissionHands(checkpoint.State.MissionHandsRequestJson,
+        var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
             ConversationContractsJsonContext.Default.MissionToolRequest);
         if (!Exists || query is null || query.ConversationId != Address.ConversationId)
-            return MissionHandsWorkReject("The mission hands attachment is stale or foreign.");
-        if (checkpoint.State.MissionHandsInFlight && pendingAttachment?.AttachmentId == query.AttachmentId &&
+            return Task.FromResult(MissionHandsWorkReject("The mission hands attachment is stale or foreign."));
+        if (State.MissionHandsInFlight && pendingAttachment?.AttachmentId == query.AttachmentId &&
             pendingAttachment.ApplicationSessionId == query.ApplicationSessionId)
-            return MissionHandsWork(MissionHandsStatus.InFlight, pendingAttachment, null, checkpoint.State.LastSequence);
+            return Task.FromResult(MissionHandsWork(MissionHandsStatus.InFlight, pendingAttachment, null, State.LastSequence));
         if (attachment?.AttachmentId != query.AttachmentId || attachment.ApplicationSessionId != query.ApplicationSessionId)
-            return MissionHandsWorkReject("The mission hands attachment is stale or foreign.");
+            return Task.FromResult(MissionHandsWorkReject("The mission hands attachment is stale or foreign."));
 
-        var status = checkpoint.State.MissionHandsCancelled ? MissionHandsStatus.Cancelled :
-            checkpoint.State.MissionHandsInterrupted ? MissionHandsStatus.Interrupted :
+        var status = State.MissionHandsCancelled ? MissionHandsStatus.Cancelled :
+            State.MissionHandsInterrupted ? MissionHandsStatus.Interrupted :
             outstanding is null ? MissionHandsStatus.Completed :
-            checkpoint.State.MissionHandsInFlight ? MissionHandsStatus.InFlight :
-            checkpoint.State.MissionHandsAwaitingToolConfirmation ? MissionHandsStatus.AwaitingToolConfirmation : MissionHandsStatus.Attached;
-        return MissionHandsWork(status, attachment, outstanding, checkpoint.State.LastSequence, checkpoint.State.MissionHandsTerminalReason);
+            State.MissionHandsInFlight ? MissionHandsStatus.InFlight :
+            State.MissionHandsAwaitingToolConfirmation ? MissionHandsStatus.AwaitingToolConfirmation : MissionHandsStatus.Attached;
+        return Task.FromResult(MissionHandsWork(status, attachment, outstanding, State.LastSequence, State.MissionHandsTerminalReason));
     }
 
     /// <summary>Atomically transitions the exact Host-owned outstanding request to in-flight.
     /// Only the caller receiving its payload may admit Bob; concurrent callers receive no
     /// payload. A replacement attachment remains payload-free until Application has drained Bob
     /// and the active attachment has durably detached.</summary>
-    public async Task<MissionHandsGrainResult> ClaimMissionHandsWorkAsync(MissionHandsJsonInput input)
+    public Task<MissionHandsGrainResult> ClaimMissionHandsWorkAsync(MissionHandsJsonInput input) =>
+        CommitTransitionAsync(() => DecideClaimMissionHandsWorkAsync(input));
+
+    private async Task<Decision<MissionHandsGrainResult>> DecideClaimMissionHandsWorkAsync(MissionHandsJsonInput input)
     {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
         var query = JsonSerializer.Deserialize(input.Json, ConversationContractsJsonContext.Default.ClaimMissionHandsWorkRequest);
-        var attachment = DeserializeMissionHands(checkpoint.State.MissionHandsAttachmentJson,
+        var attachment = DeserializeMissionHands(State.MissionHandsAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        var pendingAttachment = DeserializeMissionHands(checkpoint.State.MissionHandsPendingAttachmentJson,
+        var pendingAttachment = DeserializeMissionHands(State.MissionHandsPendingAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        var outstanding = DeserializeMissionHands(checkpoint.State.MissionHandsRequestJson,
+        var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
             ConversationContractsJsonContext.Default.MissionToolRequest);
         if (!Exists || query is null || query.ConversationId != Address.ConversationId)
-            return MissionHandsWorkReject("There is no current mission hands request for this attachment.");
-        if (checkpoint.State.MissionHandsInFlight && pendingAttachment?.AttachmentId == query.AttachmentId &&
+            return Done(MissionHandsWorkReject("There is no current mission hands request for this attachment."));
+        if (State.MissionHandsInFlight && pendingAttachment?.AttachmentId == query.AttachmentId &&
             pendingAttachment.ApplicationSessionId == query.ApplicationSessionId)
-            return MissionHandsWork(MissionHandsStatus.InFlight, pendingAttachment, null, checkpoint.State.LastSequence);
+            return Done(MissionHandsWork(MissionHandsStatus.InFlight, pendingAttachment, null, State.LastSequence));
         if (attachment?.AttachmentId != query.AttachmentId || attachment.ApplicationSessionId != query.ApplicationSessionId ||
-            outstanding is null || checkpoint.State.MissionHandsCancelled)
-            return MissionHandsWorkReject("There is no current mission hands request for this attachment.");
-        if (checkpoint.State.MissionHandsInFlight)
-            return MissionHandsWork(MissionHandsStatus.InFlight, attachment, null, checkpoint.State.LastSequence);
+            outstanding is null || State.MissionHandsCancelled)
+            return Done(MissionHandsWorkReject("There is no current mission hands request for this attachment."));
+        if (State.MissionHandsInFlight)
+            return Done(MissionHandsWork(MissionHandsStatus.InFlight, attachment, null, State.LastSequence));
 
-        checkpoint.State.MissionHandsInFlight = true;
         var fact = new ConversationEvent(ConversationDeterministicIds.MissionHandsClaim(outstanding.ToolRequestId, attachment.AttachmentId), 1,
-            Address.ConversationId, checkpoint.State.ActiveRunId, checkpoint.State.LastSequence + 1,
+            Address.ConversationId, State.ActiveRunId, State.LastSequence + 1,
             ConversationEventKind.MissionHandsInFlight, ConversationParticipant.Forge, null,
             "Mission hands request claimed for Bob.", null, null, null, null, null, null, DateTimeOffset.UtcNow);
-        await PlanAppendAdvanceAsync(fact, null, notifyMissionRun: false, dispatchCommand: null, ct);
-        return MissionHandsWork(MissionHandsStatus.InFlight, attachment, outstanding, checkpoint.State.LastSequence);
+        // The claim id is (request, attachment): an attachment re-registered under the same id after
+        // a detach cannot claim the same request twice.
+        if (await eventStore.FindByEventIdAsync(Address, fact.EventId, CancellationToken.None) is not null)
+            return Done(MissionHandsWorkReject("This attachment already claimed this mission hands request; attach with a new id."));
+        return new(MissionHandsWork(MissionHandsStatus.InFlight, attachment, outstanding, fact.Sequence),
+            EventTransition(fact, new HandsClaimed()));
     }
 
-    public async Task<MissionHandsGrainResult> BeginMissionHandsConfirmationAsync(MissionHandsJsonInput input)
+    public Task<MissionHandsGrainResult> BeginMissionHandsConfirmationAsync(MissionHandsJsonInput input) =>
+        CommitTransitionAsync(() => Task.FromResult(DecideBeginMissionHandsConfirmation(input)));
+
+    private Decision<MissionHandsGrainResult> DecideBeginMissionHandsConfirmation(MissionHandsJsonInput input)
     {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
         var request = JsonSerializer.Deserialize(input.Json, ConversationContractsJsonContext.Default.BeginMissionHandsConfirmationRequest);
-        var attachment = DeserializeMissionHands(checkpoint.State.MissionHandsAttachmentJson,
+        var attachment = DeserializeMissionHands(State.MissionHandsAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        var outstanding = DeserializeMissionHands(checkpoint.State.MissionHandsRequestJson,
+        var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
             ConversationContractsJsonContext.Default.MissionToolRequest);
         if (!Exists || request is null || request.ConversationId != Address.ConversationId ||
-            attachment?.AttachmentId != request.AttachmentId || outstanding?.ToolRequestId != request.ToolRequestId || checkpoint.State.MissionHandsCancelled)
-            return MissionHandsReject("The mission hands confirmation is stale, foreign, or already terminal.");
-        if (checkpoint.State.MissionHandsAwaitingToolConfirmation)
-            return MissionHandsAccept(MissionHandsStatus.AwaitingToolConfirmation, checkpoint.State.LastSequence);
+            attachment?.AttachmentId != request.AttachmentId || outstanding?.ToolRequestId != request.ToolRequestId || State.MissionHandsCancelled)
+            return Done(MissionHandsReject("The mission hands confirmation is stale, foreign, or already terminal."));
+        if (State.MissionHandsAwaitingToolConfirmation)
+            return Done(MissionHandsAccept(MissionHandsStatus.AwaitingToolConfirmation, State.LastSequence));
 
-        checkpoint.State.MissionHandsAwaitingToolConfirmation = true;
         var fact = new ConversationEvent(ConversationDeterministicIds.MissionHandsConfirmation(request.ToolRequestId), 1,
-            Address.ConversationId, checkpoint.State.ActiveRunId, checkpoint.State.LastSequence + 1,
+            Address.ConversationId, State.ActiveRunId, State.LastSequence + 1,
             ConversationEventKind.MissionHandsAwaitingToolConfirmation, ConversationParticipant.Forge, null,
             "Awaiting local Bob confirmation.", null, null, null, null, null, null, DateTimeOffset.UtcNow);
-        await PlanAppendAdvanceAsync(fact, null, notifyMissionRun: false, dispatchCommand: null, ct);
-        return MissionHandsAccept(MissionHandsStatus.AwaitingToolConfirmation, checkpoint.State.LastSequence);
+        return new(MissionHandsAccept(MissionHandsStatus.AwaitingToolConfirmation, fact.Sequence),
+            EventTransition(fact, new HandsConfirmationBegun()));
     }
 
-    public async Task<MissionHandsGrainResult> CancelMissionHandsAttemptAsync(MissionHandsJsonInput input)
+    public Task<MissionHandsGrainResult> CancelMissionHandsAttemptAsync(MissionHandsJsonInput input) =>
+        CommitTransitionAsync(() => Task.FromResult(DecideCancelMissionHandsAttempt(input)));
+
+    private Decision<MissionHandsGrainResult> DecideCancelMissionHandsAttempt(MissionHandsJsonInput input)
     {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
         var request = JsonSerializer.Deserialize(input.Json, ConversationContractsJsonContext.Default.CancelMissionHandsAttemptRequest);
-        var attachment = DeserializeMissionHands(checkpoint.State.MissionHandsAttachmentJson,
+        var attachment = DeserializeMissionHands(State.MissionHandsAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        var outstanding = DeserializeMissionHands(checkpoint.State.MissionHandsRequestJson,
+        var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
             ConversationContractsJsonContext.Default.MissionToolRequest);
         if (!Exists || request is null || request.ConversationId != Address.ConversationId || string.IsNullOrWhiteSpace(request.Reason) ||
             attachment?.AttachmentId != request.AttachmentId)
-            return MissionHandsReject("The mission hands cancellation is stale, foreign, or already terminal.");
-        if (checkpoint.State.MissionHandsCancelled)
-            return checkpoint.State.MissionHandsCompletedToolRequestId == request.ToolRequestId
-                ? MissionHandsAccept(MissionHandsStatus.Cancelled, checkpoint.State.MissionHandsResultSequence)
-                : MissionHandsReject("The mission hands cancellation is stale, foreign, or already terminal.");
+            return Done(MissionHandsReject("The mission hands cancellation is stale, foreign, or already terminal."));
+        if (State.MissionHandsCancelled)
+            return Done(State.MissionHandsCompletedToolRequestId == request.ToolRequestId
+                ? MissionHandsAccept(MissionHandsStatus.Cancelled, State.MissionHandsResultSequence)
+                : MissionHandsReject("The mission hands cancellation is stale, foreign, or already terminal."));
         if (outstanding?.ToolRequestId != request.ToolRequestId || outstanding.TurnAttemptId != request.TurnAttemptId)
-            return MissionHandsReject("The mission hands cancellation is stale, foreign, or already terminal.");
+            return Done(MissionHandsReject("The mission hands cancellation is stale, foreign, or already terminal."));
 
         var cancellation = new SubmitMissionToolResultRequest(Address.ConversationId, request.AttachmentId, request.TurnAttemptId,
             ConversationDeterministicIds.MissionHandsCancellation(request.ToolRequestId), request.ToolRequestId,
             MissionToolOutcome.Cancelled, null, request.Reason);
-        checkpoint.State.MissionHandsRequestJson = null;
-        checkpoint.State.MissionHandsContinuation = null;
-        checkpoint.State.MissionHandsAwaitingToolConfirmation = false;
-        checkpoint.State.MissionHandsInFlight = false;
-        checkpoint.State.MissionHandsCancelled = true;
-        checkpoint.State.MissionHandsCompletedToolRequestId = request.ToolRequestId;
-        checkpoint.State.MissionHandsCompletedCommandId = cancellation.CommandId;
-        checkpoint.State.MissionHandsCompletedResultJson = JsonSerializer.Serialize(cancellation,
-            ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest);
-        var fact = new ConversationEvent(cancellation.CommandId, 1, Address.ConversationId, checkpoint.State.ActiveRunId,
-            checkpoint.State.LastSequence + 1, ConversationEventKind.MissionHandsCancelled, ConversationParticipant.Forge,
+        var fact = new ConversationEvent(cancellation.CommandId, 1, Address.ConversationId, State.ActiveRunId,
+            State.LastSequence + 1, ConversationEventKind.MissionHandsCancelled, ConversationParticipant.Forge,
             null, null, request.Reason, null, null, null, null, null, DateTimeOffset.UtcNow, MissionHandsOutcome: MissionToolOutcome.Cancelled);
-        await PlanAppendAdvanceAsync(fact, null, notifyMissionRun: false, dispatchCommand: null, ct);
-        checkpoint.State.MissionHandsResultSequence = checkpoint.State.LastSequence;
-        await checkpoint.WriteStateAsync();
-        return MissionHandsAccept(MissionHandsStatus.Cancelled, checkpoint.State.LastSequence);
+        if (!FitsInline(fact, out _))
+            return Done(MissionHandsReject(
+                $"The mission hands cancellation reason exceeds the {ConversationJsonLimits.MaxInlineEventJsonBytes}-byte inline limit."));
+        var resultJson = JsonSerializer.Serialize(cancellation, ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest);
+        return new(MissionHandsAccept(MissionHandsStatus.Cancelled, fact.Sequence),
+            EventTransition(fact, new HandsCancelled(request.ToolRequestId, cancellation.CommandId, resultJson, fact.Sequence)));
     }
 
     /// <summary>Terminalizes unknown in-flight work after a fresh attachment has reconnected but
     /// cannot prove the old Bob drained. Unlike a clean detach, this never redelivers the request:
     /// a possibly executed operation is recorded once as interrupted and any old late result is
     /// conflict/no-op.</summary>
-    public async Task<MissionHandsGrainResult> RecoverMissionHandsInFlightAsync(MissionHandsJsonInput input)
+    public Task<MissionHandsGrainResult> RecoverMissionHandsInFlightAsync(MissionHandsJsonInput input) =>
+        CommitTransitionAsync(() => Task.FromResult(DecideRecoverMissionHandsInFlight(input)));
+
+    private Decision<MissionHandsGrainResult> DecideRecoverMissionHandsInFlight(MissionHandsJsonInput input)
     {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
         var recovery = JsonSerializer.Deserialize(input.Json, ConversationContractsJsonContext.Default.RecoverMissionHandsInFlightRequest);
-        var activeAttachment = DeserializeMissionHands(checkpoint.State.MissionHandsAttachmentJson,
+        var activeAttachment = DeserializeMissionHands(State.MissionHandsAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        var pendingAttachment = DeserializeMissionHands(checkpoint.State.MissionHandsPendingAttachmentJson,
+        var pendingAttachment = DeserializeMissionHands(State.MissionHandsPendingAttachmentJson,
             ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        var outstanding = DeserializeMissionHands(checkpoint.State.MissionHandsRequestJson,
+        var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
             ConversationContractsJsonContext.Default.MissionToolRequest);
         if (!Exists || recovery is null || recovery.ConversationId != Address.ConversationId)
-            return MissionHandsReject("The mission hands recovery attachment is stale or foreign.");
-        if (checkpoint.State.MissionHandsInterrupted && activeAttachment?.AttachmentId == recovery.AttachmentId &&
+            return Done(MissionHandsReject("The mission hands recovery attachment is stale or foreign."));
+        if (State.MissionHandsInterrupted && activeAttachment?.AttachmentId == recovery.AttachmentId &&
             activeAttachment.ApplicationSessionId == recovery.ApplicationSessionId)
-            return MissionHandsAccept(MissionHandsStatus.Interrupted, checkpoint.State.MissionHandsResultSequence);
+            return Done(MissionHandsAccept(MissionHandsStatus.Interrupted, State.MissionHandsResultSequence));
         if (pendingAttachment?.AttachmentId != recovery.AttachmentId ||
             pendingAttachment.ApplicationSessionId != recovery.ApplicationSessionId)
-            return MissionHandsReject("The mission hands recovery attachment is stale or foreign.");
-        if (!checkpoint.State.MissionHandsInFlight || outstanding is null)
-            return MissionHandsReject("There is no unknown in-flight mission hands request to recover.");
+            return Done(MissionHandsReject("The mission hands recovery attachment is stale or foreign."));
+        if (!State.MissionHandsInFlight || outstanding is null)
+            return Done(MissionHandsReject("There is no unknown in-flight mission hands request to recover."));
 
         const string reason = "Mission hands execution was interrupted before Host could prove the prior Bob stopped.";
         var terminal = new SubmitMissionToolResultRequest(Address.ConversationId, recovery.AttachmentId,
             outstanding.TurnAttemptId, ConversationDeterministicIds.MissionHandsInterruption(outstanding.ToolRequestId),
             outstanding.ToolRequestId, MissionToolOutcome.Interrupted, null, reason);
-        var fact = new ConversationEvent(terminal.CommandId, 1, Address.ConversationId, checkpoint.State.ActiveRunId,
-            checkpoint.State.LastSequence + 1, ConversationEventKind.MissionHandsInterrupted, ConversationParticipant.Forge,
+        var fact = new ConversationEvent(terminal.CommandId, 1, Address.ConversationId, State.ActiveRunId,
+            State.LastSequence + 1, ConversationEventKind.MissionHandsInterrupted, ConversationParticipant.Forge,
             null, null, reason, null, null, null, null, null, DateTimeOffset.UtcNow,
             MissionHandsOutcome: MissionToolOutcome.Interrupted);
-        await PlanAppendAdvanceAsync(fact, null, notifyMissionRun: false, dispatchCommand: null, ct);
-        // Promote the fresh attachment only after the terminal fact has been ordered. It can
+        // The fresh attachment is promoted in the same transition as the terminal fact. It can
         // observe the outcome and later receive a newly requested operation, never this one.
-        checkpoint.State.MissionHandsAttachmentJson = JsonSerializer.Serialize(pendingAttachment,
-            ConversationContractsJsonContext.Default.MissionHandsAttachment);
-        checkpoint.State.MissionHandsPendingAttachmentJson = null;
-        checkpoint.State.MissionHandsRequestJson = null;
-        checkpoint.State.MissionHandsContinuation = null;
-        checkpoint.State.MissionHandsAwaitingToolConfirmation = false;
-        checkpoint.State.MissionHandsInFlight = false;
-        checkpoint.State.MissionHandsCancelled = false;
-        checkpoint.State.MissionHandsInterrupted = true;
-        checkpoint.State.MissionHandsTerminalReason = reason;
-        checkpoint.State.MissionHandsCompletedToolRequestId = outstanding.ToolRequestId;
-        checkpoint.State.MissionHandsCompletedCommandId = terminal.CommandId;
-        checkpoint.State.MissionHandsCompletedResultJson = JsonSerializer.Serialize(terminal,
-            ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest);
-        checkpoint.State.MissionHandsResultSequence = checkpoint.State.LastSequence;
-        await checkpoint.WriteStateAsync();
-        return MissionHandsAccept(MissionHandsStatus.Interrupted, checkpoint.State.LastSequence);
+        var interrupted = new HandsInterrupted(outstanding.ToolRequestId, terminal.CommandId,
+            JsonSerializer.Serialize(terminal, ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest),
+            reason, fact.Sequence,
+            JsonSerializer.Serialize(pendingAttachment, ConversationContractsJsonContext.Default.MissionHandsAttachment));
+        return new(MissionHandsAccept(MissionHandsStatus.Interrupted, fact.Sequence), EventTransition(fact, interrupted));
     }
+
+    // -- Runner progress --
 
     public async Task<ConversationProgressAcceptance> RecordProgressAsync(ConversationProgressInput input)
     {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
-
         var progress = JsonSerializer.Deserialize(input.ProgressJson, ConversationContractsJsonContext.Default.ConversationProgress)
             ?? throw new InvalidOperationException("ProgressJson deserialized to null.");
 
+        return progress.Kind == ConversationEventKind.MissionHandsRequested
+            ? await RecordProgressHandsRequestAsync(progress)
+            : await CommitTransitionAsync(() => DecideProgressAsync(progress));
+    }
+
+    /// <summary>Checks that apply to every progress fact before it may touch this conversation.</summary>
+    private ConversationProgressAcceptance? RejectProgress(ConversationProgress progress)
+    {
         // Structural backstop (Phase 53.8): a delta is live-only and must never become a stored fact.
         if (progress.Kind == ConversationEventKind.ParticipantDelta)
-            return new ConversationProgressAcceptance(
-                ConversationProgressOutcome.Rejected, null, "A participant delta is live-only and is never recorded.");
+            return ProgressRejected("A participant delta is live-only and is never recorded.");
 
         if (progress.ConversationId != Address.ConversationId)
-            return new ConversationProgressAcceptance(
-                ConversationProgressOutcome.Rejected, null, "Progress does not match this conversation.");
+            return ProgressRejected("Progress does not match this conversation.");
 
-        // A persisted Project Control transcript remains readable, but after retirement no
-        // generic progress command may mutate it. This check is at the Host owner boundary,
-        // ahead of idempotency and sequence allocation, so an old queue body cannot revive it.
-        if (checkpoint.State.Purpose == ConversationPurpose.ProjectControl)
-            return new ConversationProgressAcceptance(
-                ConversationProgressOutcome.Rejected, null, "Legacy Project Control is read-only.");
+        // A persisted Project Control transcript remains readable, but no generic progress command
+        // may mutate it — checked ahead of idempotency and sequence allocation.
+        if (State.Purpose == ConversationPurpose.ProjectControl)
+            return ProgressRejected("Legacy Project Control is read-only.");
 
-        if (progress.RunId is null || progress.RunId != checkpoint.State.ActiveRunId)
-        {
-            return new ConversationProgressAcceptance(
-                ConversationProgressOutcome.Rejected, null, "Progress does not match this conversation's active run.");
-        }
+        if (progress.RunId is null || progress.RunId != State.ActiveRunId)
+            return ProgressRejected("Progress does not match this conversation's active run.");
 
-        // A Core root pause is represented as a Worker progress fact, but only the Host turns it
-        // into the canonical MissionHandsRequested/AwaitingHands sequence. The Worker supplies
-        // opaque continuation content; it cannot sequence, attach Bob, or dispatch a result.
-        if (progress.Kind == ConversationEventKind.MissionHandsRequested)
-        {
-            if (progress.MissionHandsRequest is null || progress.EventId != progress.MissionHandsRequest.ToolRequestId)
-                return new ConversationProgressAcceptance(ConversationProgressOutcome.Rejected, null, "Invalid generic mission hands request.");
-            var activeStart = checkpoint.State.ActiveStartCommandJson is { } activeStartJson
-                ? JsonSerializer.Deserialize(activeStartJson, ConversationContractsJsonContext.Default.ConversationCommand)
-                : null;
-            var pinnedLaunch = DeserializeMissionHands(checkpoint.State.MissionHandsLaunchJson,
-                ConversationContractsJsonContext.Default.DurableMissionLaunch);
-            if (checkpoint.State.MissionHandsExpectedCommandId != progress.MissionHandsRequest.TurnAttemptId ||
-                activeStart?.Launch is null || pinnedLaunch is null || !DurableMissionLaunchComparison.SameLaunch(activeStart.Launch, pinnedLaunch))
-                return new ConversationProgressAcceptance(ConversationProgressOutcome.Rejected, null,
-                    "The mission hands request is not correlated to the current Host-dispatched generic command.");
-            var hands = await RecordMissionHandsRequestAsync(new MissionHandsRequestInput(JsonSerializer.Serialize(
-                progress.MissionHandsRequest, ConversationContractsJsonContext.Default.MissionToolRequest),
-                progress.OpaqueContinuation ?? string.Empty));
-            return hands.Accepted
-                ? new ConversationProgressAcceptance(ConversationProgressOutcome.Appended, checkpoint.State.LastSequence, null)
-                : new ConversationProgressAcceptance(ConversationProgressOutcome.Rejected, null, "Mission hands request was rejected.");
-        }
+        return null;
+    }
+
+    /// <summary>A Core root pause is represented as a runner progress fact, but only the Host turns it
+    /// into the canonical MissionHandsRequested/AwaitingHands sequence. The runner supplies opaque
+    /// continuation content; it cannot sequence, attach Bob, or dispatch a result.</summary>
+    private async Task<ConversationProgressAcceptance> RecordProgressHandsRequestAsync(ConversationProgress progress)
+    {
+        if (RejectProgress(progress) is { } rejected)
+            return rejected;
+        if (progress.MissionHandsRequest is null || progress.EventId != progress.MissionHandsRequest.ToolRequestId)
+            return ProgressRejected("Invalid generic mission hands request.");
+        var activeStart = State.ActiveStartCommandJson is { } activeStartJson
+            ? JsonSerializer.Deserialize(activeStartJson, ConversationContractsJsonContext.Default.ConversationCommand)
+            : null;
+        var pinnedLaunch = DeserializeMissionHands(State.MissionHandsLaunchJson,
+            ConversationContractsJsonContext.Default.DurableMissionLaunch);
+        if (State.MissionHandsExpectedCommandId != progress.MissionHandsRequest.TurnAttemptId ||
+            activeStart?.Launch is null || pinnedLaunch is null || !DurableMissionLaunchComparison.SameLaunch(activeStart.Launch, pinnedLaunch))
+            return ProgressRejected("The mission hands request is not correlated to the current Host-dispatched generic command.");
+        var hands = await RecordMissionHandsRequestAsync(new MissionHandsRequestInput(JsonSerializer.Serialize(
+            progress.MissionHandsRequest, ConversationContractsJsonContext.Default.MissionToolRequest),
+            progress.OpaqueContinuation ?? string.Empty));
+        return hands.Accepted
+            ? new ConversationProgressAcceptance(ConversationProgressOutcome.Appended, State.LastSequence, null)
+            : ProgressRejected("Mission hands request was rejected.");
+    }
+
+    private async Task<Decision<ConversationProgressAcceptance>> DecideProgressAsync(ConversationProgress progress)
+    {
+        if (RejectProgress(progress) is { } rejected)
+            return Done(rejected);
 
         if (progress.Kind == ConversationEventKind.ToolResult)
         {
-            var expected = checkpoint.State.ExpectedToolRequestId;
+            var expected = State.ExpectedToolRequestId;
             if (expected is null || progress.ToolResult is null || progress.ToolResult.RequestId != expected.Value)
-                return new ConversationProgressAcceptance(
-                    ConversationProgressOutcome.Rejected, null,
-                    "Tool result does not match the expected outstanding tool request.");
+                return Done(ProgressRejected("Tool result does not match the expected outstanding tool request."));
         }
 
-        var planned = new ConversationEvent(
-            progress.EventId, 1, progress.ConversationId, progress.RunId, checkpoint.State.LastSequence + 1,
-            progress.Kind, progress.Participant, progress.Attempt, progress.Text, progress.Reason,
-            progress.Approval, progress.ToolRequest, progress.ToolResult, progress.Artifact, progress.RunStatus,
-            progress.OccurredAtUtc, MissionHandsRequest: progress.MissionHandsRequest);
+        var planned = ProgressEvent(progress, State.LastSequence + 1);
 
-        var existing = await eventStore.FindByEventIdAsync(Address, progress.EventId, ct);
+        var existing = await eventStore.FindByEventIdAsync(Address, progress.EventId, CancellationToken.None);
         if (existing is not null)
         {
             var existingJson = JsonSerializer.Serialize(existing.Event, ConversationContractsJsonContext.Default.ConversationEvent);
             var plannedAtExistingSequence = JsonSerializer.Serialize(
                 planned with { Sequence = existing.Event.Sequence }, ConversationContractsJsonContext.Default.ConversationEvent);
 
-            return string.Equals(existingJson, plannedAtExistingSequence, StringComparison.Ordinal)
+            return Done(string.Equals(existingJson, plannedAtExistingSequence, StringComparison.Ordinal)
                 ? new ConversationProgressAcceptance(ConversationProgressOutcome.AlreadyRecorded, existing.Event.Sequence, null)
-                : new ConversationProgressAcceptance(
-                    ConversationProgressOutcome.Rejected, null, "Event ID already recorded with different content.");
+                : ProgressRejected("Event ID already recorded with different content."));
         }
 
-        // A valid ToolResult (already matched against ExpectedToolRequestId above) deterministically
-        // owes a ContinueAfterTool dispatch derived from the active run's own StartMission command —
-        // never a fresh Guid, so a repaired/retried transition always re-derives the identical
-        // continuation command.
-        ConversationCommand? dispatchCommand = null;
-        if (progress.Kind == ConversationEventKind.ToolResult)
+        var appended = new ConversationProgressAcceptance(ConversationProgressOutcome.Appended, planned.Sequence, null);
+        if (progress.Kind != ConversationEventKind.ToolResult)
+            return new(appended, EventTransition(planned));
+
+        // A valid ToolResult deterministically owes a ContinueAfterTool dispatch derived from the
+        // active run's own StartMission command — never a fresh Guid.
+        var startCommand = JsonSerializer.Deserialize(
+            State.ActiveStartCommandJson
+                ?? throw new InvalidOperationException("No ActiveStartCommandJson for a conversation with an outstanding tool result."),
+            ConversationContractsJsonContext.Default.ConversationCommand)
+            ?? throw new InvalidOperationException("ActiveStartCommandJson deserialized to null.");
+        var continuation = startCommand with
         {
-            var startCommand = JsonSerializer.Deserialize(
-                checkpoint.State.ActiveStartCommandJson
-                    ?? throw new InvalidOperationException("No ActiveStartCommandJson for a conversation with an outstanding tool result."),
-                ConversationContractsJsonContext.Default.ConversationCommand)
-                ?? throw new InvalidOperationException("ActiveStartCommandJson deserialized to null.");
-
-            dispatchCommand = startCommand with
-            {
-                CommandId = ConversationDeterministicIds.Continuation(progress.EventId),
-                Kind = ConversationCommandKind.ContinueAfterTool,
-                ToolResult = progress.ToolResult,
-                // The runner resumes from the continuation; turn memory is start-only (Phase 53.3).
-                MissionInput = null,
-            };
-        }
-
-        var stored = await PlanAppendAdvanceAsync(planned, null, notifyMissionRun: true, dispatchCommand, ct);
-        return new ConversationProgressAcceptance(ConversationProgressOutcome.Appended, stored.Sequence, null);
+            CommandId = ConversationDeterministicIds.Continuation(progress.EventId),
+            Kind = ConversationCommandKind.ContinueAfterTool,
+            ToolResult = progress.ToolResult,
+            // The runner resumes from the continuation; turn memory is start-only (Phase 53.3).
+            MissionInput = null,
+        };
+        return new(appended, EventTransition(planned, Owed(continuation)));
     }
 
     public Task<ConversationProgressAcceptance> PublishDeltaAsync(ConversationProgressInput input)
@@ -983,35 +867,34 @@ public sealed class ConversationGrain(
 
         if (progress.Kind != ConversationEventKind.ParticipantDelta
             || progress.ConversationId != Address.ConversationId
-            || checkpoint.State.Purpose == ConversationPurpose.ProjectControl
-            || progress.RunId is null || progress.RunId != checkpoint.State.ActiveRunId)
+            || State.Purpose == ConversationPurpose.ProjectControl
+            || progress.RunId is null || progress.RunId != State.ActiveRunId)
             return Task.FromResult(new ConversationProgressAcceptance(
                 ConversationProgressOutcome.Rejected, null, "Delta does not match this conversation's active run."));
 
         var delta = new ConversationEvent(
-            progress.EventId, 1, progress.ConversationId, progress.RunId, checkpoint.State.LastSequence,
+            progress.EventId, 1, progress.ConversationId, progress.RunId, State.LastSequence,
             progress.Kind, progress.Participant, progress.Attempt, progress.Text, null,
             null, null, null, null, null, progress.OccurredAtUtc);
         notifier.Publish(Address, delta);
         return Task.FromResult(new ConversationProgressAcceptance(
-            ConversationProgressOutcome.Published, checkpoint.State.LastSequence, null));
+            ConversationProgressOutcome.Published, State.LastSequence, null));
     }
 
     public Task<ConversationSnapshotResult> GetSnapshotAsync()
     {
-        // MissionRef is projected as NULL when unset rather than as the empty string the checkpoint
-        // initialises it to: a Project Mission container genuinely has no mission, and the snapshot
-        // must say so rather than offer an empty sentinel a caller has to interpret.
+        // MissionRef is projected as NULL when unset: a Project Mission container genuinely has no
+        // mission, and the snapshot must say so rather than offer an empty sentinel.
         var snapshot = new ConversationSnapshot(
             Address.ConversationId,
-            string.IsNullOrEmpty(checkpoint.State.MissionRef) ? null : checkpoint.State.MissionRef,
-            checkpoint.State.ActiveRunId,
-            checkpoint.State.LastSequence, checkpoint.State.Status, checkpoint.State.ExpectedToolRequestId,
-            checkpoint.State.UpdatedAtUtc, checkpoint.State.Purpose, checkpoint.State.ProjectId,
-            DeserializeMissionHands(checkpoint.State.MissionConversationLaunchJson,
-                ConversationContractsJsonContext.Default.DurableMissionLaunch), checkpoint.State.EvaluationResultId,
-            checkpoint.State.EvaluationTurnId, checkpoint.State.EvaluationTurnAttemptId,
-            checkpoint.State.EvaluationTerminalSummary, checkpoint.State.EvaluationTerminalReason);
+            string.IsNullOrEmpty(State.MissionRef) ? null : State.MissionRef,
+            State.ActiveRunId,
+            State.LastSequence, State.Status, State.ExpectedToolRequestId,
+            State.UpdatedAtUtc, State.Purpose, State.ProjectId,
+            DeserializeMissionHands(State.MissionConversationLaunchJson,
+                ConversationContractsJsonContext.Default.DurableMissionLaunch), State.EvaluationResultId,
+            State.EvaluationTurnId, State.EvaluationTurnAttemptId,
+            State.EvaluationTerminalSummary, State.EvaluationTerminalReason);
 
         return Task.FromResult(new ConversationSnapshotResult(
             JsonSerializer.Serialize(snapshot, ConversationContractsJsonContext.Default.ConversationSnapshot)));
@@ -1030,11 +913,11 @@ public sealed class ConversationGrain(
     {
         if (!IsProjectMissionContainer())
             return ProjectError("wrongPurpose", "This conversation is not a Project Mission container.");
-        if (!ValidCursor(anchor, before, checkpoint.State.LastSequence))
+        if (!ValidCursor(anchor, before, State.LastSequence))
             return ProjectError("invalidRequest", "The runs cursor is invalid.");
         try
         {
-            var target = checkpoint.State.LastSequence;
+            var target = State.LastSequence;
             var current = await ProjectRuns.AdvanceOnceAsync(Address, target, CancellationToken.None);
             if (anchor is { } requestedAnchor && requestedAnchor > current.IndexedSequence)
                 return ProjectError("invalidRequest", "The runs cursor is ahead of indexed history.");
@@ -1060,7 +943,7 @@ public sealed class ConversationGrain(
             return ProjectError("wrongPurpose", "This conversation is not a Project Mission container.");
         try
         {
-            var target = checkpoint.State.LastSequence;
+            var target = State.LastSequence;
             var current = await ProjectRuns.AdvanceOnceAsync(Address, target, CancellationToken.None);
             var summary = await ProjectRuns.FindAsync(Address, runId, CancellationToken.None);
             if (summary is null)
@@ -1083,12 +966,12 @@ public sealed class ConversationGrain(
             return ProjectError("invalidRequest", "The trace range is invalid.");
         if (!IsProjectMissionContainer())
             return ProjectError("wrongPurpose", "This conversation is not a Project Mission container.");
-        var target = through ?? checkpoint.State.LastSequence;
-        if (target < after || target > checkpoint.State.LastSequence)
+        var target = through ?? State.LastSequence;
+        if (target < after || target > State.LastSequence)
             return ProjectError("invalidRequest", "The trace range is invalid.");
         try
         {
-            var current = await ProjectRuns.AdvanceOnceAsync(Address, checkpoint.State.LastSequence, CancellationToken.None);
+            var current = await ProjectRuns.AdvanceOnceAsync(Address, State.LastSequence, CancellationToken.None);
             if (await ProjectRuns.FindAsync(Address, runId, CancellationToken.None) is null)
                 return MissingRun(current, target);
             var page = await ProjectRuns.ReadEventsAsync(Address, runId, after, target, CancellationToken.None);
@@ -1119,7 +1002,7 @@ public sealed class ConversationGrain(
         }
     }
 
-    private bool IsProjectMissionContainer() => checkpoint.State.Purpose == ConversationPurpose.ProjectMission && checkpoint.State.ProjectId is not null;
+    private bool IsProjectMissionContainer() => State.Purpose == ConversationPurpose.ProjectMission && State.ProjectId is not null;
     private static bool ValidCursor(long? anchor, long? before, long last) =>
         (anchor is null && before is null) ||
         (anchor is { } a && before is { } b && a > 0 && a <= last && b > 0 && b <= a);
@@ -1130,95 +1013,7 @@ public sealed class ConversationGrain(
             ? ProjectError("historySynchronizing", "Run history is synchronizing; retry shortly.")
             : ProjectError("notFound", "The run was not found.");
 
-    // -- start-pair (UserMessage + paired RunStatus(Queued)) protocol --
-
-    /// <summary>Begins a new run: validates the fixed 32 KiB start-command bound, then preallocates
-    /// and durably records the paired Queued event's identity/timestamp in ONE checkpoint write
-    /// before either start fact is ever appended, then completes it. <c>PendingRunStart</c> is the
-    /// SOLE retained start-command copy during this window — <c>ActiveStartCommandJson</c> is not
-    /// also set here, because two full command copies could exceed the Azure Table-backed
-    /// Orleans-state cell limit. Shared by <see cref="AcceptCommandAsync"/> (first run) and
-    /// <see cref="AcceptFollowupCommandAsync"/> (every later run).</summary>
-    private async Task<ConversationCommandOutcomeResult> BeginRunAsync(ConversationCommand command, CancellationToken ct)
-    {
-        var commandJson = JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand);
-        var byteCount = Encoding.UTF8.GetByteCount(commandJson);
-        if (byteCount > ConversationJsonLimits.MaxStartCommandJsonBytes)
-            return new ConversationCommandOutcomeResult(
-                ConversationCommandOutcome.Invalid, null,
-                $"Start command JSON ({byteCount} bytes) exceeds the {ConversationJsonLimits.MaxStartCommandJsonBytes}-byte limit.");
-
-        checkpoint.State.PendingRunStart = new PendingRunStart(commandJson, Guid.NewGuid(), DateTimeOffset.UtcNow);
-        await checkpoint.WriteStateAsync();
-
-        var acceptance = await CompletePendingRunStartAsync(ct);
-        return new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted, acceptance, null);
-    }
-
-    private async Task RepairPendingRunStartIfAnyAsync(CancellationToken ct)
-    {
-        if (checkpoint.State.PendingRunStart is null)
-            return;
-
-        await CompletePendingRunStartAsync(ct);
-    }
-
-    /// <summary>Resolves/appends the UserMessage by CommandId (idempotent), then resolves/appends
-    /// the paired RunStatus(Queued) by the PREALLOCATED QueuedEventId (also idempotent) — if that
-    /// event is already durable, its own completed pending transition already proved any owed
-    /// dispatch was broker-accepted, so this never resends. Because the Queued event is always
-    /// allocated as the very next sequence after the UserMessage's own advance, in a single-threaded
-    /// grain activation where nothing else can interleave, the paired <c>n + 1</c> relationship
-    /// holds structurally, not just by convention.</summary>
-    private async Task<ConversationCommandAcceptance> CompletePendingRunStartAsync(CancellationToken ct)
-    {
-        var pendingStart = checkpoint.State.PendingRunStart
-            ?? throw new InvalidOperationException("CompletePendingRunStartAsync called with no PendingRunStart.");
-
-        var command = JsonSerializer.Deserialize(pendingStart.StartCommandJson, ConversationContractsJsonContext.Default.ConversationCommand)
-            ?? throw new InvalidOperationException("PendingRunStart.StartCommandJson deserialized to null.");
-
-        var storedUser = await eventStore.FindByEventIdAsync(Address, command.CommandId, ct);
-        ConversationEvent userEvent;
-        if (storedUser is null)
-        {
-            var userMessage = new ConversationEvent(
-                command.CommandId, 1, Address.ConversationId, command.RunId, checkpoint.State.LastSequence + 1,
-                ConversationEventKind.UserMessage, ConversationParticipant.User, null, command.Goal, null,
-                null, null, null, null, null, DateTimeOffset.UtcNow);
-            userEvent = await PlanAppendAdvanceAsync(userMessage, command, notifyMissionRun: true, dispatchCommand: null, ct);
-        }
-        else
-        {
-            userEvent = storedUser.Event;
-        }
-
-        var storedQueued = await eventStore.FindByEventIdAsync(Address, pendingStart.QueuedEventId, ct);
-        ConversationEvent queuedEvent;
-        if (storedQueued is null)
-        {
-            var queued = new ConversationEvent(
-                pendingStart.QueuedEventId, 1, Address.ConversationId, command.RunId, checkpoint.State.LastSequence + 1,
-                ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, null,
-                null, null, null, null, ConversationRunStatus.Queued, pendingStart.QueuedOccurredAtUtc);
-            queuedEvent = await PlanAppendAdvanceAsync(queued, null, notifyMissionRun: true, dispatchCommand: command, ct);
-        }
-        else
-        {
-            queuedEvent = storedQueued.Event;
-        }
-
-        // Only now that the queued transition is durably present — its own completed pending
-        // transition already proves any owed dispatch was broker-accepted — retain the start
-        // command as the active run's copy and release PendingRunStart, in ONE checkpoint write.
-        checkpoint.State.ActiveStartCommandJson = pendingStart.StartCommandJson;
-        checkpoint.State.PendingRunStart = null;
-        checkpoint.State.MissionHandsExpectedCommandId = command.Launch?.Package is null ? null : command.CommandId;
-        await checkpoint.WriteStateAsync();
-
-        return new ConversationCommandAcceptance(Address.ConversationId, command.RunId, queuedEvent.Sequence,
-            ConversationRunStatus.Queued, command.TurnId);
-    }
+    // -- Mission Conversation turn lookup and memory --
 
     /// <summary>Finds the Host-owned accepted command for one durable turn by replaying canonical
     /// events. This is deliberately a query over the existing event log, not a second transcript
@@ -1272,7 +1067,7 @@ public sealed class ConversationGrain(
         var seenTurns = new HashSet<Guid>();
         var newestFirst = new List<MissionMemoryTurn>();
         long rawBytes = 0;
-        var through = checkpoint.State.LastSequence;
+        var through = State.LastSequence;
         while (through > 0 && rawBytes < available)
         {
             var after = Math.Max(0, through - MissionMemoryPageSize);
@@ -1304,7 +1099,7 @@ public sealed class ConversationGrain(
         attempts.TryGetValue(attemptId, out var attempt);
         switch (item.Kind)
         {
-            case ConversationEventKind.RunStatus when attempt.Status is null && item.RunStatus is { } status && IsTerminal(status):
+            case ConversationEventKind.RunStatus when attempt.Status is null && item.RunStatus is { } status && ConversationState.IsTerminal(status):
                 attempts[attemptId] = attempt with { Status = status };
                 return null;
             case ConversationEventKind.ParticipantMessage when attempt.Answer is null && item.Text is not null:
@@ -1383,10 +1178,10 @@ public sealed class ConversationGrain(
         }
         if (!matched) return null;
         var latest = await eventStore.ReadLatestForRunAsync(Address, attemptId, ct);
-        return latest is { RunStatus: { } status } && IsTerminal(status) ? latest : null;
+        return latest is { RunStatus: { } status } && ConversationState.IsTerminal(status) ? latest : null;
     }
 
-    // -- explicit duplicate equality (Task 6) — never relies on AppendAsync's own equality-throw --
+    // -- explicit duplicate equality (Task 6), resolved against the durable receipt row --
 
     private ConversationCommandOutcomeResult ResolveDuplicateStart(StoredConversationEvent existing, ConversationCommand command)
     {
@@ -1448,149 +1243,242 @@ public sealed class ConversationGrain(
                 ConversationCommandOutcome.Conflict, null, "CommandId already used with different content.");
     }
 
-    // -- shared protocol steps --
+    // -- The commit protocol (Phase 54, D6–D11) --
 
-    private async Task RepairPendingTransitionIfAnyAsync(CancellationToken ct)
+    /// <summary>What one decision produced: a final answer with nothing to commit, or the answer a
+    /// transition earns once it is confirmed.</summary>
+    private readonly record struct Decision<T>(T Result, ConversationTransition? Transition);
+
+    private static Decision<T> Done<T>(T result) => new(result, null);
+
+    /// <summary>
+    /// Decides against the confirmed state, validates, raises the transition as a conditional event
+    /// and, once confirmed, publishes its events and drains the outbox. A conditional event that
+    /// loses (the stored version moved — another writer, or an ambiguous commit that actually landed)
+    /// is re-decided once against the freshly read state, where the receipt row decides "already
+    /// accepted"; a second loss throws so the caller's message is redelivered.
+    /// </summary>
+    private async Task<T> CommitTransitionAsync<T>(Func<Task<Decision<T>>> decide)
     {
-        if (checkpoint.State.PendingTransition is not { } pending)
-            return;
-
-        var plannedEvent = JsonSerializer.Deserialize(pending.PlannedEventJson, ConversationContractsJsonContext.Default.ConversationEvent)
-            ?? throw new InvalidOperationException("Pending PlannedEventJson deserialized to null.");
-
-        var stored = await eventStore.AppendAsync(Address, plannedEvent, pending.AcceptedCommandJson, ct);
-        // Reproduce the original call's own notification intent — a transition persisted with
-        // notifyMissionRun: false (e.g. a legacy interruption report) stays un-notified.
-        await AdvanceAsync(stored, pending.NotifyMissionRun);
-        await CompleteDispatchAndClearAsync(ct);
-    }
-
-    private async Task<ConversationEvent> PlanAppendAdvanceAsync(
-        ConversationEvent plannedEvent, ConversationCommand? acceptedCommand, bool notifyMissionRun,
-        ConversationCommand? dispatchCommand, CancellationToken ct)
-    {
-        var plannedJson = JsonSerializer.Serialize(plannedEvent, ConversationContractsJsonContext.Default.ConversationEvent);
-        var commandJson = acceptedCommand is null
-            ? null
-            : JsonSerializer.Serialize(acceptedCommand, ConversationContractsJsonContext.Default.ConversationCommand);
-        var dispatchJson = dispatchCommand is null
-            ? null
-            : JsonSerializer.Serialize(dispatchCommand, ConversationContractsJsonContext.Default.ConversationCommand);
-
-        // Registered BEFORE the transition is persisted: once durable state says a dispatch is
-        // owed, a reminder must already exist to guarantee that owed send is retried even if this
-        // activation never repairs it itself.
-        if (dispatchCommand is not null)
-            await this.RegisterOrUpdateReminder(OutboxReminderName, OutboxReminderDueTime, OutboxReminderPeriod);
-
-        checkpoint.State.PendingTransition =
-            new PendingConversationTransition(plannedJson, commandJson, DispatchState.NotDispatched, notifyMissionRun, dispatchJson);
-        await checkpoint.WriteStateAsync();
-
-        var stored = await eventStore.AppendAsync(Address, plannedEvent, commandJson, ct);
-        await AdvanceAsync(stored, notifyMissionRun);
-        await CompleteDispatchAndClearAsync(ct);
-        return stored;
-    }
-
-    // The event-append/snapshot/notify half of one transition. PendingTransition is deliberately
-    // NOT cleared here — CompleteDispatchAndClearAsync clears it only once any owed dispatch has
-    // been sent and broker-accepted, so a crash between these two steps always has a durable
-    // record of exactly what is still owed. AppendAsync is idempotent and ApplyDurableEventAsync's
-    // effect is a pure function of (Kind, RunStatus), so re-running this method is always safe.
-    private async Task AdvanceAsync(ConversationEvent stored, bool notifyMissionRun)
-    {
-        checkpoint.State.LastSequence = Math.Max(checkpoint.State.LastSequence, stored.Sequence);
-        ApplySnapshotFields(stored);
-        checkpoint.State.UpdatedAtUtc = stored.OccurredAtUtc;
-        await checkpoint.WriteStateAsync();
-
-        // Published only after the checkpoint write above is durable, and only once per call —
-        // including on repair, which can therefore emit a harmless duplicate live notification for
-        // an event the client may have already rendered; its event ID/sequence makes that safe.
-        notifier.Publish(Address, stored);
-
-        if (notifyMissionRun && stored.RunId is { } runId)
+        for (var attempt = 1; ; attempt++)
         {
-            var runGrain = grainFactory.GetGrain<IMissionRunGrain>(MissionRunGrainKey(checkpoint.State.TenantId, runId));
-            await runGrain.ApplyDurableEventAsync(
-                new MissionRunEventInput(stored.EventId, runId, stored.ConversationId, stored.Kind, stored.RunStatus));
+            var decision = await decide();
+            if (decision.Transition is not { } transition)
+            {
+                await DrainOutboxAsync(unregisterWhenEmpty: false);
+                return decision.Result;
+            }
+
+            await ValidateTransitionAsync(transition);
+
+            // Registered BEFORE the raise: once durable state says a command is owed, a reminder
+            // already exists to retry it even if this activation never sends it itself.
+            if (transition.Facts.Any(fact => fact is DispatchOwed))
+                await this.RegisterOrUpdateReminder(OutboxReminderName, OutboxReminderDueTime, OutboxReminderPeriod);
+
+            if (await RaiseConditionalEvent(transition))
+            {
+                PublishConfirmed(transition);
+                await DrainOutboxAsync(unregisterWhenEmpty: false);
+                return decision.Result;
+            }
+
+            if (attempt == 2)
+                throw new InvalidOperationException(
+                    $"Conversation '{Address}' lost two consecutive conditional commits; retry the message.");
         }
     }
 
-    // Sends the owed dispatch (a resend when DispatchState is still NotDispatched is safe — the
-    // queue dedupes on MessageId), persists BrokerAccepted so recovery never resends after this,
-    // then clears PendingTransition and unregisters the outbox reminder only once that clear is
-    // durable.
-    private async Task CompleteDispatchAndClearAsync(CancellationToken ct)
+    /// <summary>
+    /// The containment for writes Orleans would otherwise retry forever (D7, D13): every event id is
+    /// unrecorded, every string fits its Table property, and the next state fits its row. A failure
+    /// here throws at the grain boundary, before anything reaches storage. Command paths reject a
+    /// client-caused violation as a typed outcome during their decision, so on a command path this
+    /// is only a backstop; on the runner-progress path the throw is the rejection (dead-letter).
+    /// </summary>
+    private async Task ValidateTransitionAsync(ConversationTransition transition)
     {
-        var pending = checkpoint.State.PendingTransition;
-        if (pending is null)
-            return;
-
-        var owesDispatch = pending.DispatchCommandJson is not null;
-
-        if (pending.DispatchCommandJson is { } dispatchJson && pending.DispatchState == DispatchState.NotDispatched)
+        foreach (var item in transition.Events)
         {
-            var dispatchCommand = JsonSerializer.Deserialize(dispatchJson, ConversationContractsJsonContext.Default.ConversationCommand)
-                ?? throw new InvalidOperationException("Pending DispatchCommandJson deserialized to null.");
-
-            // Every command is stamped with the conversation's owner at dispatch, so start,
-            // resume, retry, and outbox-resend commands all reach forge-runner with the member it
-            // settles each run segment to (Phase 52.1). Accepted/stored command JSON is unchanged.
-            await dispatcher.SendAsync(Address, dispatchCommand with { MemberId = Address.MemberId }, ct);
-
-            checkpoint.State.PendingTransition = pending with { DispatchState = DispatchState.BrokerAccepted };
-            await checkpoint.WriteStateAsync();
+            var byteCount = Encoding.UTF8.GetByteCount(item.EventJson);
+            var @event = DeserializeEvent(item.EventJson);
+            if (byteCount > ConversationJsonLimits.MaxInlineEventJsonBytes)
+                throw new InvalidOperationException(
+                    $"ConversationEvent {@event.EventId} serializes to {byteCount} bytes, exceeding the " +
+                    $"{ConversationJsonLimits.MaxInlineEventJsonBytes}-byte inline limit.");
+            if (item.AcceptedCommandJson is { } commandJson &&
+                Encoding.UTF8.GetByteCount(commandJson) > ConversationJsonLimits.MaxStartCommandJsonBytes)
+                throw new InvalidOperationException(
+                    $"The command accepted with event {@event.EventId} exceeds the {ConversationJsonLimits.MaxStartCommandJsonBytes}-byte limit.");
+            if (await eventStore.FindByEventIdAsync(Address, @event.EventId, CancellationToken.None) is not null)
+                throw new InvalidOperationException(
+                    $"Event {@event.EventId} was already recorded with different content — refusing to " +
+                    "silently accept a mismatched retry.");
         }
 
-        checkpoint.State.PendingTransition = null;
-        await checkpoint.WriteStateAsync();
+        var stateBytes = ConversationStateCodec.Serialize(ConversationStateCodec.NextState(State, [transition])).Length;
+        if (stateBytes > ConversationJsonLimits.MaxStateJsonBytes)
+            throw new InvalidOperationException(
+                $"Conversation '{Address}' state would be {stateBytes} bytes, exceeding the " +
+                $"{ConversationJsonLimits.MaxStateJsonBytes}-byte limit.");
+    }
 
-        if (owesDispatch)
+    /// <summary>Only a confirmed transition's own events are published (D11); an ambiguous commit
+    /// publishes nothing, and a subscriber catches up from the Table.</summary>
+    private void PublishConfirmed(ConversationTransition transition)
+    {
+        foreach (var item in transition.Events)
+            notifier.Publish(Address, DeserializeEvent(item.EventJson));
+    }
+
+    /// <summary>
+    /// Sends every owed mission command (a resend is safe: the queue dedupes on <c>MessageId</c> =
+    /// <c>CommandId</c>), recording each as sent. A send failure propagates — the command stays owed
+    /// and the reminder retries it. A lost <see cref="DispatchSent"/> commit stops the drain; the
+    /// freshly read state and the reminder handle whatever remains.
+    /// </summary>
+    private async Task DrainOutboxAsync(bool unregisterWhenEmpty)
+    {
+        var sentAny = false;
+        foreach (var owed in State.OwedDispatches.ToArray())
         {
-            var reminder = await this.GetReminder(OutboxReminderName);
-            if (reminder is not null)
-                await this.UnregisterReminder(reminder);
+            var command = JsonSerializer.Deserialize(owed.CommandJson, ConversationContractsJsonContext.Default.ConversationCommand)
+                ?? throw new InvalidOperationException("Owed command JSON deserialized to null.");
+
+            // Every command is stamped with the conversation's owner at dispatch, so forge-runner
+            // settles each run segment to that member (Phase 52.1). The owed JSON is unchanged.
+            await dispatcher.SendAsync(Address, command with { MemberId = Address.MemberId }, CancellationToken.None);
+            sentAny = true;
+
+            if (!await RaiseConditionalEvent(new ConversationTransition([], [new DispatchSent(owed.CommandId)], null)))
+                return;
+        }
+
+        if ((sentAny || unregisterWhenEmpty) && State.OwedDispatches.Count == 0)
+            await UnregisterOutboxReminderAsync();
+    }
+
+    private async Task UnregisterOutboxReminderAsync()
+    {
+        var reminder = await this.GetReminder(OutboxReminderName);
+        if (reminder is not null)
+            await this.UnregisterReminder(reminder);
+    }
+
+    /// <summary>Plans a new run: the <c>UserMessage</c> (its event id is the command id, and its
+    /// receipt carries the accepted command) and the paired <c>RunStatus(Queued)</c> at the next two
+    /// sequences, the retained start command, and the owed StartMission send — one transition, so
+    /// the pair can never be split. The fixed start-command bound and the user message's inline
+    /// event bound are both checked here, so a too-large goal is a typed Invalid on every start path.</summary>
+    private Decision<ConversationCommandOutcomeResult> PlanRunStart(ConversationCommand command, params ConversationFact[] leadingFacts)
+    {
+        var commandJson = JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand);
+        var byteCount = Encoding.UTF8.GetByteCount(commandJson);
+        if (byteCount > ConversationJsonLimits.MaxStartCommandJsonBytes)
+            return CommandOutcome(ConversationCommandOutcome.Invalid,
+                $"Start command JSON ({byteCount} bytes) exceeds the {ConversationJsonLimits.MaxStartCommandJsonBytes}-byte limit.");
+
+        var now = DateTimeOffset.UtcNow;
+        var userMessage = new ConversationEvent(
+            command.CommandId, 1, Address.ConversationId, command.RunId, State.LastSequence + 1,
+            ConversationEventKind.UserMessage, ConversationParticipant.User, null, command.Goal, null,
+            null, null, null, null, null, now);
+        if (!FitsInline(userMessage, out var userMessageBytes))
+            return CommandOutcome(ConversationCommandOutcome.Invalid,
+                $"The user message ({userMessageBytes} bytes as an event) exceeds the " +
+                $"{ConversationJsonLimits.MaxInlineEventJsonBytes}-byte inline limit.");
+        var queued = new ConversationEvent(
+            Guid.NewGuid(), 1, Address.ConversationId, command.RunId, userMessage.Sequence + 1,
+            ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, null,
+            null, null, null, null, ConversationRunStatus.Queued, now);
+        var started = new RunStarted(commandJson, command.Launch?.Package is null ? null : command.CommandId);
+        var transition = new ConversationTransition(
+            [new ConversationTransitionEvent(SerializeEvent(userMessage), commandJson), ToTransitionEvent(queued)],
+            [.. leadingFacts, started, new DispatchOwed(command.CommandId, commandJson)], now);
+
+        return new(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
+                new ConversationCommandAcceptance(Address.ConversationId, command.RunId, queued.Sequence,
+                    ConversationRunStatus.Queued, command.TurnId), null),
+            transition);
+    }
+
+    /// <summary>Whether an event fits the inline bound however it is finally sequenced and stamped:
+    /// sized at the widest sequence and timestamp, so a re-decided commit can never cross the bound
+    /// a command path already checked. <paramref name="byteCount"/> is that worst-case size.</summary>
+    private static bool FitsInline(ConversationEvent @event, out int byteCount)
+    {
+        byteCount = Encoding.UTF8.GetByteCount(SerializeEvent(
+            @event with { Sequence = long.MaxValue, OccurredAtUtc = DateTimeOffset.MaxValue }));
+        return byteCount <= ConversationJsonLimits.MaxInlineEventJsonBytes;
+    }
+
+    private static ConversationEvent ProgressEvent(ConversationProgress progress, long sequence) => new(
+        progress.EventId, 1, progress.ConversationId, progress.RunId, sequence,
+        progress.Kind, progress.Participant, progress.Attempt, progress.Text, progress.Reason,
+        progress.Approval, progress.ToolRequest, progress.ToolResult, progress.Artifact, progress.RunStatus,
+        progress.OccurredAtUtc, MissionHandsRequest: progress.MissionHandsRequest);
+
+    private static ConversationTransition EventTransition(ConversationEvent @event, params ConversationFact[] facts) =>
+        new([ToTransitionEvent(@event)], facts, @event.OccurredAtUtc);
+
+    private static ConversationTransitionEvent ToTransitionEvent(ConversationEvent @event) => new(SerializeEvent(@event), null);
+
+    private static DispatchOwed Owed(ConversationCommand command) =>
+        new(command.CommandId, JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand));
+
+    private static Decision<ConversationCommandOutcomeResult> CommandOutcome(ConversationCommandOutcome outcome, string? reason) =>
+        Done(new ConversationCommandOutcomeResult(outcome, null, reason));
+
+    private static ConversationProgressAcceptance ProgressRejected(string reason) =>
+        new(ConversationProgressOutcome.Rejected, null, reason);
+
+    private static string SerializeEvent(ConversationEvent @event) =>
+        JsonSerializer.Serialize(@event, ConversationContractsJsonContext.Default.ConversationEvent);
+
+    private static ConversationEvent DeserializeEvent(string json) =>
+        JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.ConversationEvent)
+        ?? throw new InvalidOperationException("Transition EventJson deserialized to null.");
+
+    // -- Journaled-grain plumbing: the pure fold and the CustomStorage adapter (D2, D4) --
+
+    protected override void TransitionState(ConversationState state, ConversationTransition @event) => state.Apply(@event);
+
+    async Task<KeyValuePair<int, ConversationState>> ICustomStorageInterface<ConversationState, ConversationTransition>.ReadStateFromStorage()
+    {
+        var stored = await eventStore.ReadStateAsync(Address, CancellationToken.None);
+        _stateToken = stored.Token;
+        return new(stored.Version, stored.State);
+    }
+
+    /// <summary>One entity-group transaction per batch. False means the stored version moved; Orleans
+    /// then re-reads and drops the conditional event. Any other failure is logged and rethrown —
+    /// Orleans retries it with backoff (D9); pre-validation keeps permanent failures from reaching here.</summary>
+    async Task<bool> ICustomStorageInterface<ConversationState, ConversationTransition>.ApplyUpdatesToStorage(
+        IReadOnlyList<ConversationTransition> updates, int expectedVersion)
+    {
+        if ((_stateToken?.Version ?? 0) != expectedVersion)
+            return false;
+
+        try
+        {
+            var token = await eventStore.CommitAsync(Address, _stateToken, State, updates, CancellationToken.None);
+            if (token is null)
+                return false;
+
+            _stateToken = token;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Conversation {Address} failed to commit {Count} transition(s) at version {Version}.",
+                Address, updates.Count, expectedVersion);
+            throw;
         }
     }
 
-    private void ApplySnapshotFields(ConversationEvent stored)
-    {
-        switch (stored.Kind)
-        {
-            case ConversationEventKind.RunStatus:
-                checkpoint.State.Status = stored.RunStatus!.Value;
-                var terminal = IsTerminal(stored.RunStatus.Value);
-                checkpoint.State.ActiveRunId = terminal ? null : stored.RunId;
-                if (terminal)
-                    checkpoint.State.ActiveStartCommandJson = null;
-                break;
-            case ConversationEventKind.ParticipantMessage when checkpoint.State.Purpose == ConversationPurpose.Evaluation &&
-                stored.RunId == checkpoint.State.EvaluationTurnAttemptId:
-                checkpoint.State.EvaluationTerminalSummary = stored.Text;
-                break;
-            case ConversationEventKind.Error when checkpoint.State.Purpose == ConversationPurpose.Evaluation &&
-                stored.RunId == checkpoint.State.EvaluationTurnAttemptId:
-                checkpoint.State.EvaluationTerminalReason = stored.Reason;
-                break;
-            case ConversationEventKind.ToolRequested:
-                checkpoint.State.ExpectedToolRequestId = stored.ToolRequest?.RequestId;
-                checkpoint.State.Status = ConversationRunStatus.WaitingForTool;
-                break;
-            case ConversationEventKind.ToolResult:
-                checkpoint.State.ExpectedToolRequestId = null;
-                break;
-        }
-    }
-
-    private static bool IsTerminal(ConversationRunStatus status) => status is
-        ConversationRunStatus.Completed or ConversationRunStatus.Rejected or
-        ConversationRunStatus.Interrupted or ConversationRunStatus.Failed;
-
-    private bool Exists => !string.IsNullOrEmpty(checkpoint.State.MissionRef) ||
-        (checkpoint.State.Purpose is ConversationPurpose.ProjectMission or ConversationPurpose.MissionConversation or ConversationPurpose.Evaluation &&
-         checkpoint.State.ProjectId is not null);
+    private bool Exists => !string.IsNullOrEmpty(State.MissionRef) ||
+        (State.Purpose is ConversationPurpose.ProjectMission or ConversationPurpose.MissionConversation or ConversationPurpose.Evaluation &&
+         State.ProjectId is not null);
 
     private static bool ValidMissionHandsLaunch(DurableMissionLaunch launch)
     {
@@ -1623,6 +1511,4 @@ public sealed class ConversationGrain(
     private static T? DeserializeMissionHands<T>(string? json,
         System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> type) where T : class =>
         string.IsNullOrWhiteSpace(json) ? null : JsonSerializer.Deserialize(json, type);
-
-    private static string MissionRunGrainKey(string tenantId, Guid runId) => $"{tenantId}|{runId:N}";
 }

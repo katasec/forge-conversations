@@ -63,14 +63,14 @@ public static class ConversationApiEndpoints
     /// calling member, so another member's id reads as not found.</summary>
     private static void MapQueryRoutes(RouteGroupBuilder api)
     {
-        api.MapGet("/conversations/{conversationId}", (string conversationId, HttpContext http, IGrainFactory grains) =>
-            GetConversationAsync(MemberOf(http), conversationId, grains));
+        api.MapGet("/conversations/{conversationId}", (string conversationId, HttpContext http, IGrainFactory grains, ConversationBodyHydrator hydrator) =>
+            ProjectRouteAsync(() => GetConversationAsync(MemberOf(http), conversationId, grains, hydrator)));
         api.MapGet("/conversations/{conversationId}/events", (string conversationId, string? after, bool? deltas, HttpContext http, IGrainFactory grains, ConversationSseWriter sseWriter, CancellationToken ct) =>
             StreamEventsAsync(MemberOf(http), conversationId, after, deltas == true, grains, sseWriter, http.Response, ct));
         api.MapGet("/mission-conversations/{projectId}", (string projectId, HttpContext http, IGrainFactory grains, IProjectMissionConversationDirectoryStore directory) =>
             ProjectRouteAsync(() => ListMissionConversationsAsync(MemberOf(http), projectId, grains, directory)));
-        api.MapGet("/evaluations/{evaluationResultId}", (string evaluationResultId, HttpContext http, IGrainFactory grains) =>
-            ProjectRouteAsync(() => GetEvaluationAsync(MemberOf(http), evaluationResultId, grains)));
+        api.MapGet("/evaluations/{evaluationResultId}", (string evaluationResultId, HttpContext http, IGrainFactory grains, ConversationBodyHydrator hydrator) =>
+            ProjectRouteAsync(() => GetEvaluationAsync(MemberOf(http), evaluationResultId, grains, hydrator)));
         api.MapGet("/conversations/{containerId}/runs", (string containerId, string? anchor, string? before, HttpContext http, IGrainFactory grains) =>
             ProjectRouteAsync(() => ReadProjectRunsAsync(MemberOf(http), containerId, anchor, before, grains)));
         api.MapGet("/conversations/{containerId}/runs/{runId}", (string containerId, string runId, HttpContext http, IGrainFactory grains) =>
@@ -81,8 +81,11 @@ public static class ConversationApiEndpoints
             ProjectRouteAsync(() => ReadProjectCommandAsync(MemberOf(http), containerId, commandId, grains)));
         // A POST because its request carries the attachment lease, but it only reads (it may
         // repair a pending transition, as every grain activation does).
-        api.MapPost("/mission-hands/work", (GetMissionHandsWorkRequest request, HttpContext http, IGrainFactory grains) =>
-            ProjectRouteAsync(() => GetMissionHandsWorkAsync(MemberOf(http), request, grains)));
+        api.MapPost("/mission-hands/work", (GetMissionHandsWorkRequest request, HttpContext http, IGrainFactory grains, ConversationBodyHydrator hydrator) =>
+            ProjectRouteAsync(() => GetMissionHandsWorkAsync(MemberOf(http), request, grains, hydrator)));
+        // Phase 54 B10: forge-runner reads a command's bodies here, as the conversation's member.
+        api.MapGet(ConversationBodies.RouteTemplate, (string conversationId, string bodyId, HttpContext http, IConversationBodyStore bodies, CancellationToken ct) =>
+            ProjectRouteAsync(() => ReadBodyAsync(MemberOf(http), conversationId, bodyId, bodies, ct)));
     }
 
     // ═══════════════════════════ Transport-neutral message handlers ═══════════════════════════
@@ -91,10 +94,10 @@ public static class ConversationApiEndpoints
     // potentially something else later — maps to its own transport's status/error shape.
 
     public static async Task<ConversationCommandOutcomeResult> HandleStartConversationAsync(
-        Guid memberId, StartConversationRequest request, IGrainFactory grainFactory)
+        Guid memberId, StartConversationIngress request, IGrainFactory grainFactory)
     {
         if (request.CommandId == Guid.Empty || string.IsNullOrEmpty(request.MissionRef) ||
-            string.IsNullOrEmpty(request.Goal) || request.Capabilities is null)
+            request.Goal is null || request.Capabilities is null)
             return Invalid("commandId, missionRef, and goal are required, and capabilities must be a non-null array.");
 
         if (request.MissionRef != SupportedMissionRef)
@@ -116,9 +119,9 @@ public static class ConversationApiEndpoints
     }
 
     public static async Task<ConversationCommandOutcomeResult> HandleSubmitCommandAsync(
-        Guid memberId, SubmitConversationCommandRequest request, IGrainFactory grainFactory)
+        Guid memberId, SubmitConversationCommandIngress request, IGrainFactory grainFactory)
     {
-        if (request.ConversationId == Guid.Empty || request.CommandId == Guid.Empty || string.IsNullOrEmpty(request.Text))
+        if (request.ConversationId == Guid.Empty || request.CommandId == Guid.Empty || request.Text is null)
             return Invalid("conversationId, commandId, and text are required.");
 
         var address = ConversationAddress.ForMember(memberId, request.ConversationId);
@@ -127,11 +130,11 @@ public static class ConversationApiEndpoints
         if (await TryGetExistingSnapshotAsync(grain) is null)
             return new ConversationCommandOutcomeResult(ConversationCommandOutcome.NotFound, null, "Conversation not found.");
 
-        return await grain.AcceptFollowupCommandAsync(new ConversationFollowupCommandInput(request.CommandId, request.Text));
+        return await grain.AcceptFollowupCommandAsync(new ConversationFollowupCommandInput(request.CommandId, ConversationBodyJson.Serialize(request.Text)!));
     }
 
     public static async Task<ConversationCommandOutcomeResult> HandleSubmitToolResultAsync(
-        Guid memberId, SubmitToolResultRequest request, IGrainFactory grainFactory)
+        Guid memberId, SubmitToolResultIngress request, IGrainFactory grainFactory)
     {
         if (request.ConversationId == Guid.Empty || request.CommandId == Guid.Empty ||
             request.ToolRequestId == Guid.Empty || request.Content is null)
@@ -144,16 +147,16 @@ public static class ConversationApiEndpoints
             return new ConversationCommandOutcomeResult(ConversationCommandOutcome.NotFound, null, "Conversation not found.");
 
         return await grain.AcceptToolResultAsync(
-            new ConversationToolResultInput(request.CommandId, request.ToolRequestId, request.Content, request.IsError));
+            new ConversationToolResultInput(request.CommandId, request.ToolRequestId, ConversationBodyJson.Serialize(request.Content)!, request.IsError));
     }
 
     /// <summary>Creates a Project's Mission container idempotently. The container and its required
     /// create command are both derived from the stable Project ID, so every retry reaches the same
     /// grain and another caller cannot mint a second container for that Project.</summary>
     public static async Task<ConversationCommandOutcomeResult> HandleCreateProjectMissionContainerAsync(
-        Guid memberId, CreateProjectMissionContainerRequest request, IGrainFactory grainFactory)
+        Guid memberId, CreateProjectMissionContainerIngress request, IGrainFactory grainFactory)
     {
-        if (request.ProjectId == Guid.Empty || request.CommandId == Guid.Empty || string.IsNullOrWhiteSpace(request.ProjectGoal))
+        if (request.ProjectId == Guid.Empty || request.CommandId == Guid.Empty || request.ProjectGoal is null)
             return Invalid("projectId, commandId, and a non-empty projectGoal are required.");
 
         var createCommandId = ConversationDeterministicIds.ProjectMissionContainerCreate(request.ProjectId);
@@ -165,7 +168,7 @@ public static class ConversationApiEndpoints
 
         var grain = grainFactory.GetGrain<IConversationGrain>(address.PartitionKey);
         return await grain.AcceptProjectMissionContainerCreateAsync(
-            new ConversationProjectMissionCreateInput(request.CommandId, request.ProjectId, request.ProjectGoal));
+            new ConversationProjectMissionCreateInput(request.CommandId, request.ProjectId, ConversationBodyJson.Serialize(request.ProjectGoal)!));
     }
 
     /// <summary>Starts one child Mission Run (43.21 task 1). The mission is allow-listed HERE as
@@ -178,10 +181,10 @@ public static class ConversationApiEndpoints
     /// check: the request carries no capability field, so a direct Host caller — the one this
     /// method exists to distrust — has nothing to put a tool declaration in.</summary>
     public static async Task<ConversationCommandOutcomeResult> HandleStartProjectMissionRunAsync(
-        Guid memberId, StartProjectMissionRunRequest request, IGrainFactory grainFactory)
+        Guid memberId, StartProjectMissionRunIngress request, IGrainFactory grainFactory)
     {
         if (request.ContainerId == Guid.Empty || request.CommandId == Guid.Empty ||
-            string.IsNullOrWhiteSpace(request.Mission) || string.IsNullOrWhiteSpace(request.Input))
+            string.IsNullOrWhiteSpace(request.Mission) || request.Input is null)
             return Invalid("containerId, commandId, mission, and non-blank input are required.");
 
         string? packageReason = null;
@@ -193,9 +196,6 @@ public static class ConversationApiEndpoints
         else if (!string.Equals(request.Mission, "Durable", StringComparison.Ordinal) ||
                  !DurableMissionPackageAdmission.TryValidate(request.Launch, out packageReason))
             return Invalid(packageReason ?? "Generic durable runs use the fixed Durable mission reference.");
-
-        if (request.Input.Length > 32_000 || Encoding.UTF8.GetByteCount(request.Input) > (request.Launch is null ? 16_384 : 4_096))
-            return Invalid("Project Mission input exceeds its supported size.");
 
         var address = ConversationAddress.ForMember(memberId, request.ContainerId);
         var grain = grainFactory.GetGrain<IConversationGrain>(address.PartitionKey);
@@ -210,7 +210,7 @@ public static class ConversationApiEndpoints
         // No capabilities are read, because the request has none to read and the grain declares
         // zero for every run on this route.
         return await grain.AcceptProjectMissionRunAsync(
-            new ConversationProjectMissionRunInput(request.CommandId, request.Mission, request.Input,
+            new ConversationProjectMissionRunInput(request.CommandId, request.Mission, ConversationBodyJson.Serialize(request.Input)!,
                 request.Launch is null ? null : JsonSerializer.Serialize(request.Launch, ConversationContractsJsonContext.Default.DurableMissionLaunch)));
     }
 
@@ -226,18 +226,18 @@ public static class ConversationApiEndpoints
                 JsonSerializer.Serialize(request.Launch, ConversationContractsJsonContext.Default.DurableMissionLaunch)));
     }
 
-    public static async Task<ConversationCommandOutcomeResult> HandleStartEvaluationAsync(Guid memberId, StartEvaluationRequest request, IGrainFactory grains)
+    public static async Task<ConversationCommandOutcomeResult> HandleStartEvaluationAsync(Guid memberId, StartEvaluationIngress request, IGrainFactory grains)
     {
         string? reason = null;
         if (request.EvaluationResultId == Guid.Empty || !DurableMissionPackageAdmission.TryValidate(request.Launch, out reason))
             return Invalid(reason ?? "The evaluation request is invalid.");
         var id = ConversationDeterministicIds.EvaluationConversation(request.EvaluationResultId);
         return await grains.GetGrain<IConversationGrain>(ConversationAddress.ForMember(memberId, id).PartitionKey)
-            .AcceptEvaluationCreateAsync(new EvaluationCreateInput(JsonSerializer.Serialize(request, ConversationContractsJsonContext.Default.StartEvaluationRequest)));
+            .AcceptEvaluationCreateAsync(new EvaluationCreateInput(JsonSerializer.Serialize(request, ConversationContractsJsonContext.Default.StartEvaluationIngress)));
     }
 
     public static async Task<GetConversationOutcomeResult> HandleGetConversationAsync(
-        Guid memberId, GetConversationRequest request, IGrainFactory grainFactory)
+        Guid memberId, GetConversationRequest request, IGrainFactory grainFactory, ConversationBodyHydrator hydrator)
     {
         if (request.ConversationId == Guid.Empty)
             return new GetConversationOutcomeResult(ConversationQueryOutcome.Invalid, null, "conversationId is required.");
@@ -245,7 +245,7 @@ public static class ConversationApiEndpoints
         var address = ConversationAddress.ForMember(memberId, request.ConversationId);
         var grain = grainFactory.GetGrain<IConversationGrain>(address.PartitionKey);
 
-        var snapshot = await TryGetExistingSnapshotAsync(grain);
+        var snapshot = await TryGetHydratedSnapshotAsync(grain, address, hydrator);
         return snapshot is null
             ? new GetConversationOutcomeResult(ConversationQueryOutcome.NotFound, null, "Conversation not found.")
             : new GetConversationOutcomeResult(ConversationQueryOutcome.Found, new GetConversationResponse(snapshot), null);
@@ -258,7 +258,7 @@ public static class ConversationApiEndpoints
     /// top of it via <see cref="ConversationSseWriter"/>, which is the one adapter-owned exception
     /// allowed to also read the store directly (for its own subscribe-ordered replay).</summary>
     public static async Task<ReadConversationEventsOutcomeResult> HandleReadConversationEventsAsync(
-        Guid memberId, ReadConversationEventsRequest request, IGrainFactory grainFactory)
+        Guid memberId, ReadConversationEventsRequest request, IGrainFactory grainFactory, ConversationBodyHydrator hydrator)
     {
         if (request.ConversationId == Guid.Empty || request.After < 0)
             return new ReadConversationEventsOutcomeResult(
@@ -271,9 +271,11 @@ public static class ConversationApiEndpoints
             return new ReadConversationEventsOutcomeResult(ConversationQueryOutcome.NotFound, null, "Conversation not found.");
 
         var batch = await grain.ReadAfterAsync(request.After);
-        var events = batch.EventJson
-            .Select(json => JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.ConversationEvent)!)
-            .ToArray();
+        var events = new ConversationEvent[batch.EventJson.Length];
+        for (var i = 0; i < events.Length; i++)
+            events[i] = await hydrator.HydrateAsync(address,
+                JsonSerializer.Deserialize(batch.EventJson[i], ConversationContractsJsonContext.Default.ConversationEvent)!,
+                ConversationBodyJson.DeserializeEvent(batch.BodiesJson[i]), CancellationToken.None);
         return new ReadConversationEventsOutcomeResult(ConversationQueryOutcome.Found, events, null);
     }
 
@@ -285,38 +287,44 @@ public static class ConversationApiEndpoints
         HandleMissionHandsAsync(memberId, request.ConversationId, request, ConversationContractsJsonContext.Default.DetachMissionHandsRequest,
             static (grain, input) => grain.DetachMissionHandsAsync(input), grains);
 
-    public static Task<MissionHandsResult> HandleSubmitMissionHandsResultAsync(Guid memberId, SubmitMissionToolResultRequest request, IGrainFactory grains) =>
-        HandleMissionHandsAsync(memberId, request.ConversationId, request, ConversationContractsJsonContext.Default.SubmitMissionToolResultRequest,
+    public static Task<MissionHandsResult> HandleSubmitMissionHandsResultAsync(Guid memberId, SubmitMissionToolResultIngress request, IGrainFactory grains) =>
+        HandleMissionHandsAsync(memberId, request.ConversationId, request, ConversationContractsJsonContext.Default.SubmitMissionToolResultIngress,
             static (grain, input) => grain.AcceptMissionHandsResultAsync(input), grains);
 
-    public static async Task<MissionHandsWorkItem> HandleGetMissionHandsWorkAsync(Guid memberId, GetMissionHandsWorkRequest request, IGrainFactory grains)
+    /// <summary>The hands work query — the one place Bob reads a request's arguments (B13), hydrated here.</summary>
+    public static async Task<MissionHandsWorkItem> HandleGetMissionHandsWorkAsync(
+        Guid memberId, GetMissionHandsWorkRequest request, IGrainFactory grains, ConversationBodyHydrator hydrator)
     {
         if (request.ConversationId == Guid.Empty)
             return new MissionHandsWorkItem(MissionHandsStatus.AwaitingHands, null, null, null, "conversationId is required.");
-        var grain = grains.GetGrain<IConversationGrain>(ConversationAddress.ForMember(memberId, request.ConversationId).PartitionKey);
+        var address = ConversationAddress.ForMember(memberId, request.ConversationId);
+        var grain = grains.GetGrain<IConversationGrain>(address.PartitionKey);
         var result = await grain.GetMissionHandsWorkAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
             request, ConversationContractsJsonContext.Default.GetMissionHandsWorkRequest)));
-        return JsonSerializer.Deserialize(result.ResultJson, ConversationContractsJsonContext.Default.MissionHandsWorkItem)
+        var item = JsonSerializer.Deserialize(result.ResultJson, ConversationContractsJsonContext.Default.MissionHandsWorkItem)
             ?? throw new InvalidOperationException("Mission hands grain returned an invalid work item.");
+        return await hydrator.HydrateAsync(address, item, ConversationBodyJson.Reference(result.ArgumentsBodyJson), CancellationToken.None);
     }
 
-    public static async Task<MissionHandsWorkItem> HandleClaimMissionHandsWorkAsync(Guid memberId, ClaimMissionHandsWorkRequest request, IGrainFactory grains)
+    /// <summary>A claim acknowledges only (B13): status, reason, and — for the winning claim — the
+    /// request id. Bob then reads the work item through <see cref="HandleGetMissionHandsWorkAsync"/>.</summary>
+    public static async Task<ClaimMissionHandsWorkResponse> HandleClaimMissionHandsWorkAsync(Guid memberId, ClaimMissionHandsWorkRequest request, IGrainFactory grains)
     {
         if (request.ConversationId == Guid.Empty)
-            return new MissionHandsWorkItem(MissionHandsStatus.AwaitingHands, null, null, null, "conversationId is required.");
+            return new ClaimMissionHandsWorkResponse(MissionHandsStatus.AwaitingHands, "conversationId is required.", null);
         var grain = grains.GetGrain<IConversationGrain>(ConversationAddress.ForMember(memberId, request.ConversationId).PartitionKey);
         var result = await grain.ClaimMissionHandsWorkAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
             request, ConversationContractsJsonContext.Default.ClaimMissionHandsWorkRequest)));
-        return JsonSerializer.Deserialize(result.ResultJson, ConversationContractsJsonContext.Default.MissionHandsWorkItem)
-            ?? throw new InvalidOperationException("Mission hands grain returned an invalid work item.");
+        return JsonSerializer.Deserialize(result.ResultJson, ConversationContractsJsonContext.Default.ClaimMissionHandsWorkResponse)
+            ?? throw new InvalidOperationException("Mission hands grain returned an invalid claim.");
     }
 
     public static Task<MissionHandsResult> HandleBeginMissionHandsConfirmationAsync(Guid memberId, BeginMissionHandsConfirmationRequest request, IGrainFactory grains) =>
         HandleMissionHandsAsync(memberId, request.ConversationId, request, ConversationContractsJsonContext.Default.BeginMissionHandsConfirmationRequest,
             static (grain, input) => grain.BeginMissionHandsConfirmationAsync(input), grains);
 
-    public static Task<MissionHandsResult> HandleCancelMissionHandsAttemptAsync(Guid memberId, CancelMissionHandsAttemptRequest request, IGrainFactory grains) =>
-        HandleMissionHandsAsync(memberId, request.ConversationId, request, ConversationContractsJsonContext.Default.CancelMissionHandsAttemptRequest,
+    public static Task<MissionHandsResult> HandleCancelMissionHandsAttemptAsync(Guid memberId, CancelMissionHandsAttemptIngress request, IGrainFactory grains) =>
+        HandleMissionHandsAsync(memberId, request.ConversationId, request, ConversationContractsJsonContext.Default.CancelMissionHandsAttemptIngress,
             static (grain, input) => grain.CancelMissionHandsAttemptAsync(input), grains);
 
     public static Task<MissionHandsResult> HandleRecoverMissionHandsInFlightAsync(Guid memberId, RecoverMissionHandsInFlightRequest request, IGrainFactory grains) =>
@@ -357,17 +365,18 @@ public static class ConversationApiEndpoints
         return Results.Ok(new ListMissionConversationsResponse([.. valid]));
     }
 
-    private static async Task<IResult> GetEvaluationAsync(Guid memberId, string evaluationResultId, IGrainFactory grains)
+    private static async Task<IResult> GetEvaluationAsync(Guid memberId, string evaluationResultId, IGrainFactory grains, ConversationBodyHydrator hydrator)
     {
         if (!TryParseRouteId(evaluationResultId, out var id)) return ProjectError("invalidRequest", "evaluationResultId is required.", 400);
-        var projection = await EvaluationProjectionAsync(memberId, id, grains);
+        var projection = await EvaluationProjectionAsync(memberId, id, grains, hydrator);
         return projection.ConversationId == Guid.Empty ? ProjectError("notFound", "Evaluation not found.", 404) : Results.Ok(new GetEvaluationResponse(projection));
     }
 
-    internal static async Task<EvaluationProjection> EvaluationProjectionAsync(Guid memberId, Guid resultId, IGrainFactory grains)
+    internal static async Task<EvaluationProjection> EvaluationProjectionAsync(Guid memberId, Guid resultId, IGrainFactory grains, ConversationBodyHydrator hydrator)
     {
         var conversationId = ConversationDeterministicIds.EvaluationConversation(resultId);
-        var snapshot = await TryGetExistingSnapshotAsync(grains.GetGrain<IConversationGrain>(ConversationAddress.ForMember(memberId, conversationId).PartitionKey));
+        var address = ConversationAddress.ForMember(memberId, conversationId);
+        var snapshot = await TryGetHydratedSnapshotAsync(grains.GetGrain<IConversationGrain>(address.PartitionKey), address, hydrator);
         if (snapshot?.Purpose != ConversationPurpose.Evaluation || snapshot.EvaluationResultId != resultId || snapshot.EvaluationTurnId is not { } turn || snapshot.EvaluationTurnAttemptId is not { } attempt)
             return new EvaluationProjection(resultId, Guid.Empty, Guid.Empty, Guid.Empty, false, null, null, null, null);
         var terminal = snapshot.Status is ConversationRunStatus.Completed or ConversationRunStatus.Failed or ConversationRunStatus.Interrupted or ConversationRunStatus.Rejected;
@@ -423,20 +432,34 @@ public static class ConversationApiEndpoints
 
     /// <summary>A lease poll. Another member's conversation reads as not found; a stale or missing
     /// lease on the member's own conversation stays an ordinary typed poll result.</summary>
-    private static async Task<IResult> GetMissionHandsWorkAsync(Guid memberId, GetMissionHandsWorkRequest request, IGrainFactory grains)
+    private static async Task<IResult> GetMissionHandsWorkAsync(Guid memberId, GetMissionHandsWorkRequest request, IGrainFactory grains,
+        ConversationBodyHydrator hydrator)
     {
         if (request.ConversationId != Guid.Empty &&
             await TryGetExistingSnapshotAsync(MemberGrain(memberId, request.ConversationId, grains)) is null)
             return ProjectError("notFound", "Conversation not found.", StatusCodes.Status404NotFound);
-        return Results.Ok(await HandleGetMissionHandsWorkAsync(memberId, request, grains));
+        return Results.Ok(await HandleGetMissionHandsWorkAsync(memberId, request, grains, hydrator));
     }
 
-    private static async Task<IResult> GetConversationAsync(Guid memberId, string conversationId, IGrainFactory grainFactory)
+    /// <summary>The raw bytes of one committed body in the member's own conversation (B10). The
+    /// path is built from the calling member, so another member's body — like a staged-only or
+    /// unknown one — is not found. No grain call: the Host reads its own store.</summary>
+    private static async Task<IResult> ReadBodyAsync(Guid memberId, string conversationId, string bodyId, IConversationBodyStore bodies, CancellationToken ct)
+    {
+        if (!TryParseRouteId(conversationId, out var conversation) || !TryParseRouteId(bodyId, out var body))
+            return ProjectError("invalidRequest", "Conversation and body ids are required.", StatusCodes.Status400BadRequest);
+        var bytes = await bodies.ReadRawAsync(ConversationAddress.ForMember(memberId, conversation), body, ct);
+        return bytes is null
+            ? ProjectError("notFound", "The body was not found.", StatusCodes.Status404NotFound)
+            : Results.Bytes(bytes, "text/plain; charset=utf-8");
+    }
+
+    private static async Task<IResult> GetConversationAsync(Guid memberId, string conversationId, IGrainFactory grainFactory, ConversationBodyHydrator hydrator)
     {
         if (!TryParseRouteId(conversationId, out var id))
             return BadRequest("conversationId must be a valid, non-empty GUID.");
 
-        var result = await HandleGetConversationAsync(memberId, new GetConversationRequest(id), grainFactory);
+        var result = await HandleGetConversationAsync(memberId, new GetConversationRequest(id), grainFactory, hydrator);
         return result.Outcome switch
         {
             ConversationQueryOutcome.Found => Results.Ok(result.Response),
@@ -457,20 +480,10 @@ public static class ConversationApiEndpoints
         if (!string.IsNullOrEmpty(after) && (!long.TryParse(after, out afterSequence) || afterSequence < 0))
             return BadRequest("after must be a non-negative integer.");
 
-        // Validates the message and proves the conversation exists via the SAME real query a
-        // non-HTTP caller would use. ConversationSseWriter then independently replays/subscribes —
-        // it alone also needs the append-race-closing SECOND durable read and the live tail, which
-        // this bounded, one-shot query does not attempt to provide.
-        var queryResult = await HandleReadConversationEventsAsync(memberId, new ReadConversationEventsRequest(id, afterSequence, includeDeltas), grainFactory);
-        var earlyResult = queryResult.Outcome switch
-        {
-            ConversationQueryOutcome.Found => (IResult?)null,
-            ConversationQueryOutcome.NotFound => Results.NotFound(),
-            ConversationQueryOutcome.Invalid => BadRequest(queryResult.Reason),
-            _ => throw new InvalidOperationException($"Unhandled {nameof(ConversationQueryOutcome)} '{queryResult.Outcome}' for events."),
-        };
-        if (earlyResult is not null)
-            return earlyResult;
+        // Existence is proved by the snapshot (Phase 54 B11), not a full event read: the SSE
+        // writer then replays, subscribes, and hydrates on its own.
+        if (await TryGetExistingSnapshotAsync(MemberGrain(memberId, id, grainFactory)) is null)
+            return Results.NotFound();
 
         await sseWriter.WriteAsync(response, ConversationAddress.ForMember(memberId, id), afterSequence, includeDeltas, ct);
         return Results.Empty;
@@ -554,6 +567,10 @@ public static class ConversationApiEndpoints
         {
             return ProjectError("serviceUnavailable", "Project Mission service is temporarily unavailable.", StatusCodes.Status503ServiceUnavailable);
         }
+        catch (ConversationBodyUnavailableException)
+        {
+            return ProjectError("serviceUnavailable", "A stored body could not be read.", StatusCodes.Status503ServiceUnavailable);
+        }
     }
 
     private static int ProjectErrorStatus(string code) => code switch
@@ -572,15 +589,24 @@ public static class ConversationApiEndpoints
     /// container pins none by design (43.21 task 1), so its existence invariant is instead its
     /// purpose paired with a non-null Project ID — checking only the mission would report every
     /// created container as missing.</summary>
-    internal static async Task<ConversationSnapshot?> TryGetExistingSnapshotAsync(IConversationGrain grain)
-    {
-        var result = await grain.GetSnapshotAsync();
-        var snapshot = JsonSerializer.Deserialize(result.SnapshotJson, ConversationContractsJsonContext.Default.ConversationSnapshot)!;
+    internal static async Task<ConversationSnapshot?> TryGetExistingSnapshotAsync(IConversationGrain grain) =>
+        Existing(await grain.GetSnapshotAsync()).Snapshot;
 
+    /// <summary>The existing snapshot with its evaluation bodies read — for serving, never for an
+    /// existence check.</summary>
+    private static async Task<ConversationSnapshot?> TryGetHydratedSnapshotAsync(
+        IConversationGrain grain, ConversationAddress address, ConversationBodyHydrator hydrator)
+    {
+        var (snapshot, slots) = Existing(await grain.GetSnapshotAsync());
+        return snapshot is null ? null : await hydrator.HydrateAsync(address, snapshot, slots, CancellationToken.None);
+    }
+
+    private static (ConversationSnapshot? Snapshot, ConversationSnapshotBodies? Bodies) Existing(ConversationSnapshotResult result)
+    {
+        var snapshot = JsonSerializer.Deserialize(result.SnapshotJson, ConversationContractsJsonContext.Default.ConversationSnapshot)!;
         var exists = !string.IsNullOrEmpty(snapshot.MissionRef) ||
             (snapshot.Purpose is ConversationPurpose.ProjectMission or ConversationPurpose.MissionConversation or ConversationPurpose.Evaluation && snapshot.ProjectId is not null);
-
-        return exists ? snapshot : null;
+        return exists ? (snapshot, ConversationBodyJson.DeserializeSnapshot(result.BodiesJson)) : (null, null);
     }
 
     private static ConversationCommandOutcomeResult Invalid(string reason)

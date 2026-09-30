@@ -54,8 +54,8 @@ public class ConversationSseWriterTests
     public async Task GapTheTableCannotFill_EndsTheStreamWithoutWritingPastIt()
     {
         var store = new StagedEventStore(tableThrough: 2);
-        var channel = Channel.CreateUnbounded<ConversationEvent>();
-        channel.Writer.TryWrite(Event(4)); // Left open: only the gap rule can end this stream.
+        var channel = Channel.CreateUnbounded<ConversationEventRow>();
+        channel.Writer.TryWrite(Row(Event(4))); // Left open: only the gap rule can end this stream.
 
         var (output, logger) = await WriteAsync(store, channel, includeDeltas: false);
 
@@ -68,10 +68,10 @@ public class ConversationSseWriterTests
     }
 
     private static async Task<(string Output, ListLogger Logger)> WriteAsync(
-        StagedEventStore store, Channel<ConversationEvent> live, bool includeDeltas)
+        StagedEventStore store, Channel<ConversationEventRow> live, bool includeDeltas)
     {
         var logger = new ListLogger();
-        var writer = new ConversationSseWriter(store, new SingleChannelNotifier(live), logger);
+        var writer = new ConversationSseWriter(store, new SingleChannelNotifier(live), new ConversationBodyHydrator(new NoBodyStore()), logger);
         var context = new DefaultHttpContext();
         var body = new MemoryStream();
         context.Response.Body = body;
@@ -80,11 +80,11 @@ public class ConversationSseWriterTests
         return (Encoding.UTF8.GetString(body.ToArray()), logger);
     }
 
-    private static Channel<ConversationEvent> Live(params ConversationEvent[] events)
+    private static Channel<ConversationEventRow> Live(params ConversationEvent[] events)
     {
-        var channel = Channel.CreateUnbounded<ConversationEvent>();
+        var channel = Channel.CreateUnbounded<ConversationEventRow>();
         foreach (var item in events)
-            channel.Writer.TryWrite(item);
+            channel.Writer.TryWrite(Row(item));
         channel.Writer.Complete();
         return channel;
     }
@@ -106,6 +106,8 @@ public class ConversationSseWriterTests
         Guid.NewGuid(), 1, Address.ConversationId, null, sequence, ConversationEventKind.ParticipantMessage,
         ConversationParticipant.Forge, null, $"event {sequence}", null, null, null, null, null, null, DateTimeOffset.UnixEpoch);
 
+    private static ConversationEventRow Row(ConversationEvent @event) => new(@event, null);
+
     private static ConversationEvent Delta(long sequence) =>
         Event(sequence) with { Kind = ConversationEventKind.ParticipantDelta };
 
@@ -118,12 +120,12 @@ public class ConversationSseWriterTests
 
         public int Reads => Volatile.Read(ref _reads);
 
-        public async IAsyncEnumerable<ConversationEvent> ReadAfterAsync(
+        public async IAsyncEnumerable<ConversationEventRow> ReadAfterAsync(
             ConversationAddress address, long sequence, [EnumeratorCancellation] CancellationToken ct)
         {
             var through = Interlocked.Increment(ref _reads) <= 2 ? VisibleBeforeLive : tableThrough;
             for (var next = sequence + 1; next <= through; next++)
-                yield return Event(next);
+                yield return Row(Event(next));
             await Task.CompletedTask;
         }
 
@@ -142,18 +144,28 @@ public class ConversationSseWriterTests
             => throw new NotSupportedException();
     }
 
-    private sealed class SingleChannelNotifier(Channel<ConversationEvent> channel) : IConversationEventNotifier
+    private sealed class SingleChannelNotifier(Channel<ConversationEventRow> channel) : IConversationEventNotifier
     {
         public IConversationEventSubscription Subscribe(ConversationAddress address) => new Subscription(channel.Reader);
 
-        public void Publish(ConversationAddress address, ConversationEvent @event) => throw new NotSupportedException();
+        public void Publish(ConversationAddress address, ConversationEventRow row) => throw new NotSupportedException();
 
-        private sealed class Subscription(ChannelReader<ConversationEvent> reader) : IConversationEventSubscription
+        private sealed class Subscription(ChannelReader<ConversationEventRow> reader) : IConversationEventSubscription
         {
-            public ChannelReader<ConversationEvent> Reader => reader;
+            public ChannelReader<ConversationEventRow> Reader => reader;
 
             public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }
+    }
+
+    /// <summary>These events carry no bodies, so the hydrator never reads one.</summary>
+    private sealed class NoBodyStore : IConversationBodyStore
+    {
+        public Task StageAsync(ConversationAddress address, Guid bodyId, int index, ReadOnlyMemory<byte> bytes, CancellationToken ct) => throw new NotSupportedException();
+        public Task<BodyCommitResult> CommitAsync(ConversationAddress address, ConversationBodyReference body, CancellationToken ct) => throw new NotSupportedException();
+        public Task WriteAsync(ConversationAddress address, ConversationBodyReference body, string text, CancellationToken ct) => throw new NotSupportedException();
+        public Task<string> ReadAsync(ConversationAddress address, ConversationBodyReference body, CancellationToken ct) => throw new NotSupportedException();
+        public Task<byte[]?> ReadRawAsync(ConversationAddress address, Guid bodyId, CancellationToken ct) => throw new NotSupportedException();
     }
 
     private sealed class ListLogger : ILogger<ConversationSseWriter>

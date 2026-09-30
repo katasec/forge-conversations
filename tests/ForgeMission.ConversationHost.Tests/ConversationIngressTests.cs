@@ -112,10 +112,14 @@ public class ConversationIngressTests(AzuriteFixture fixture)
         var evaluation = TestLaunches.Evaluation(projectId);
         var evaluated = await Send(ConversationMessageNames.StartEvaluation, evaluation, Json.StartEvaluationRequest);
         Assert.Equal(202, evaluated.Status);
-        Assert.Equal(evaluation.EvaluationResultId, InMemoryIngress.Body(evaluated, Json.StartEvaluationResponse).Projection.EvaluationResultId);
+        // B13: the reply carries ids and status only; the projection is a query.
+        var evaluationReply = InMemoryIngress.Body(evaluated, Json.StartEvaluationResponse);
+        Assert.Equal(evaluation.EvaluationResultId, evaluationReply.EvaluationResultId);
+        Assert.Equal(ConversationDeterministicIds.EvaluationConversation(evaluation.EvaluationResultId), evaluationReply.ConversationId);
 
         Assert.Equal(ConversationMessageNames.All.OrderBy(n => n), seen.Distinct().OrderBy(n => n));
-        Assert.Equal(seen.Count, bus.Replies.Sent.Count); // Exactly one correlated reply per command.
+        // Exactly one correlated reply per command; chunk acknowledgements (202, no body) are separate.
+        Assert.Equal(seen.Count, bus.Replies.Sent.Count(r => r.Reply.BodyJson is not null || r.Reply.Error is not null));
     }
 
     [Fact]
@@ -214,11 +218,13 @@ public class ConversationIngressTests(AzuriteFixture fixture)
     internal static async Task<Guid> RequestToolAsync(ConversationHostInstance host, Guid conversationId, Guid runId)
     {
         var toolRequestId = Guid.NewGuid();
-        using var args = JsonDocument.Parse("""{"path":"mission/notes.md"}""");
+        var eventId = Guid.NewGuid();
+        var arguments = await host.PutAsync(TestMembers.Address(conversationId), eventId, ConversationBodyFields.Arguments,
+            """{"path":"mission/notes.md"}""");
         var requested = new ConversationProgress(
-            Guid.NewGuid(), conversationId, runId, ConversationEventKind.ToolRequested,
+            eventId, conversationId, runId, ConversationEventKind.ToolRequested,
             ConversationParticipant.Implementer, 1, null, null, null,
-            new ConversationToolRequest(toolRequestId, "read_file", args.RootElement), null, null, null, DateTimeOffset.UtcNow);
+            new ConversationToolRequestWire(toolRequestId, "read_file", arguments), null, null, null, DateTimeOffset.UtcNow);
         await host.GetConversationGrain(TestMembers.Address(conversationId))
             .RecordProgressAsync(new ConversationProgressInput(JsonSerializer.Serialize(requested, Json.ConversationProgress)));
         return toolRequestId;

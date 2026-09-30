@@ -60,7 +60,7 @@ public class ConversationProgressDeadLetterHandlerTests(AzuriteFixture fixture)
         var conversationId = Guid.NewGuid();
         var eventId = Guid.NewGuid();
         var delta = new ConversationProgress(eventId, conversationId, Guid.NewGuid(), ConversationEventKind.ParticipantDelta,
-            ConversationParticipant.Forge, 1, "partial", null, null, null, null, null, null, DateTimeOffset.UtcNow);
+            ConversationParticipant.Forge, 1, null, null, null, null, null, null, null, DateTimeOffset.UtcNow, DeltaText: "partial");
         var body = System.Text.Json.JsonSerializer.Serialize(delta, ConversationContractsJsonContext.Default.ConversationProgress);
 
         var result = await handler.HandleAsync(RawMessage(body, sessionId: conversationId.ToString("N"), messageId: eventId.ToString("N")),
@@ -150,11 +150,12 @@ public class ConversationProgressDeadLetterHandlerTests(AzuriteFixture fixture)
         Assert.NotNull(result.FailedFactRejectionReason);
     }
 
-    private static async Task AcceptStartCommandAsync(ConversationHostInstance host, ConversationAddress address, Guid runId)
+    private async Task AcceptStartCommandAsync(ConversationHostInstance host, ConversationAddress address, Guid runId)
     {
         var grain = host.GetConversationGrain(address);
         var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", "goal", [], null);
+            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus",
+            await fixture.BodyAsync(address, "goal"), [], null);
         var json = System.Text.Json.JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand);
         var result = await grain.AcceptCommandAsync(new ConversationCommandInput(json));
         Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);

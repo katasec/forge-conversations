@@ -99,7 +99,8 @@ public sealed class AzuriteFixture : IAsyncLifetime
         });
         builder.Services.AddSingleton<IProjectRunIndexStore, AzureTableProjectRunIndexStore>();
         builder.Services.AddSingleton<IProjectMissionConversationDirectoryStore, AzureTableProjectMissionConversationDirectoryStore>();
-        builder.Services.AddSingleton<IConversationArtifactStore, AzureBlobConversationArtifactStore>();
+        builder.Services.AddSingleton<IConversationBodyStore, AzureBlobConversationBodyStore>();
+        builder.Services.AddSingleton<ConversationBodyHydrator>();
 
         // The small in-memory dispatcher seam the Task 5 spoke calls for in place of a real Azure
         // Service Bus emulator — exposed to tests via ConversationHostInstance.Dispatcher.
@@ -189,7 +190,9 @@ public sealed class ConversationHostInstance(WebApplication app, Uri baseAddress
     public IProjectMissionConversationDirectoryStore MissionConversationDirectory =>
         app.Services.GetRequiredService<IProjectMissionConversationDirectoryStore>();
 
-    public IConversationArtifactStore ArtifactStore => app.Services.GetRequiredService<IConversationArtifactStore>();
+    public IConversationBodyStore Bodies => app.Services.GetRequiredService<IConversationBodyStore>();
+
+    public ConversationBodyHydrator Hydrator => app.Services.GetRequiredService<ConversationBodyHydrator>();
 
     /// <summary>The command reply builder both transports share (Phase 52.1).</summary>
     public ConversationCommandMessages Commands => app.Services.GetRequiredService<ConversationCommandMessages>();

@@ -71,10 +71,10 @@ public class ConversationGrainConcurrencyTests(AzuriteFixture fixture)
         Assert.Equal("wrongPurpose", (await exclusive.WaitAsync(OverlapBound)).ErrorCode);
     }
 
-    private static async Task AcceptStartCommandAsync(IConversationGrain grain, ConversationAddress address)
+    private async Task AcceptStartCommandAsync(IConversationGrain grain, ConversationAddress address)
     {
         var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission, "Janus", "goal", [], null);
+            Guid.NewGuid(), address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
         var result = await grain.AcceptCommandAsync(new ConversationCommandInput(
             JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand)));
         Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);
@@ -94,7 +94,7 @@ public class ConversationGrainConcurrencyTests(AzuriteFixture fixture)
 
         public void Release() => _released.TrySetResult();
 
-        public async IAsyncEnumerable<ConversationEvent> ReadAfterAsync(
+        public async IAsyncEnumerable<ConversationEventRow> ReadAfterAsync(
             ConversationAddress address, long sequence, [EnumeratorCancellation] CancellationToken ct)
         {
             if (Interlocked.Exchange(ref _armed, 0) == 1)

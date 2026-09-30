@@ -7,8 +7,9 @@ namespace ForgeMission.ConversationHost.Grains;
 
 /// <summary>Bounded projection of canonical Project Mission events. It owns no canonical state and
 /// advances at most one 25-event batch per caller, so an old project never turns one request into
-/// an unbounded replay.</summary>
-internal sealed class ProjectRunIndex(IConversationEventStore events, IProjectRunIndexStore index)
+/// an unbounded replay. Every text it serves (run title, input, goal, trace events) is read from its
+/// stored body (Phase 54 Task 8).</summary>
+internal sealed class ProjectRunIndex(IConversationEventStore events, IProjectRunIndexStore index, ConversationBodyHydrator hydrator)
 {
     internal const int AdvanceEventLimit = 25;
     internal const int TraceEventLimit = 200;
@@ -30,7 +31,7 @@ internal sealed class ProjectRunIndex(IConversationEventStore events, IProjectRu
         foreach (var item in batch)
             await FoldAsync(address, item, changed, ct);
 
-        var next = batch[^1].Sequence;
+        var next = batch[^1].Event.Sequence;
         try
         {
             return await index.CommitBatchAsync(address, checkpoint, [.. changed.Values], next, ct);
@@ -53,9 +54,11 @@ internal sealed class ProjectRunIndex(IConversationEventStore events, IProjectRu
     {
         var page = await events.ReadRangeAsync(address, after, through, TraceEventLimit, ct);
         ValidateContiguous(page, after);
-        var scanned = page.Length == 0 ? after : page[^1].Sequence;
-        return new ProjectRunEventPage(address.ConversationId, runId, through, scanned,
-            page.Where(x => x.RunId == runId).ToArray(), scanned < through);
+        var scanned = page.Length == 0 ? after : page[^1].Event.Sequence;
+        var runEvents = new List<ConversationEvent>();
+        foreach (var row in page.Where(x => x.Event.RunId == runId))
+            runEvents.Add(await hydrator.HydrateAsync(address, row, ct));
+        return new ProjectRunEventPage(address.ConversationId, runId, through, scanned, [.. runEvents], scanned < through);
     }
 
     public async Task<ProjectCommandReceipt?> FindCommandAsync(ConversationAddress address, Guid commandId, CancellationToken ct)
@@ -68,13 +71,16 @@ internal sealed class ProjectRunIndex(IConversationEventStore events, IProjectRu
             command.CommandId != commandId || command.ConversationId != address.ConversationId ||
             !IsProjectStart(command) || command.Capabilities.Length != 0 || command.ProjectGoal is null)
             throw new ProjectHistoryInvalidException("Stored Project command is invalid.");
-        return new ProjectCommandReceipt(address.ConversationId, runId, command.MissionRef, command.Goal,
-            command.ProjectGoal, stored.Event.Sequence + 1, ConversationRunStatus.Queued);
+        return new ProjectCommandReceipt(address.ConversationId, runId, command.MissionRef,
+            await hydrator.TextAsync(address, command.Goal, ct) ?? string.Empty,
+            await hydrator.TextAsync(address, command.ProjectGoal, ct) ?? string.Empty,
+            stored.Event.Sequence + 1, ConversationRunStatus.Queued);
     }
 
     private async Task FoldAsync(
-        ConversationAddress address, ConversationEvent item, Dictionary<Guid, ProjectRunSummary> changed, CancellationToken ct)
+        ConversationAddress address, ConversationEventRow row, Dictionary<Guid, ProjectRunSummary> changed, CancellationToken ct)
     {
+        var item = row.Event;
         if (item.RunId is not { } runId)
             return;
 
@@ -91,7 +97,8 @@ internal sealed class ProjectRunIndex(IConversationEventStore events, IProjectRu
                 throw new ProjectHistoryInvalidException("Project run input has no accepted command.");
             var command = DeserializeCommand(stored.AcceptedCommandJson);
             ValidateStart(address, item, command, runId);
-            changed[runId] = new ProjectRunSummary(runId, command.CommandId, command.MissionRef, Title(command.Goal),
+            var input = await hydrator.TextAsync(address, command.Goal, ct) ?? string.Empty;
+            changed[runId] = new ProjectRunSummary(runId, command.CommandId, command.MissionRef, Title(input),
                 item.Sequence, item.Sequence, ConversationRunStatus.Queued, 0, 0, item.OccurredAtUtc);
             return;
         }
@@ -112,12 +119,12 @@ internal sealed class ProjectRunIndex(IConversationEventStore events, IProjectRu
         };
     }
 
-    private static void ValidateContiguous(ConversationEvent[] events, long after)
+    private static void ValidateContiguous(ConversationEventRow[] events, long after)
     {
         var expected = after + 1;
         foreach (var item in events)
         {
-            if (item.Sequence != expected++)
+            if (item.Event.Sequence != expected++)
                 throw new ProjectHistoryInvalidException("Canonical event history is not contiguous.");
         }
     }

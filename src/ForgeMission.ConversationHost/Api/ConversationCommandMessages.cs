@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using ForgeMission.ConversationHost.Grains;
@@ -13,9 +12,16 @@ namespace ForgeMission.ConversationHost.Api;
 /// (Phase 52.1). Commands arrive only over <c>conversation-ingress</c>; each answer is the
 /// <see cref="ConversationReply"/> sent on <c>conversation-reply</c>. Every command runs as the
 /// platform member the trusted edge resolved; a conversation another member owns is not found.
-/// Response bodies are the existing Contracts DTOs, unchanged.
+/// Response bodies are the existing Contracts DTOs, and never carry a body (B13).
+///
+/// Bodies (Phase 54 Task 8): the nine body-bearing commands arrive as <c>*Ingress</c> records whose
+/// body fields are references to chunks this Host already staged. Each body is committed and
+/// verified by <see cref="ConversationBodyIntake"/> before the grain call: invalid → 400
+/// <c>invalidRequest</c>, incomplete → 400 <c>bodyIncomplete</c>, a different body under a reused id →
+/// 409 <c>commandConflict</c>.
 /// </summary>
-public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMissionConversationDirectoryStore directory)
+public sealed class ConversationCommandMessages(
+    IGrainFactory grains, IProjectMissionConversationDirectoryStore directory, IConversationBodyStore bodies)
 {
     private static ConversationContractsJsonContext Json => ConversationContractsJsonContext.Default;
 
@@ -24,30 +30,33 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
     /// for a body that is not that request.</summary>
     public Task<ConversationReply>? DispatchAsync(string messageName, Guid memberId, BinaryData body) => messageName switch
     {
-        ConversationMessageNames.StartConversation => StartConversationAsync(memberId, Read(body, Json.StartConversationRequest)),
-        ConversationMessageNames.SubmitConversationCommand => SubmitConversationCommandAsync(memberId, Read(body, Json.SubmitConversationCommandRequest)),
-        ConversationMessageNames.SubmitToolResult => SubmitToolResultAsync(memberId, Read(body, Json.SubmitToolResultRequest)),
-        ConversationMessageNames.CreateProjectMissionContainer => CreateProjectMissionContainerAsync(memberId, Read(body, Json.CreateProjectMissionContainerRequest)),
-        ConversationMessageNames.StartProjectMissionRun => StartProjectMissionRunAsync(memberId, Read(body, Json.StartProjectMissionRunRequest)),
+        ConversationMessageNames.StartConversation => StartConversationAsync(memberId, Read(body, Json.StartConversationIngress)),
+        ConversationMessageNames.SubmitConversationCommand => SubmitConversationCommandAsync(memberId, Read(body, Json.SubmitConversationCommandIngress)),
+        ConversationMessageNames.SubmitToolResult => SubmitToolResultAsync(memberId, Read(body, Json.SubmitToolResultIngress)),
+        ConversationMessageNames.CreateProjectMissionContainer => CreateProjectMissionContainerAsync(memberId, Read(body, Json.CreateProjectMissionContainerIngress)),
+        ConversationMessageNames.StartProjectMissionRun => StartProjectMissionRunAsync(memberId, Read(body, Json.StartProjectMissionRunIngress)),
         ConversationMessageNames.CreateMissionConversation => CreateMissionConversationAsync(memberId, Read(body, Json.CreateMissionConversationRequest)),
-        ConversationMessageNames.SubmitMissionTurn => SubmitMissionTurnAsync(memberId, Read(body, Json.SubmitMissionTurnRequest)),
+        ConversationMessageNames.SubmitMissionTurn => SubmitMissionTurnAsync(memberId, Read(body, Json.SubmitMissionTurnIngress)),
         ConversationMessageNames.RetryMissionTurn => RetryMissionTurnAsync(memberId, Read(body, Json.RetryMissionTurnRequest)),
         ConversationMessageNames.CancelMissionTurn => CancelMissionTurnAsync(memberId, Read(body, Json.CancelMissionTurnRequest)),
-        ConversationMessageNames.StartEvaluation => StartEvaluationAsync(memberId, Read(body, Json.StartEvaluationRequest)),
+        ConversationMessageNames.StartEvaluation => StartEvaluationAsync(memberId, Read(body, Json.StartEvaluationIngress)),
         ConversationMessageNames.AttachMissionHands => AttachMissionHandsAsync(memberId, Read(body, Json.AttachMissionHandsRequest)),
         ConversationMessageNames.DetachMissionHands => DetachMissionHandsAsync(memberId, Read(body, Json.DetachMissionHandsRequest)),
-        ConversationMessageNames.SubmitMissionHandsResult => SubmitMissionHandsResultAsync(memberId, Read(body, Json.SubmitMissionToolResultRequest)),
+        ConversationMessageNames.SubmitMissionHandsResult => SubmitMissionHandsResultAsync(memberId, Read(body, Json.SubmitMissionToolResultIngress)),
         ConversationMessageNames.ClaimMissionHandsWork => ClaimMissionHandsWorkAsync(memberId, Read(body, Json.ClaimMissionHandsWorkRequest)),
         ConversationMessageNames.BeginMissionHandsConfirmation => BeginMissionHandsConfirmationAsync(memberId, Read(body, Json.BeginMissionHandsConfirmationRequest)),
-        ConversationMessageNames.CancelMissionHandsAttempt => CancelMissionHandsAttemptAsync(memberId, Read(body, Json.CancelMissionHandsAttemptRequest)),
+        ConversationMessageNames.CancelMissionHandsAttempt => CancelMissionHandsAttemptAsync(memberId, Read(body, Json.CancelMissionHandsAttemptIngress)),
         ConversationMessageNames.RecoverMissionHandsInFlight => RecoverMissionHandsInFlightAsync(memberId, Read(body, Json.RecoverMissionHandsInFlightRequest)),
         _ => null,
     };
 
     // ═══════════════════════════════ Legacy conversation commands ═══════════════════════════════
 
-    public async Task<ConversationReply> StartConversationAsync(Guid memberId, StartConversationRequest request)
+    public async Task<ConversationReply> StartConversationAsync(Guid memberId, StartConversationIngress request)
     {
+        if (await AdmitAsync(memberId, ConversationDeterministicIds.Conversation(request.CommandId),
+                [new(request.Goal, request.CommandId, ConversationBodyFields.Goal)], request.Goal) is { } rejected)
+            return rejected;
         var result = await ConversationApiEndpoints.HandleStartConversationAsync(memberId, request, grains);
         return result.Outcome switch
         {
@@ -58,8 +67,13 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
         };
     }
 
-    public async Task<ConversationReply> SubmitConversationCommandAsync(Guid memberId, SubmitConversationCommandRequest request)
+    public async Task<ConversationReply> SubmitConversationCommandAsync(Guid memberId, SubmitConversationCommandIngress request)
     {
+        if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
+            return notFound;
+        if (await AdmitAsync(memberId, request.ConversationId,
+                [new(request.Text, request.CommandId, ConversationBodyFields.Text)], request.Text) is { } rejected)
+            return rejected;
         var result = await ConversationApiEndpoints.HandleSubmitCommandAsync(memberId, request, grains);
         return result.Outcome switch
         {
@@ -70,8 +84,12 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
         };
     }
 
-    public async Task<ConversationReply> SubmitToolResultAsync(Guid memberId, SubmitToolResultRequest request)
+    public async Task<ConversationReply> SubmitToolResultAsync(Guid memberId, SubmitToolResultIngress request)
     {
+        if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
+            return notFound;
+        if (await AdmitAsync(memberId, request.ConversationId, [new(request.Content, request.CommandId, ConversationBodyFields.Content)]) is { } rejected)
+            return rejected;
         var result = await ConversationApiEndpoints.HandleSubmitToolResultAsync(memberId, request, grains);
         return result.Outcome switch
         {
@@ -84,8 +102,11 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
 
     // ═══════════════════════════════════ Project Mission runs ═══════════════════════════════════
 
-    public async Task<ConversationReply> CreateProjectMissionContainerAsync(Guid memberId, CreateProjectMissionContainerRequest request)
+    public async Task<ConversationReply> CreateProjectMissionContainerAsync(Guid memberId, CreateProjectMissionContainerIngress request)
     {
+        if (await AdmitAsync(memberId, ConversationDeterministicIds.Conversation(request.CommandId),
+                [new(request.ProjectGoal, request.CommandId, ConversationBodyFields.ProjectGoal)], request.ProjectGoal) is { } rejected)
+            return rejected;
         var result = await ConversationApiEndpoints.HandleCreateProjectMissionContainerAsync(memberId, request, grains);
         return result.Outcome switch
         {
@@ -97,10 +118,14 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
         };
     }
 
-    public async Task<ConversationReply> StartProjectMissionRunAsync(Guid memberId, StartProjectMissionRunRequest request)
+    public async Task<ConversationReply> StartProjectMissionRunAsync(Guid memberId, StartProjectMissionRunIngress request)
     {
         if (RejectProjectMissionRun(request) is { } rejected)
             return rejected;
+        if (await AdmitAsync(memberId, request.ContainerId, [new(request.Input, request.CommandId, ConversationBodyFields.Input)]) is { } bodyRejected)
+            return bodyRejected;
+        if (string.IsNullOrWhiteSpace(await bodies.ReadAsync(ConversationAddress.ForMember(memberId, request.ContainerId), request.Input, CancellationToken.None)))
+            return Error(400, "invalidRequest", "Project Mission input is invalid.");
 
         var result = await ConversationApiEndpoints.HandleStartProjectMissionRunAsync(memberId, request, grains);
         return result.Outcome switch
@@ -117,8 +142,8 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
     }
 
     /// <summary>The Project run checks whose error codes a surface distinguishes (an unknown
-    /// mission is not the same failure as a malformed package or oversized input).</summary>
-    private static ConversationReply? RejectProjectMissionRun(StartProjectMissionRunRequest request)
+    /// mission is not the same failure as a malformed package or a missing input).</summary>
+    private static ConversationReply? RejectProjectMissionRun(StartProjectMissionRunIngress request)
     {
         string? packageReason = null;
         if (request.Launch is null && !ProjectMissionNames.IsKnown(request.Mission))
@@ -126,7 +151,7 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
         if (request.Launch is not null && (!string.Equals(request.Mission, "Durable", StringComparison.Ordinal) ||
             !DurableMissionPackageAdmission.TryValidate(request.Launch, out packageReason)))
             return Error(400, "invalidRequest", packageReason ?? "The immutable durable package is invalid.");
-        if (string.IsNullOrWhiteSpace(request.Input) || request.Input.Length > 32_000 || Encoding.UTF8.GetByteCount(request.Input) > 16_384)
+        if (request.Input is null)
             return Error(400, "invalidRequest", "Project Mission input is invalid.");
         return null;
     }
@@ -141,8 +166,8 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
                 ? Error(400, "invalidRequest", result.Reason ?? "Invalid Mission Conversation.")
                 : Error(409, "commandConflict", result.Reason ?? "Mission Conversation conflicts.");
 
-        var snapshot = (await ConversationApiEndpoints.HandleGetConversationAsync(
-            memberId, new GetConversationRequest(result.Acceptance!.ConversationId), grains)).Response!.Snapshot;
+        var snapshot = await ConversationApiEndpoints.TryGetExistingSnapshotAsync(Grain(memberId, result.Acceptance!.ConversationId))
+            ?? throw new InvalidOperationException("An accepted Mission Conversation has no snapshot.");
         var summary = new MissionConversationSummary(snapshot.ConversationId, request.ProjectId, snapshot.PinnedLaunch!, snapshot.Status,
             snapshot.LastSequence, snapshot.UpdatedAtUtc);
         await directory.UpsertAsync(ConversationAddress.MemberTenant(memberId), summary, CancellationToken.None);
@@ -150,13 +175,16 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
             Json.CreateMissionConversationResponse);
     }
 
-    public async Task<ConversationReply> SubmitMissionTurnAsync(Guid memberId, SubmitMissionTurnRequest request)
+    public async Task<ConversationReply> SubmitMissionTurnAsync(Guid memberId, SubmitMissionTurnIngress request)
     {
         if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
             return notFound;
+        if (await AdmitAsync(memberId, request.ConversationId,
+                [new(request.Text, request.CommandId, ConversationBodyFields.Text)], request.Text) is { } rejected)
+            return rejected;
 
         var result = await Grain(memberId, request.ConversationId).AcceptMissionConversationTurnAsync(
-            new MissionConversationTurnInput(request.CommandId, null, false, request.Text));
+            new MissionConversationTurnInput(request.CommandId, null, false, ConversationBodyJson.Serialize(request.Text)));
         return result.Outcome switch
         {
             ConversationCommandOutcome.Accepted => TurnAccepted(request.ConversationId, result.Acceptance!),
@@ -192,13 +220,20 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
             : Error(409, "commandConflict", result.Reason ?? "Cancel conflicts.");
     }
 
-    public async Task<ConversationReply> StartEvaluationAsync(Guid memberId, StartEvaluationRequest request)
+    /// <summary>Answers ids and status only (B13); the projection is read through GetEvaluation.</summary>
+    public async Task<ConversationReply> StartEvaluationAsync(Guid memberId, StartEvaluationIngress request)
     {
+        var conversationId = ConversationDeterministicIds.EvaluationConversation(request.EvaluationResultId);
+        if (await AdmitAsync(memberId, conversationId,
+                [new(request.Input, request.EvaluationResultId, ConversationBodyFields.Input)], request.Input) is { } rejected)
+            return rejected;
         var result = await ConversationApiEndpoints.HandleStartEvaluationAsync(memberId, request, grains);
         if (result.Outcome != ConversationCommandOutcome.Accepted)
             return Error(400, "invalidRequest", result.Reason ?? "Evaluation rejected.");
-        var projection = await ConversationApiEndpoints.EvaluationProjectionAsync(memberId, request.EvaluationResultId, grains);
-        return Body(202, new StartEvaluationResponse(projection), Json.StartEvaluationResponse);
+        var snapshot = await ConversationApiEndpoints.TryGetExistingSnapshotAsync(Grain(memberId, conversationId))
+            ?? throw new InvalidOperationException("An accepted evaluation has no snapshot.");
+        return Body(202, new StartEvaluationResponse(request.EvaluationResultId, conversationId,
+            snapshot.EvaluationTurnId!.Value, snapshot.EvaluationTurnAttemptId!.Value, snapshot.Status), Json.StartEvaluationResponse);
     }
 
     // ═══════════════════════════════════════ Mission hands ═══════════════════════════════════════
@@ -209,31 +244,38 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
     public Task<ConversationReply> DetachMissionHandsAsync(Guid memberId, DetachMissionHandsRequest request) =>
         HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleDetachMissionHandsAsync(memberId, request, grains));
 
-    public Task<ConversationReply> SubmitMissionHandsResultAsync(Guid memberId, SubmitMissionToolResultRequest request) =>
-        HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleSubmitMissionHandsResultAsync(memberId, request, grains));
+    public Task<ConversationReply> SubmitMissionHandsResultAsync(Guid memberId, SubmitMissionToolResultIngress request) =>
+        HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleSubmitMissionHandsResultAsync(memberId, request, grains),
+            [new(request.Content, request.CommandId, ConversationBodyFields.Content, Required: false),
+             new(request.Reason, request.CommandId, ConversationBodyFields.Reason, Required: false)]);
 
     public Task<ConversationReply> BeginMissionHandsConfirmationAsync(Guid memberId, BeginMissionHandsConfirmationRequest request) =>
         HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleBeginMissionHandsConfirmationAsync(memberId, request, grains));
 
-    public Task<ConversationReply> CancelMissionHandsAttemptAsync(Guid memberId, CancelMissionHandsAttemptRequest request) =>
-        HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleCancelMissionHandsAttemptAsync(memberId, request, grains));
+    public Task<ConversationReply> CancelMissionHandsAttemptAsync(Guid memberId, CancelMissionHandsAttemptIngress request) =>
+        HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleCancelMissionHandsAttemptAsync(memberId, request, grains),
+            [new(request.Reason, ConversationIngressBodies.CancelOwner(request.ToolRequestId), ConversationBodyFields.Reason)], request.Reason);
 
     public Task<ConversationReply> RecoverMissionHandsInFlightAsync(Guid memberId, RecoverMissionHandsInFlightRequest request) =>
         HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleRecoverMissionHandsInFlightAsync(memberId, request, grains));
 
-    /// <summary>A claim answers with the work item, even when it carries no payload: a missing or
-    /// stale lease is an ordinary result the Application rejects before Bob admission.</summary>
+    /// <summary>A claim acknowledges with status only (B13), even when it wins nothing: a missing or
+    /// stale lease is an ordinary result the Application rejects before Bob admission. The winning
+    /// claim names the request; Bob reads it through GetMissionHandsWork.</summary>
     public async Task<ConversationReply> ClaimMissionHandsWorkAsync(Guid memberId, ClaimMissionHandsWorkRequest request)
     {
         if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
             return notFound;
-        return Body(200, await ConversationApiEndpoints.HandleClaimMissionHandsWorkAsync(memberId, request, grains), Json.MissionHandsWorkItem);
+        return Body(200, await ConversationApiEndpoints.HandleClaimMissionHandsWorkAsync(memberId, request, grains), Json.ClaimMissionHandsWorkResponse);
     }
 
-    private async Task<ConversationReply> HandsAsync(Guid memberId, Guid conversationId, Func<Task<MissionHandsResult>> operation)
+    private async Task<ConversationReply> HandsAsync(Guid memberId, Guid conversationId, Func<Task<MissionHandsResult>> operation,
+        ExpectedBody[]? expected = null, params ConversationBodyReference?[] nonBlank)
     {
         if (await NotOwnedAsync(memberId, conversationId) is { } notFound)
             return notFound;
+        if (expected is not null && await AdmitAsync(memberId, conversationId, expected, nonBlank) is { } rejected)
+            return rejected;
         var result = await operation();
         return result.AcceptedSequence is null && result.Reason is not null
             ? Error(409, "missionHandsConflict", result.Reason)
@@ -241,6 +283,24 @@ public sealed class ConversationCommandMessages(IGrainFactory grains, IProjectMi
     }
 
     // ═══════════════════════════════════════════ Helpers ═══════════════════════════════════════════
+
+    /// <summary>Commits and verifies a command's bodies before its grain call; null when every
+    /// body is stored. <paramref name="nonBlank"/> are bodies whose text must not be blank.</summary>
+    private async Task<ConversationReply?> AdmitAsync(Guid memberId, Guid conversationId, ExpectedBody[] expected,
+        params ConversationBodyReference?[] nonBlank)
+    {
+        var intake = await new ConversationBodyIntake(bodies).CommitAsync(
+            ConversationAddress.ForMember(memberId, conversationId), expected, CancellationToken.None);
+        return intake.Outcome switch
+        {
+            BodyIntakeOutcome.Accepted when nonBlank.Any(body => body is not null && string.IsNullOrWhiteSpace(intake.Text(body))) =>
+                Error(400, "invalidRequest", "A required text is blank."),
+            BodyIntakeOutcome.Accepted => null,
+            BodyIntakeOutcome.Incomplete => Error(400, "bodyIncomplete", intake.Reason ?? "A body is incomplete."),
+            BodyIntakeOutcome.Conflict => Error(409, "commandConflict", intake.Reason ?? "A different body was already recorded."),
+            _ => Error(400, "invalidRequest", intake.Reason ?? "A body is invalid."),
+        };
+    }
 
     /// <summary>Not found when <paramref name="conversationId"/> has no conversation owned by
     /// <paramref name="memberId"/>. An empty id is left to the handler's own validation.</summary>

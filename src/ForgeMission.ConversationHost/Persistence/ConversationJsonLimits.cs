@@ -7,7 +7,7 @@ namespace ForgeMission.ConversationHost.Persistence;
 /// </summary>
 internal static class ConversationJsonLimits
 {
-    /// <summary>One event's JSON, UTF-8. An Azure Table string property holds at most 32K UTF-16
+    /// <summary>One event's JSON, UTF-8, bodies excluded (they are stored in Blob). An Azure Table string property holds at most 32K UTF-16
     /// code units (64 KiB), and a UTF-8 byte count is never smaller than the UTF-16 unit count, so
     /// 30 KiB always fits with margin (Phase 54, D13).</summary>
     internal const int MaxInlineEventJsonBytes = 30 * 1024;
@@ -15,6 +15,10 @@ internal static class ConversationJsonLimits
     /// <summary>A start command's JSON, UTF-8. Kept on the <c>UserMessage</c> receipt row as a Table
     /// string property, so it must stay within the same 32K UTF-16 code-unit limit.</summary>
     internal const int MaxStartCommandJsonBytes = 32 * 1024;
+
+    /// <summary>The composed memory for a Mission Conversation turn, UTF-8: a fixed budget; a body
+    /// larger than it is left out of memory (Phase 54 B14).</summary>
+    internal const int MaxMissionInputBytes = 32 * 1024;
 
     /// <summary>The serialized <c>ConversationState</c>, UTF-8, stored in binary chunks on the
     /// <c>s-state</c> row. Leaves margin below the 1 MiB Table entity limit.</summary>

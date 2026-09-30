@@ -11,8 +11,8 @@ namespace ForgeMission.ConversationHost.Persistence;
 
 /// <summary>
 /// Row layout in one conversation partition: an "Event" row (<c>0-{sequence:D19}</c>, holding
-/// <c>EventJson</c>/<c>RunId</c>/<c>OccurredAtUtc</c>), an "Idempotency" receipt row
-/// (<c>1-{eventId:N}</c>, holding <c>Sequence</c>/<c>EventJson</c>/<c>AcceptedCommandJson</c>), and
+/// <c>EventJson</c>/<c>Bodies</c>/<c>RunId</c>/<c>OccurredAtUtc</c>), an "Idempotency" receipt row
+/// (<c>1-{eventId:N}</c>, holding <c>Sequence</c>/<c>EventJson</c>/<c>Bodies</c>/<c>AcceptedCommandJson</c>), and
 /// the one <c>s-state</c> row (journal <c>Version</c> plus the <c>ConversationState</c> JSON in
 /// 64 KiB binary chunks). Every commit writes all of them in one entity-group transaction (Phase 54,
 /// D3). Does not create the table — 350 IaC owns table existence in production; the Azurite test
@@ -27,6 +27,7 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
     private const string StateChunkCountProperty = "StateChunks";
     private const string StateChunkPrefix = "State";
     private const int StateChunkBytes = 64 * 1024;
+    private const string BodiesProperty = "Bodies";
 
     private readonly TableClient _table;
 
@@ -38,7 +39,10 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
     public async Task<StoredConversationEvent?> FindByEventIdAsync(ConversationAddress address, Guid eventId, CancellationToken ct)
     {
         var raw = await FindIdempotencyRowAsync(address, eventId, ct);
-        return raw is null ? null : new StoredConversationEvent(DeserializeEvent(raw.Value.EventJson), raw.Value.AcceptedCommandJson);
+        return raw is null
+            ? null
+            : new StoredConversationEvent(DeserializeEvent(raw.Value.EventJson), raw.Value.AcceptedCommandJson,
+                ConversationBodyJson.DeserializeEvent(raw.Value.BodiesJson));
     }
 
     public async Task<StoredConversationState> ReadStateAsync(ConversationAddress address, CancellationToken ct)
@@ -103,6 +107,8 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
             };
             if (@event.RunId is { } runId)
                 eventEntity["RunId"] = runId;
+            if (item.BodiesJson is not null)
+                eventEntity[BodiesProperty] = item.BodiesJson;
 
             var idempotencyEntity = new TableEntity(address.PartitionKey, IdempotencyRowKey(@event.EventId))
             {
@@ -111,6 +117,8 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
             };
             if (item.AcceptedCommandJson is not null)
                 idempotencyEntity["AcceptedCommandJson"] = item.AcceptedCommandJson;
+            if (item.BodiesJson is not null)
+                idempotencyEntity[BodiesProperty] = item.BodiesJson;
 
             yield return new TableTransactionAction(TableTransactionActionType.Add, eventEntity);
             yield return new TableTransactionAction(TableTransactionActionType.Add, idempotencyEntity);
@@ -172,7 +180,7 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
         return buffer.ToArray();
     }
 
-    public async IAsyncEnumerable<ConversationEvent> ReadAfterAsync(
+    public async IAsyncEnumerable<ConversationEventRow> ReadAfterAsync(
         ConversationAddress address, long sequence, [EnumeratorCancellation] CancellationToken ct)
     {
         var lowerBound = EventRowKey(sequence + 1);
@@ -180,10 +188,10 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
             $"PartitionKey eq {address.PartitionKey} and RowKey ge {lowerBound} and RowKey lt {IdempotencyRowPrefix}");
 
         await foreach (var entity in _table.QueryAsync<TableEntity>(filter, cancellationToken: ct))
-            yield return DeserializeEvent(entity.GetString("EventJson")!);
+            yield return ReadRow(entity);
     }
 
-    public async Task<ConversationEvent[]> ReadRangeAsync(
+    public async Task<ConversationEventRow[]> ReadRangeAsync(
         ConversationAddress address, long after, long through, int count, CancellationToken ct)
     {
         if (after < 0 || through < after || count <= 0)
@@ -193,10 +201,10 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
         var upperBound = EventRowKey(through + 1);
         var filter = TableClient.CreateQueryFilter(
             $"PartitionKey eq {address.PartitionKey} and RowKey ge {lowerBound} and RowKey lt {upperBound}");
-        var events = new List<ConversationEvent>(count);
+        var events = new List<ConversationEventRow>(count);
         await foreach (var entity in _table.QueryAsync<TableEntity>(filter, cancellationToken: ct))
         {
-            events.Add(DeserializeEvent(entity.GetString("EventJson")!));
+            events.Add(ReadRow(entity));
             if (events.Count == count) break;
         }
         return [.. events];
@@ -218,7 +226,7 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
         return latest;
     }
 
-    private async Task<(long Sequence, string EventJson, string? AcceptedCommandJson)?> FindIdempotencyRowAsync(
+    private async Task<(long Sequence, string EventJson, string? AcceptedCommandJson, string? BodiesJson)?> FindIdempotencyRowAsync(
         ConversationAddress address, Guid eventId, CancellationToken ct)
     {
         var response = await _table.GetEntityIfExistsAsync<TableEntity>(
@@ -226,9 +234,12 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
 
         return response.HasValue
             ? (response.Value!.GetInt64("Sequence")!.Value, response.Value!.GetString("EventJson")!,
-               response.Value!.GetString("AcceptedCommandJson"))
+               response.Value!.GetString("AcceptedCommandJson"), response.Value!.GetString(BodiesProperty))
             : null;
     }
+
+    private static ConversationEventRow ReadRow(TableEntity entity) =>
+        new(DeserializeEvent(entity.GetString("EventJson")!), ConversationBodyJson.DeserializeEvent(entity.GetString(BodiesProperty)));
 
     private static ConversationEvent DeserializeEvent(string json)
         => JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.ConversationEvent)

@@ -34,21 +34,42 @@ public sealed class InMemoryIngress(ConversationHostInstance host)
 {
     public RecordingReplySender Replies { get; } = new();
 
-    private ConversationIngressHandler Handler => new(host.Commands, Replies);
+    private ConversationIngressHandler Handler => new(host.Commands, Replies, host.Bodies);
 
+    /// <summary>Sends a client request as the edge does (B9): a body-bearing request's chunks
+    /// first, each awaited for its 202, then the converted ingress command.</summary>
     public async Task<ConversationReply> SendAsync<T>(string messageName, T body, JsonTypeInfo<T> type, Guid? member = null)
     {
-        var (result, reply) = await SendRawAsync(
-            Message(BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(body, type)), messageName, member ?? TestMembers.Owner));
+        var sender = member ?? TestMembers.Owner;
+        var converted = EdgeConversion.TryConvert(body!);
+        if (converted is not null)
+            await SendChunksAsync(converted, sender);
+        var payload = converted?.Command ?? BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(body, type));
+        var (result, reply) = await SendRawAsync(Message(payload, messageName, sender));
         Assert.Equal(ConversationIngressOutcome.Replied, result.Outcome);
         return reply!;
+    }
+
+    private async Task SendChunksAsync(EdgeConversion.Converted converted, Guid member)
+    {
+        foreach (var body in converted.Bodies)
+        {
+            foreach (var chunk in TestBodies.IngressChunks(body, converted.ConversationId, member))
+            {
+                var (result, reply) = await SendRawAsync(chunk);
+                Assert.Equal(ConversationIngressOutcome.Replied, result.Outcome);
+                Assert.Equal(202, reply!.Status);
+            }
+        }
     }
 
     /// <summary>Handles <paramref name="message"/> and returns the reply correlated to it, if any.</summary>
     public async Task<(ConversationIngressResult Result, ConversationReply? Reply)> SendRawAsync(ServiceBusReceivedMessage message)
     {
+        var before = Replies.Sent.Count;
         var result = await Handler.HandleAsync(message, CancellationToken.None);
-        var replies = Replies.Sent.Where(r => r.Correlation == message.MessageId).ToList();
+        // Only this delivery's replies: a resent chunk keeps its deterministic MessageId.
+        var replies = Replies.Sent.Skip(before).Where(r => r.Correlation == message.MessageId).ToList();
         if (replies.Count == 0)
             return (result, null);
         var (session, _, reply) = Assert.Single(replies);

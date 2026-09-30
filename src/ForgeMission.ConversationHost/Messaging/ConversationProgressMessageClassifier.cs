@@ -15,6 +15,9 @@ public enum ConversationProgressUnaddressableCategory
     MissingTenantProperty,
     SessionIdMismatch,
     MessageIdMismatch,
+
+    /// <summary>A body chunk whose envelope or properties are missing or inconsistent (Phase 54 Task 8).</summary>
+    InvalidChunk,
 }
 
 /// <summary>Whether a Service Bus message body is a durable-addressable <see cref="ConversationProgress"/>
@@ -32,6 +35,10 @@ public sealed record AddressableProgress(ConversationProgress Progress, string T
 
 public sealed record UnaddressableProgress(ConversationProgressUnaddressableCategory Category) : ConversationProgressClassification;
 
+/// <summary>One body chunk for <paramref name="ConversationId"/> (the message's session), staged
+/// before the fact that references it (Phase 54 Task 8).</summary>
+public sealed record AddressableChunk(ConversationBodyChunkEnvelope Chunk, string TenantId, Guid ConversationId) : ConversationProgressClassification;
+
 /// <summary>
 /// The one shared classification seam for the <c>conversation-progress</c> queue — deserialize
 /// then validate the envelope — used by both <see cref="ConversationProgressHandler"/> (main queue)
@@ -43,6 +50,9 @@ public static class ConversationProgressMessageClassifier
 {
     public static ConversationProgressClassification Classify(ServiceBusReceivedMessage message)
     {
+        if (ConversationBodyChunkMessage.IsChunk(message.ApplicationProperties))
+            return ClassifyChunk(message);
+
         ConversationProgress? progress;
         try
         {
@@ -73,5 +83,20 @@ public static class ConversationProgressMessageClassifier
         }
 
         return ConversationProgressClassification.Addressable(progress, validation.TenantId!);
+    }
+
+    /// <summary>A chunk is addressed by its trusted <c>tenant_id</c> and its session (the conversation).</summary>
+    private static ConversationProgressClassification ClassifyChunk(ServiceBusReceivedMessage message)
+    {
+        message.ApplicationProperties.TryGetValue("tenant_id", out var tenantValue);
+        if (string.IsNullOrEmpty(tenantValue as string))
+            return ConversationProgressClassification.Unaddressable(ConversationProgressUnaddressableCategory.MissingTenantProperty);
+        if (!Guid.TryParseExact(message.SessionId, "N", out var conversationId))
+            return ConversationProgressClassification.Unaddressable(ConversationProgressUnaddressableCategory.SessionIdMismatch);
+
+        var chunk = ConversationBodyChunkMessage.TryRead(message.ApplicationProperties, message.Body.ToMemory());
+        return chunk is null
+            ? ConversationProgressClassification.Unaddressable(ConversationProgressUnaddressableCategory.InvalidChunk)
+            : new AddressableChunk(chunk, (string)tenantValue!, conversationId);
     }
 }

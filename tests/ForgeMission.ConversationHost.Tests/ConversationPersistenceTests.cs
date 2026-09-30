@@ -1,7 +1,6 @@
 using System.Text;
 using System.Text.Json;
 using Azure.Data.Tables;
-using Azure.Storage.Blobs;
 using ForgeMission.ConversationHost.Grains;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
@@ -17,11 +16,6 @@ public class ConversationPersistenceTests(AzuriteFixture fixture)
     private IConversationEventStore CreateEventStore()
         => new AzureTableConversationEventStore(
             new TableServiceClient(fixture.ConnectionString),
-            new ConversationStorageOptions { ConnectionString = fixture.ConnectionString });
-
-    private IConversationArtifactStore CreateArtifactStore()
-        => new AzureBlobConversationArtifactStore(
-            new BlobServiceClient(fixture.ConnectionString),
             new ConversationStorageOptions { ConnectionString = fixture.ConnectionString });
 
     private static ConversationAddress NewAddress() => new("dev", Guid.NewGuid());
@@ -52,7 +46,7 @@ public class ConversationPersistenceTests(AzuriteFixture fixture)
     {
         var events = new List<ConversationEvent>();
         await foreach (var e in store.ReadAfterAsync(address, 0, default))
-            events.Add(e);
+            events.Add(e.Event);
         return events;
     }
 
@@ -188,54 +182,5 @@ public class ConversationPersistenceTests(AzuriteFixture fixture)
         var sized = empty with { Text = new string('x', bytes - overhead) };
         Assert.Equal(bytes, Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(sized, ConversationContractsJsonContext.Default.ConversationEvent)));
         return sized;
-    }
-
-    [Fact]
-    public async Task ArtifactStore_PutThenOpenRead_RoundTripsContentOverTheInlineLimit()
-    {
-        var store = CreateArtifactStore();
-        var address = NewAddress();
-        var artifactId = Guid.NewGuid();
-        var payload = new byte[60 * 1024]; // over the 48 KiB inline event-JSON limit
-        Random.Shared.NextBytes(payload);
-
-        ConversationArtifactReference reference;
-        using (var content = new MemoryStream(payload))
-            reference = await store.PutAsync(address, null, artifactId, "application/octet-stream", "large.bin", content, default);
-
-        await using var read = await store.OpenReadAsync(address, null, reference, default);
-        using var buffer = new MemoryStream();
-        await read.CopyToAsync(buffer);
-
-        Assert.Equal(payload, buffer.ToArray());
-        Assert.Equal(artifactId.ToString("N"), reference.ArtifactId);
-    }
-
-    // Confirmed live against this exact Azurite build (standalone diagnostic, outside this suite):
-    // an IfNoneMatch=* create-only violation here surfaces as 409 Conflict / BlobAlreadyExists.
-    // The store's catch clause also accepts 412 PreconditionFailed defensively, since real Azure
-    // Storage can return either for this condition depending on implementation — both mean the
-    // same thing and neither ever triggers a write, which this test verifies across three retries
-    // with different (would-be-overwriting) content each time.
-    [Fact]
-    public async Task ArtifactStore_PutSameStableArtifactIdRepeatedly_AcceptsWithoutEverOverwriting()
-    {
-        var store = CreateArtifactStore();
-        var address = NewAddress();
-        var artifactId = Guid.NewGuid();
-
-        using (var first = new MemoryStream(Encoding.UTF8.GetBytes("original")))
-            await store.PutAsync(address, null, artifactId, "text/plain", "notes.txt", first, default);
-        using (var retry1 = new MemoryStream(Encoding.UTF8.GetBytes("would-be overwrite #1")))
-            await store.PutAsync(address, null, artifactId, "text/plain", "notes.txt", retry1, default);
-        using (var retry2 = new MemoryStream(Encoding.UTF8.GetBytes("would-be overwrite #2")))
-            await store.PutAsync(address, null, artifactId, "text/plain", "notes.txt", retry2, default);
-
-        var reference = new ConversationArtifactReference(artifactId.ToString("N"), "text/plain", "notes.txt");
-        await using var read = await store.OpenReadAsync(address, null, reference, default);
-        using var buffer = new MemoryStream();
-        await read.CopyToAsync(buffer);
-
-        Assert.Equal("original", Encoding.UTF8.GetString(buffer.ToArray()));
     }
 }

@@ -118,7 +118,8 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var projectId = Guid.NewGuid();
         var outcome = await ForgeMission.ConversationHost.Api.ConversationApiEndpoints.HandleCreateProjectMissionContainerAsync(
-            TestMembers.Owner, new CreateProjectMissionContainerRequest(projectId, Guid.NewGuid(), "Goal"), host.GrainFactory);
+            TestMembers.Owner, ConversationIngressBodies.CreateProjectMissionContainer(
+                new CreateProjectMissionContainerRequest(projectId, Guid.NewGuid(), "Goal")).Command, host.GrainFactory);
 
         Assert.Equal(ConversationCommandOutcome.Invalid, outcome.Outcome);
         var expectedContainer = ConversationDeterministicIds.Conversation(
@@ -135,10 +136,10 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         var address = TestMembers.Address(ConversationDeterministicIds.Conversation(createCommand));
         var grain = host.GetConversationGrain(address);
         await grain.AcceptProjectMissionContainerCreateAsync(
-            new ConversationProjectMissionCreateInput(createCommand, projectId, "Goal"));
+            new ConversationProjectMissionCreateInput(createCommand, projectId, await fixture.BodyJsonAsync(address, "Goal")));
 
         var outcome = await grain.AcceptProjectMissionRunAsync(
-            new ConversationProjectMissionRunInput(Guid.NewGuid(), "Other", "input"));
+            new ConversationProjectMissionRunInput(Guid.NewGuid(), "Other", await fixture.BodyJsonAsync(address, "input")));
 
         Assert.Equal(ConversationCommandOutcome.Invalid, outcome.Outcome);
         Assert.Empty((await grain.ReadAfterAsync(0)).EventJson);
@@ -158,9 +159,12 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         // The failure reaches the consumer, which abandons the message for redelivery; the edge
         // gets no reply and answers its caller 503 when its wait ends.
         var bus = new InMemoryIngress(host);
+        var extraction = ConversationIngressBodies.StartProjectMissionRun(
+            new StartProjectMissionRunRequest(container!.ContainerId, Guid.NewGuid(), ProjectMissionNames.Janus, "input"));
+        foreach (var body in extraction.Bodies)
+            await fixture.StoreAsync(TestMembers.Address(extraction.ConversationId), body);
         var start = InMemoryIngress.Message(BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(
-                new StartProjectMissionRunRequest(container!.ContainerId, Guid.NewGuid(), ProjectMissionNames.Janus, "input"),
-                ConversationContractsJsonContext.Default.StartProjectMissionRunRequest)),
+                extraction.Command, ConversationContractsJsonContext.Default.StartProjectMissionRunIngress)),
             ConversationMessageNames.StartProjectMissionRun, TestMembers.Owner);
 
         await Assert.ThrowsAsync<RequestFailedException>(() => bus.SendRawAsync(start));
@@ -177,7 +181,7 @@ public sealed class ProjectRunHistoryTests(AzuriteFixture fixture)
         public Task<StoredConversationState> ReadStateAsync(ConversationAddress address, CancellationToken ct) => inner.ReadStateAsync(address, ct);
         public Task<StoredStateToken?> CommitAsync(ConversationAddress address, StoredStateToken? expected, ConversationState confirmed,
             IReadOnlyList<ConversationTransition> updates, CancellationToken ct) => inner.CommitAsync(address, expected, confirmed, updates, ct);
-        public IAsyncEnumerable<ConversationEvent> ReadAfterAsync(ConversationAddress address, long sequence, CancellationToken ct) => inner.ReadAfterAsync(address, sequence, ct);
+        public IAsyncEnumerable<ConversationEventRow> ReadAfterAsync(ConversationAddress address, long sequence, CancellationToken ct) => inner.ReadAfterAsync(address, sequence, ct);
         public Task<ConversationEvent?> ReadLatestForRunAsync(ConversationAddress address, Guid runId, CancellationToken ct) => Task.FromException<ConversationEvent?>(Failure());
     }
 }

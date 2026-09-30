@@ -22,7 +22,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
     [Fact]
     public async Task InvalidJsonBody_DiscardsWithoutInvokingGrain()
     {
-        var handler = new ConversationProgressHandler(new ThrowingGrainFactory());
+        var handler = new ConversationProgressHandler(new ThrowingGrainFactory(), fixture.BodyStore());
         var message = RawMessage("kind-verifier-8b6b3a8e-3f2b-4a9f-8f7b-2f7c1a2b3c4d");
 
         var result = await handler.HandleAsync(message, CancellationToken.None);
@@ -34,7 +34,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
     [Fact]
     public async Task MissingTenantId_DiscardsWithoutInvokingGrain()
     {
-        var handler = new ConversationProgressHandler(new ThrowingGrainFactory());
+        var handler = new ConversationProgressHandler(new ThrowingGrainFactory(), fixture.BodyStore());
         var conversationId = Guid.NewGuid();
         var eventId = Guid.NewGuid();
         var progress = ValidProgress(conversationId, eventId);
@@ -50,7 +50,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
     [Fact]
     public async Task SessionIdMismatch_DiscardsWithoutInvokingGrain()
     {
-        var handler = new ConversationProgressHandler(new ThrowingGrainFactory());
+        var handler = new ConversationProgressHandler(new ThrowingGrainFactory(), fixture.BodyStore());
         var conversationId = Guid.NewGuid();
         var eventId = Guid.NewGuid();
         var progress = ValidProgress(conversationId, eventId);
@@ -69,7 +69,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
     public async Task AddressableMessage_StillCallsGrain_AppliedOutcomeUnchanged()
     {
         await using var host = await fixture.StartHostAsync();
-        var handler = new ConversationProgressHandler(host.GrainFactory);
+        var handler = new ConversationProgressHandler(host.GrainFactory, fixture.BodyStore());
 
         var address = new ConversationAddress("dev", Guid.NewGuid());
         var runId = Guid.NewGuid();
@@ -91,7 +91,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
     [Fact]
     public async Task TransientFailureAfterClassification_StillPropagates_ForBrokerRetry()
     {
-        var handler = new ConversationProgressHandler(new ThrowingGrainFactory());
+        var handler = new ConversationProgressHandler(new ThrowingGrainFactory(), fixture.BodyStore());
 
         var conversationId = Guid.NewGuid();
         var eventId = Guid.NewGuid();
@@ -110,7 +110,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
     public async Task Delta_IsPublishedAtTheLastSequence_AndNeverStored()
     {
         await using var host = await fixture.StartHostAsync();
-        var handler = new ConversationProgressHandler(host.GrainFactory);
+        var handler = new ConversationProgressHandler(host.GrainFactory, fixture.BodyStore());
         var address = new ConversationAddress("dev", Guid.NewGuid());
         var runId = Guid.NewGuid();
         await AcceptStartCommandAsync(host, address, runId);
@@ -124,9 +124,9 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
         Assert.Equal(ConversationProgressHandlingOutcome.Applied, result.Outcome);
         using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var live = await subscription.Reader.ReadAsync(wait.Token);
-        Assert.Equal(ConversationEventKind.ParticipantDelta, live.Kind);
-        Assert.Equal("Hello, wor", live.Text);
-        Assert.Equal(before.LastSequence, live.Sequence);
+        Assert.Equal(ConversationEventKind.ParticipantDelta, live.Event.Kind);
+        Assert.Equal("Hello, wor", live.Event.Text);
+        Assert.Equal(before.LastSequence, live.Event.Sequence);
 
         // Not stored: no row by its id, no row after the last sequence, no checkpoint change.
         Assert.Null(await host.EventStore.FindByEventIdAsync(address, delta.EventId, CancellationToken.None));
@@ -141,7 +141,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
     public async Task Delta_ForAnotherRun_IsRejected_AndNotPublished()
     {
         await using var host = await fixture.StartHostAsync();
-        var handler = new ConversationProgressHandler(host.GrainFactory);
+        var handler = new ConversationProgressHandler(host.GrainFactory, fixture.BodyStore());
         var address = new ConversationAddress("dev", Guid.NewGuid());
         await AcceptStartCommandAsync(host, address, Guid.NewGuid());
         await using var subscription = host.Notifier.Subscribe(address);
@@ -155,7 +155,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
     [Fact]
     public async Task Delta_WhoseGrainCallFails_IsRejected_NeverThrown()
     {
-        var handler = new ConversationProgressHandler(DeltaThrowingGrainFactory());
+        var handler = new ConversationProgressHandler(DeltaThrowingGrainFactory(), fixture.BodyStore());
         var conversationId = Guid.NewGuid();
 
         var result = await handler.HandleAsync(Message(Delta(conversationId, Guid.NewGuid(), "x")), CancellationToken.None);
@@ -185,7 +185,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
 
     private static ConversationProgress Delta(Guid conversationId, Guid runId, string text) => new(
         Guid.NewGuid(), conversationId, runId, ConversationEventKind.ParticipantDelta, ConversationParticipant.Forge,
-        1, text, null, null, null, null, null, null, DateTimeOffset.UtcNow);
+        1, null, null, null, null, null, null, null, DateTimeOffset.UtcNow, DeltaText: text);
 
     private static ServiceBusReceivedMessage Message(ConversationProgress progress) => RawMessage(
         System.Text.Json.JsonSerializer.Serialize(progress, ConversationContractsJsonContext.Default.ConversationProgress),
@@ -216,11 +216,12 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
         eventId, conversationId, Guid.NewGuid(), ConversationEventKind.RunStatus, ConversationParticipant.Forge,
         null, null, null, null, null, null, null, ConversationRunStatus.Completed, DateTimeOffset.UtcNow);
 
-    private static async Task AcceptStartCommandAsync(ConversationHostInstance host, ConversationAddress address, Guid runId)
+    private async Task AcceptStartCommandAsync(ConversationHostInstance host, ConversationAddress address, Guid runId)
     {
         var grain = host.GetConversationGrain(address);
         var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", "goal", [], null);
+            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus",
+            await fixture.BodyAsync(address, "goal"), [], null);
         var json = System.Text.Json.JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand);
         var result = await grain.AcceptCommandAsync(new ConversationCommandInput(json));
         Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);

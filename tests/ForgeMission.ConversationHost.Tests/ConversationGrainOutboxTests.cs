@@ -32,7 +32,7 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
         var address = NewAddress();
         var runId = Guid.NewGuid();
         var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", "goal", [], null);
+            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
 
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
@@ -49,7 +49,7 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
     {
         var address = NewAddress();
         var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission, "Janus", "goal", [], null);
+            Guid.NewGuid(), address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
 
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
@@ -76,7 +76,7 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
     {
         var address = NewAddress();
         var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission, "Janus", "goal", [], null);
+            Guid.NewGuid(), address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
         var input = new ConversationCommandInput(SerializeCommand(command));
 
         await using var host = await fixture.StartHostAsync();
@@ -106,7 +106,7 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
         var address = NewAddress();
         var runId = Guid.NewGuid();
         var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", "goal", [], null);
+            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
 
         await using (var host1 = await fixture.StartHostAsync())
         {
@@ -130,8 +130,8 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
         using var schemaDoc = JsonDocument.Parse("""{"type":"object"}""");
         var capabilities = new[] { new ConversationCapabilityDeclaration("Read", "reads a file", schemaDoc.RootElement) };
         var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", "goal text", capabilities, null,
-            MissionInput: "user: earlier\n\nuser: goal text");
+            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal text"), capabilities, null,
+            MissionInput: await fixture.BodyAsync(address, "user: earlier\n\nuser: goal text"));
 
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
@@ -142,10 +142,14 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
         var toolRequestedEventId = Guid.NewGuid();
         await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(new ConversationProgress(
             toolRequestedEventId, address.ConversationId, runId, ConversationEventKind.ToolRequested,
-            ConversationParticipant.Implementer, 1, null, null, null, toolRequest, null, null, null, DateTimeOffset.UtcNow))));
+            ConversationParticipant.Implementer, 1, null, null, null,
+            new ConversationToolRequestWire(toolRequest.RequestId, toolRequest.ToolName,
+                await fixture.BodyAsync(address, toolRequest.Arguments.GetRawText(), toolRequestedEventId, ConversationBodyFields.Arguments)),
+            null, null, null, DateTimeOffset.UtcNow))));
 
         var toolResultEventId = Guid.NewGuid();
-        var toolResult = new ConversationToolResult(toolRequest.RequestId, "file contents", IsError: false);
+        var toolResult = new ConversationToolResultWire(toolRequest.RequestId,
+            await fixture.BodyAsync(address, "file contents", toolResultEventId, ConversationBodyFields.Content), IsError: false);
         var acceptance = await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(new ConversationProgress(
             toolResultEventId, address.ConversationId, runId, ConversationEventKind.ToolResult,
             ConversationParticipant.Forge, null, null, null, null, null, toolResult, null, null, DateTimeOffset.UtcNow))));
@@ -158,15 +162,15 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
         Assert.Equal(ConversationDeterministicIds.Continuation(toolResultEventId), continuation.CommandId);
         Assert.Equal(ConversationCommandKind.ContinueAfterTool, continuation.Kind);
         Assert.Equal("Janus", continuation.MissionRef);
-        Assert.Equal("goal text", continuation.Goal);
+        Assert.Equal("goal text", await fixture.ReadBodyAsync(address, continuation.Goal));
         Assert.Equal(runId, continuation.RunId);
         Assert.Single(continuation.Capabilities);
         Assert.Equal("Read", continuation.Capabilities[0].Name);
         Assert.NotNull(continuation.ToolResult);
         Assert.Equal(toolRequest.RequestId, continuation.ToolResult!.RequestId);
-        Assert.Equal("file contents", continuation.ToolResult.Content);
+        Assert.Equal("file contents", await fixture.ReadBodyAsync(address, continuation.ToolResult.Content!));
         // Turn memory is start-only: the runner resumes from the continuation (Phase 53.3).
-        Assert.Equal("user: earlier\n\nuser: goal text", host.Dispatcher.Sent[0].Command.MissionInput);
+        Assert.Equal("user: earlier\n\nuser: goal text", await fixture.ReadBodyAsync(address, host.Dispatcher.Sent[0].Command.MissionInput!));
         Assert.Null(continuation.MissionInput);
     }
 
@@ -176,7 +180,7 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
         var address = NewAddress();
         var runId = Guid.NewGuid();
         var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", "goal", [], null);
+            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
 
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
@@ -185,7 +189,7 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
 
         // No ToolRequested was ever recorded — ExpectedToolRequestId is null — so this ToolResult
         // matches nothing.
-        var toolResult = new ConversationToolResult(Guid.NewGuid(), "unsolicited", IsError: false);
+        var toolResult = new ConversationToolResultWire(Guid.NewGuid(), await fixture.BodyAsync(address, "unsolicited"), IsError: false);
         var acceptance = await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(new ConversationProgress(
             Guid.NewGuid(), address.ConversationId, runId, ConversationEventKind.ToolResult,
             ConversationParticipant.Forge, null, null, null, null, null, toolResult, null, null, DateTimeOffset.UtcNow))));

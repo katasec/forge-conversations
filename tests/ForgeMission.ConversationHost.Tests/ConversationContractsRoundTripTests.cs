@@ -23,6 +23,9 @@ public class ConversationContractsRoundTripTests
     // JsonDocument is alive, and every caller here uses it synchronously within one test method.
     private static JsonElement SampleJson(string json) => JsonDocument.Parse(json).RootElement;
 
+    private static ConversationBodyReference Ref(string text) =>
+        ConversationBodies.Create(Guid.NewGuid(), ConversationBodyFields.Text, text).Reference;
+
     private static ConversationEvent BuildEvent(ConversationEventKind kind)
     {
         var conversationId = Guid.NewGuid();
@@ -166,7 +169,7 @@ public class ConversationContractsRoundTripTests
     public void ConversationCommand_StartMission_RoundTrips()
         => AssertRoundTrips(new ConversationCommand(
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.StartMission,
-            "Janus", "Refactor the parser",
+            "Janus", Ref("Refactor the parser"),
             [new ConversationCapabilityDeclaration("read_file", "Read a mission-relative file", SampleJson("""{"type":"object"}"""))],
             null));
 
@@ -175,7 +178,7 @@ public class ConversationContractsRoundTripTests
     {
         var member = Guid.NewGuid();
         var owned = new ConversationCommand(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.StartMission,
-            "Durable", "goal", [], null, MemberId: member);
+            "Durable", Ref("goal"), [], null, MemberId: member);
         AssertRoundTrips(owned);
         var json = JsonSerializer.Serialize(owned, ConversationContractsJsonContext.Default.ConversationCommand);
         Assert.Contains($"\"memberId\":\"{member}\"", json);
@@ -191,7 +194,7 @@ public class ConversationContractsRoundTripTests
     public void ConversationCommand_MissionInput_RoundTripsAndIsOmittedWhenAbsent()
     {
         var composed = new ConversationCommand(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.StartMission,
-            "Durable", "what is my name?", [], null, MissionInput: "user: my name is Ameer\n\nuser: what is my name?");
+            "Durable", Ref("what is my name?"), [], null, MissionInput: Ref("user: my name is Ameer\n\nuser: what is my name?"));
         AssertRoundTrips(composed);
 
         // An older body (no missionInput) is byte-identical to before and deserializes to null.
@@ -235,14 +238,14 @@ public class ConversationContractsRoundTripTests
     public void ConversationCommand_ContinueAfterTool_RoundTrips()
         => AssertRoundTrips(new ConversationCommand(
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.ContinueAfterTool,
-            "Janus", "Refactor the parser", [],
-            new ConversationToolResult(Guid.NewGuid(), "done", false)));
+            "Janus", Ref("Refactor the parser"), [],
+            new ConversationToolResultWire(Guid.NewGuid(), Ref("done"), false)));
 
     [Fact]
     public void ConversationProgress_RoundTrips()
         => AssertRoundTrips(new ConversationProgress(
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationEventKind.ParticipantMessage,
-            ConversationParticipant.Proposer, 1, "proposal text", null, null, null, null, null, null,
+            ConversationParticipant.Proposer, 1, Ref("proposal text"), null, null, null, null, null, null,
             DateTimeOffset.UtcNow));
 
     [Fact]
@@ -418,11 +421,11 @@ public class ConversationContractsRoundTripTests
 
         AssertRoundTrips(new ConversationCommand(
             Guid.NewGuid(), conversationId, null, ConversationCommandKind.StartMission,
-            "MissionControl", "narrow the scope", [], null, "Ship a todos API"));
+            "MissionControl", Ref("narrow the scope"), [], null, Ref("Ship a todos API")));
 
         AssertRoundTrips(new ConversationProgress(
             Guid.NewGuid(), conversationId, null, ConversationEventKind.ParticipantMessage,
-            ConversationParticipant.MissionControl, null, "What would done look like?", null,
+            ConversationParticipant.MissionControl, null, Ref("What would done look like?"), null,
             null, null, null, null, null, DateTimeOffset.UtcNow));
     }
 
@@ -437,7 +440,7 @@ public class ConversationContractsRoundTripTests
 
         var janusCommand = new ConversationCommand(
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.StartMission,
-            "Janus", "do the work", [], null);
+            "Janus", Ref("do the work"), [], null);
         Assert.Null(janusCommand.ProjectGoal);
     }
 
@@ -449,13 +452,13 @@ public class ConversationContractsRoundTripTests
         var missionRun = JsonSerializer.Serialize(
             new ConversationCommand(
                 Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.StartMission,
-                "Janus", "do the work", [], null),
+                "Janus", Ref("do the work"), [], null),
             ConversationContractsJsonContext.Default.ConversationCommand);
 
         var projectControl = JsonSerializer.Serialize(
             new ConversationCommand(
                 Guid.NewGuid(), Guid.NewGuid(), null, ConversationCommandKind.StartMission,
-                "MissionControl", "narrow the scope", [], null, "Ship a todos API"),
+                "MissionControl", Ref("narrow the scope"), [], null, Ref("Ship a todos API")),
             ConversationContractsJsonContext.Default.ConversationCommand);
 
         Assert.Contains("\"runId\"", missionRun);

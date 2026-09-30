@@ -39,7 +39,7 @@ public class ConversationProgressConsumerTests
         await using var client = new ServiceBusClient(
             "Endpoint=sb://unused.servicebus.windows.net/;SharedAccessKeyName=unused;SharedAccessKey=dW51c2Vk");
         var consumer = new ConversationProgressConsumer(client, new ConversationServiceBusOptions(),
-            new ConversationProgressHandler(grainFactory), NullLogger<ConversationProgressConsumer>.Instance);
+            new ConversationProgressHandler(grainFactory, UnusedBodyStore), NullLogger<ConversationProgressConsumer>.Instance);
 
         var settled = new List<string>();
         await consumer.ProcessCoreAsync(message,
@@ -48,6 +48,12 @@ public class ConversationProgressConsumerTests
             CancellationToken.None);
         return settled;
     }
+
+    /// <summary>These facts carry no body, so the store is never reached.</summary>
+    private static readonly ForgeMission.ConversationHost.Persistence.IConversationBodyStore UnusedBodyStore =
+        new ForgeMission.ConversationHost.Persistence.AzureBlobConversationBodyStore(
+            new Azure.Storage.Blobs.BlobServiceClient("UseDevelopmentStorage=true"),
+            new ForgeMission.ConversationHost.Persistence.ConversationStorageOptions());
 
     private static ServiceBusReceivedMessage AddressableMessage()
     {

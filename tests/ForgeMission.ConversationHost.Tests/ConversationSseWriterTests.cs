@@ -54,8 +54,8 @@ public class ConversationSseWriterTests
     public async Task GapTheTableCannotFill_EndsTheStreamWithoutWritingPastIt()
     {
         var store = new StagedEventStore(tableThrough: 2);
-        var channel = Channel.CreateUnbounded<ConversationEventRow>();
-        channel.Writer.TryWrite(Row(Event(4))); // Left open: only the gap rule can end this stream.
+        var channel = Channel.CreateUnbounded<ConversationLiveItem>();
+        channel.Writer.TryWrite(Item(Event(4))); // Left open: only the gap rule can end this stream.
 
         var (output, logger) = await WriteAsync(store, channel, includeDeltas: false);
 
@@ -67,11 +67,36 @@ public class ConversationSseWriterTests
         Assert.Contains("live sequence 4", warning.Message);
     }
 
+    // ── Phase 54 F2/F4 ──────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task CatchUpItem_ReplaysTheTableFromTheCursor()
+    {
+        var store = new StagedEventStore(tableThrough: 4);
+
+        var (output, _) = await WriteAsync(store, LiveItems(ConversationLiveItem.CatchUp), includeDeltas: false);
+
+        Assert.Equal([1, 2, 3, 4], Ids(output));
+        Assert.Equal(3, store.Reads);
+    }
+
+    [Fact]
+    public async Task RedeliveredDelta_SameEventId_IsWrittenOnce()
+    {
+        var store = new StagedEventStore(tableThrough: 2);
+        var delta = Delta(2);
+
+        var (output, _) = await WriteAsync(store, Live(delta, delta), includeDeltas: true);
+
+        Assert.Equal([1, 2], Ids(output));
+        Assert.Equal(3, DataLines(output)); // 2 durable events + the delta once.
+    }
+
     private static async Task<(string Output, ListLogger Logger)> WriteAsync(
-        StagedEventStore store, Channel<ConversationEventRow> live, bool includeDeltas)
+        StagedEventStore store, Channel<ConversationLiveItem> live, bool includeDeltas)
     {
         var logger = new ListLogger();
-        var writer = new ConversationSseWriter(store, new SingleChannelNotifier(live), new ConversationBodyHydrator(new NoBodyStore()), logger);
+        var writer = new ConversationSseWriter(store, new SingleChannelFeed(live), new ConversationBodyHydrator(new NoBodyStore()), logger);
         var context = new DefaultHttpContext();
         var body = new MemoryStream();
         context.Response.Body = body;
@@ -80,14 +105,19 @@ public class ConversationSseWriterTests
         return (Encoding.UTF8.GetString(body.ToArray()), logger);
     }
 
-    private static Channel<ConversationEventRow> Live(params ConversationEvent[] events)
+    private static Channel<ConversationLiveItem> Live(params ConversationEvent[] events) =>
+        LiveItems([.. events.Select(Item)]);
+
+    private static Channel<ConversationLiveItem> LiveItems(params ConversationLiveItem[] items)
     {
-        var channel = Channel.CreateUnbounded<ConversationEventRow>();
-        foreach (var item in events)
-            channel.Writer.TryWrite(Row(item));
+        var channel = Channel.CreateUnbounded<ConversationLiveItem>();
+        foreach (var item in items)
+            channel.Writer.TryWrite(item);
         channel.Writer.Complete();
         return channel;
     }
+
+    private static ConversationLiveItem Item(ConversationEvent @event) => new(Row(@event));
 
     private static long[] Ids(string output) =>
         [.. Regex.Matches(output, @"^id: (\d+)$", RegexOptions.Multiline).Select(m => long.Parse(m.Groups[1].Value))];
@@ -144,15 +174,14 @@ public class ConversationSseWriterTests
             => throw new NotSupportedException();
     }
 
-    private sealed class SingleChannelNotifier(Channel<ConversationEventRow> channel) : IConversationEventNotifier
+    private sealed class SingleChannelFeed(Channel<ConversationLiveItem> channel) : IConversationEventFeed
     {
-        public IConversationEventSubscription Subscribe(ConversationAddress address) => new Subscription(channel.Reader);
+        public ValueTask<IConversationEventSubscription> SubscribeAsync(ConversationAddress address, CancellationToken ct) =>
+            ValueTask.FromResult<IConversationEventSubscription>(new Subscription(channel.Reader));
 
-        public void Publish(ConversationAddress address, ConversationEventRow row) => throw new NotSupportedException();
-
-        private sealed class Subscription(ChannelReader<ConversationEventRow> reader) : IConversationEventSubscription
+        private sealed class Subscription(ChannelReader<ConversationLiveItem> reader) : IConversationEventSubscription
         {
-            public ChannelReader<ConversationEventRow> Reader => reader;
+            public ChannelReader<ConversationLiveItem> Reader => reader;
 
             public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }

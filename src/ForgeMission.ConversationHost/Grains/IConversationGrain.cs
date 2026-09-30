@@ -69,12 +69,22 @@ public interface IConversationGrain : Orleans.IGrainWithStringKey
     Task<ConversationProgressAcceptance> RecordProgressAsync(ConversationProgressInput progress);
 
     /// <summary>Publishes a live-only <c>ParticipantDelta</c> for the active run to this conversation's
-    /// subscribers (Phase 53.8). No event row, no sequence, no state commit: the delta carries the
-    /// last durable sequence. A delta for another conversation or run is
-    /// <see cref="ConversationProgressOutcome.Rejected"/>. ReadOnly (Phase 54 E1): it overlaps other
-    /// ReadOnly calls, never a commit, so its order against committed events is unchanged.</summary>
-    [ReadOnly]
+    /// observers (Phase 53.8). No event row, no sequence, no state commit: the delta carries the
+    /// last confirmed sequence. A delta for another conversation or run is
+    /// <see cref="ConversationProgressOutcome.Rejected"/>. AlwaysInterleave (Phase 54 F3): it is
+    /// synchronous and reads only confirmed state, so it never waits behind a commit held in
+    /// storage; a delta stamped before that commit lands is dropped by the reader's cursor rule.</summary>
+    [AlwaysInterleave]
     Task<ConversationProgressAcceptance> PublishDeltaAsync(ConversationProgressInput progress);
+
+    /// <summary>Adds or renews one Host's observer (Phase 54 F1/F2) for the 2-minute lease.
+    /// Synchronous and in memory only, so it interleaves with a commit.</summary>
+    [AlwaysInterleave]
+    Task SubscribeAsync(IConversationEventObserver observer);
+
+    /// <summary>Removes one Host's observer (Phase 54 F1). Synchronous and in memory only.</summary>
+    [AlwaysInterleave]
+    Task UnsubscribeAsync(IConversationEventObserver observer);
 
     // Phase 54 E1: a pure read of confirmed State or the store; overlaps only other ReadOnly calls.
     [ReadOnly]

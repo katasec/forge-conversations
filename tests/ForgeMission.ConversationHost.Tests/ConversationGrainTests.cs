@@ -846,7 +846,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
             Guid.NewGuid(), address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
         CommitSeamEventStore? seam = null;
         await using var host = await fixture.StartHostAsync(store => seam = new CommitSeamEventStore(store, throwAfterCommitNumber: 1));
-        await using var subscription = host.Notifier.Subscribe(address);
+        await using var subscription = await host.EventHub.SubscribeAsync(address, CancellationToken.None);
         var grain = host.GetConversationGrain(address);
 
         var result = await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(command)));

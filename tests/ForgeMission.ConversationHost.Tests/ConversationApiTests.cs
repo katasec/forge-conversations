@@ -1020,7 +1020,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var grain = host.GetConversationGrain(address);
 
         // A stale delta (behind the reader's cursor) is dropped; a delta at the cursor is written.
-        host.Notifier.Publish(address, new ConversationEventRow(DeltaEvent(conversationId, runId, sequence: 2, "stale"), null));
+        host.EventHub.Publish(address, new ConversationEventRow(DeltaEvent(conversationId, runId, sequence: 2, "stale"), null));
         var published = await grain.PublishDeltaAsync(new ConversationProgressInput(SerializeProgress(Delta(conversationId, runId, "Hel"))));
         Assert.Equal(ConversationProgressOutcome.Published, published.Outcome);
         await RecordAsync(grain, conversationId, runId, ConversationEventKind.ParticipantMessage, "Hello");

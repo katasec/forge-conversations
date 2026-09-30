@@ -14,6 +14,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Orleans;
 using Orleans.Configuration;
+using Orleans.Runtime;
 using Testcontainers.Azurite;
 
 namespace ForgeMission.ConversationHost.Tests;
@@ -108,7 +109,9 @@ public sealed class AzuriteFixture : IAsyncLifetime
         builder.Services.AddSingleton<IConversationCommandDispatcher>(
             sp => sp.GetRequiredService<FakeConversationCommandDispatcher>());
 
-        builder.Services.AddSingleton<IConversationEventNotifier, ConversationEventHub>();
+        builder.Services.AddSingleton<ConversationEventHub>();
+        builder.Services.AddSingleton<IConversationEventFeed>(sp => sp.GetRequiredService<ConversationEventHub>());
+        builder.Services.AddHostedService<ConversationObserverRenewal>();
         builder.Services.AddSingleton<ConversationSseWriter>();
         builder.Services.AddSingleton<ConversationCommandMessages>();
 
@@ -183,7 +186,11 @@ public sealed class ConversationHostInstance(WebApplication app, Uri baseAddress
     /// reminder registry.</summary>
     public IServiceProvider Services => app.Services;
 
-    public IConversationEventNotifier Notifier => app.Services.GetRequiredService<IConversationEventNotifier>();
+    /// <summary>This Host's live fan-out (Phase 54 F1): observer-fed, per-Host.</summary>
+    public ConversationEventHub EventHub => app.Services.GetRequiredService<ConversationEventHub>();
+
+    /// <summary>This Host's Silo address — used to place and locate grains in two-silo tests.</summary>
+    public SiloAddress SiloAddress => app.Services.GetRequiredService<ILocalSiloDetails>().SiloAddress;
 
     public IProjectRunIndexStore ProjectRunIndexStore => app.Services.GetRequiredService<IProjectRunIndexStore>();
 

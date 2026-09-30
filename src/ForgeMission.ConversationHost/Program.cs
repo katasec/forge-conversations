@@ -58,7 +58,10 @@ builder.Services.AddSingleton<ConversationProgressDeadLetterHandler>();
 builder.Services.AddHostedService<ConversationProgressConsumer>();
 builder.Services.AddHostedService<ConversationProgressDeadLetterConsumer>();
 
-builder.Services.AddSingleton<IConversationEventNotifier, ConversationEventHub>();
+// Phase 54 F1/F2: grain observers feed this Host's hub; the renewal keeps them subscribed.
+builder.Services.AddSingleton<ConversationEventHub>();
+builder.Services.AddSingleton<IConversationEventFeed>(sp => sp.GetRequiredService<ConversationEventHub>());
+builder.Services.AddHostedService<ConversationObserverRenewal>();
 builder.Services.AddSingleton<ConversationSseWriter>();
 
 // Phase 52.1: the 17 commands arrive only on conversation-ingress and are answered on

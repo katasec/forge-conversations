@@ -6,11 +6,14 @@ namespace ForgeMission.ConversationHost.Messaging;
 
 /// <summary>
 /// The Service Bus SDK adapter for the <c>conversation-progress</c> queue: peek-lock,
-/// auto-complete false, one concurrent session and one concurrent call per session (Janus v1 has
-/// exactly one active run per conversation, so nothing is gained by parallelizing within it).
+/// auto-complete false, one call per session (session = conversation, so each conversation's
+/// progress stays in order) and <see cref="MaxConcurrentSessions"/> sessions at once, so one wedged
+/// conversation cannot stall every other conversation's progress (Incident 2026-09-30).
 /// Completes only what <see cref="ConversationProgressHandler"/> reports as safe to complete;
-/// anything it throws is logged and left unsettled so the broker redelivers it, eventually
-/// dead-lettering exhausted input for <see cref="ConversationProgressDeadLetterConsumer"/>.
+/// anything it throws is logged and explicitly abandoned. Abandon counts a delivery, so exhausted
+/// input reaches the queue's max delivery count and is dead-lettered for
+/// <see cref="ConversationProgressDeadLetterConsumer"/> — an unsettled message on this session
+/// queue was observed never to reach it, retrying forever.
 /// </summary>
 public sealed class ConversationProgressConsumer(
     ServiceBusClient client,
@@ -19,6 +22,10 @@ public sealed class ConversationProgressConsumer(
     ILogger<ConversationProgressConsumer> logger)
     : BackgroundService
 {
+    /// <summary>The Service Bus SDK's own default; far above dev load, and a wedged session holds
+    /// at most one slot until its messages are abandoned into the dead-letter queue.</summary>
+    internal const int MaxConcurrentSessions = 8;
+
     private ServiceBusSessionProcessor? processor;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -27,7 +34,7 @@ public sealed class ConversationProgressConsumer(
         {
             AutoCompleteMessages = false,
             ReceiveMode = ServiceBusReceiveMode.PeekLock,
-            MaxConcurrentSessions = 1,
+            MaxConcurrentSessions = MaxConcurrentSessions,
             MaxConcurrentCallsPerSession = 1,
         });
 
@@ -48,18 +55,32 @@ public sealed class ConversationProgressConsumer(
         }
     }
 
-    private async Task ProcessMessageAsync(ProcessSessionMessageEventArgs args)
+    private Task ProcessMessageAsync(ProcessSessionMessageEventArgs args) =>
+        ProcessCoreAsync(
+            args.Message,
+            completeAsync: ct => args.CompleteMessageAsync(args.Message, ct),
+            abandonAsync: ct => args.AbandonMessageAsync(args.Message, cancellationToken: ct),
+            args.CancellationToken);
+
+    /// <summary>SDK-independent core: settlement is passed in as delegates so a test can prove which
+    /// one runs without a real <see cref="ProcessSessionMessageEventArgs"/>.</summary>
+    internal async Task ProcessCoreAsync(
+        ServiceBusReceivedMessage message,
+        Func<CancellationToken, Task> completeAsync,
+        Func<CancellationToken, Task> abandonAsync,
+        CancellationToken ct)
     {
         ConversationProgressHandlingResult result;
         try
         {
-            result = await handler.HandleAsync(args.Message, args.CancellationToken);
+            result = await handler.HandleAsync(message, ct);
         }
         catch (Exception ex)
         {
             logger.LogError(ex,
-                "Unhandled failure processing progress message '{MessageId}'; leaving unsettled for broker retry.",
-                args.Message.MessageId);
+                "Unhandled failure processing progress message '{MessageId}'; abandoning for broker retry.",
+                message.MessageId);
+            await abandonAsync(ct);
             return;
         }
 
@@ -68,12 +89,12 @@ public sealed class ConversationProgressConsumer(
             case ConversationProgressHandlingOutcome.Discarded:
                 logger.LogWarning(
                     "Progress message '{MessageId}' discarded as unaddressable: {Category}.",
-                    args.Message.MessageId, result.Reason);
+                    message.MessageId, result.Reason);
                 break;
             case ConversationProgressHandlingOutcome.Rejected:
                 logger.LogWarning(
                     "Progress message '{MessageId}' rejected by grain: {Reason}",
-                    args.Message.MessageId, result.Reason);
+                    message.MessageId, result.Reason);
                 break;
             case ConversationProgressHandlingOutcome.Applied:
                 break;
@@ -81,8 +102,8 @@ public sealed class ConversationProgressConsumer(
 
         // Every outcome above completes — Discarded and Rejected never retry, matching a
         // dead-lettered message's own terminal handling (Phase 43.16 Task 8c). Only a thrown
-        // exception (caught above) leaves a message unsettled for broker retry.
-        await args.CompleteMessageAsync(args.Message, args.CancellationToken);
+        // exception (caught above) is abandoned for broker retry.
+        await completeAsync(ct);
     }
 
     private Task ProcessErrorAsync(ProcessErrorEventArgs args)

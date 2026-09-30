@@ -12,8 +12,8 @@ namespace ForgeMission.ConversationHost.Messaging;
 /// it at all; <c>MaxConcurrentCalls = 1</c> keeps the one-at-a-time processing the rest of this
 /// pipeline relies on. All classification and grain-call logic lives in the SDK-independent
 /// <see cref="ConversationProgressDeadLetterHandler"/> (Phase 43.16 Task 8c); this class only reads
-/// the Service Bus message, logs the outcome, and completes it — every result completes, since a
-/// dead-lettered message never gets a second retry regardless of outcome.
+/// the Service Bus message, logs the outcome, and completes it — every result completes, including a
+/// handler that gave up, since a dead-letter sub-queue has no delivery limit of its own.
 /// </summary>
 public sealed class ConversationProgressDeadLetterConsumer(
     ServiceBusClient client,
@@ -60,6 +60,12 @@ public sealed class ConversationProgressDeadLetterConsumer(
             logger.LogError(
                 "Progress dead-letter message '{MessageId}' discarded as unaddressable: {Category}.",
                 args.Message.MessageId, result.DiscardCategory);
+        }
+        else if (result.GaveUpReason is not null)
+        {
+            logger.LogError(
+                "Progress dead-letter message '{MessageId}' could not record its failure facts; giving up: {Reason}",
+                args.Message.MessageId, result.GaveUpReason);
         }
         else
         {

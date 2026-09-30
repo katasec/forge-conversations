@@ -17,10 +17,7 @@ namespace ForgeMission.ConversationHost.Grains;
 /// begin a new run, any prior pending run start), (2) plan one event at <c>LastSequence + 1</c> and
 /// persist it in <c>PendingTransition</c> first, (3) idempotently append it, (4) advance
 /// <c>LastSequence</c>/update snapshot fields, publish it to <see cref="IConversationEventNotifier"/>,
-/// and notify <c>MissionRunGrain</c> — except <see cref="RecordRunInterruptionAsync"/>, which
-/// deliberately skips that notification (it is called only after MissionRunGrain has already
-/// persisted its own terminal state, so calling back would be a synchronous re-entrant call into its
-/// still-executing activation) — then (5) if the transition owes a mission-command send, dispatch it
+/// and notify <c>MissionRunGrain</c> (a one-way mirror that never calls back) — then (5) if the transition owes a mission-command send, dispatch it
 /// (a resend after a broker accept is safe: the queue dedupes on <c>MessageId</c>) and only then
 /// clear <c>PendingTransition</c>. A transition that owes a dispatch also owns a durable Orleans
 /// reminder (<see cref="OutboxReminderName"/>) so a crash between steps is retried even if this
@@ -1000,26 +997,6 @@ public sealed class ConversationGrain(
             ConversationProgressOutcome.Published, checkpoint.State.LastSequence, null));
     }
 
-    public async Task RecordRunInterruptionAsync(MissionRunInterruption interruption)
-    {
-        var ct = CancellationToken.None;
-        await RepairPendingTransitionIfAnyAsync(ct);
-
-        var existing = await eventStore.FindByEventIdAsync(Address, interruption.EventId, ct);
-        if (existing is not null)
-            return; // Idempotent retry of an already-durable interruption report.
-
-        var planned = new ConversationEvent(
-            interruption.EventId, 1, Address.ConversationId, interruption.RunId, checkpoint.State.LastSequence + 1,
-            ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, null,
-            null, null, null, null, ConversationRunStatus.Interrupted, interruption.OccurredAtUtc);
-
-        // Deliberately notifyMissionRun: false — MissionRunGrain already persisted its own
-        // Interrupted/Terminal state before calling this; notifying it back here would be a
-        // synchronous re-entrant call into its still-executing activation.
-        await PlanAppendAdvanceAsync(planned, null, notifyMissionRun: false, dispatchCommand: null, ct);
-    }
-
     public Task<ConversationSnapshotResult> GetSnapshotAsync()
     {
         // MissionRef is projected as NULL when unset rather than as the empty string the checkpoint
@@ -1482,9 +1459,8 @@ public sealed class ConversationGrain(
             ?? throw new InvalidOperationException("Pending PlannedEventJson deserialized to null.");
 
         var stored = await eventStore.AppendAsync(Address, plannedEvent, pending.AcceptedCommandJson, ct);
-        // Reproduce the original call's own notification intent — in particular, a repaired
-        // interruption-report transition must stay notifyMissionRun: false, never defaulting to
-        // true, or it would call back into MissionRunGrain in violation of the no-cycle rule.
+        // Reproduce the original call's own notification intent — a transition persisted with
+        // notifyMissionRun: false (e.g. a legacy interruption report) stays un-notified.
         await AdvanceAsync(stored, pending.NotifyMissionRun);
         await CompleteDispatchAndClearAsync(ct);
     }

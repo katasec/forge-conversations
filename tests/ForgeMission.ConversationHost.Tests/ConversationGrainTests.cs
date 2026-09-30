@@ -5,6 +5,7 @@ using ForgeMission.ConversationHost.Grains;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
 using ForgeMission.Core.Runtime;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace ForgeMission.ConversationHost.Tests;
 
@@ -1121,36 +1122,117 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         public Task<ConversationRunStatus> GetStatusAsync() => inner.GetStatusAsync();
     }
 
-    // ── 4. MissionRunGrain activation repair ─────────────────────────────────────
+    // ── 4. MissionRunGrain reactivation: the runner owns the run outcome ─────────
+    // Incident 2026-09-30: a Host restart mid-turn left the run checkpoint at ExecutingProvider. On
+    // reactivation MissionRunGrain used to declare the run Interrupted and call back into
+    // ConversationGrain — from inside an activation ConversationGrain itself had started — so both
+    // grains waited on each other until Orleans' 30 s response timeout, on every retry. Each test
+    // bounds its calls well below that timeout, so a regression fails fast as a deadlock.
+
+    private static readonly TimeSpan NoDeadlockBound = TimeSpan.FromSeconds(10);
+
+    private static ConversationProgressInput RunProgress(
+        ConversationAddress address, Guid runId, ConversationEventKind kind,
+        ConversationRunStatus? runStatus = null, string? text = null) =>
+        new(SerializeProgress(new ConversationProgress(
+            Guid.NewGuid(), address.ConversationId, runId, kind, ConversationParticipant.Proposer, 1, text,
+            null, null, null, null, null, runStatus, DateTimeOffset.UtcNow)));
 
     [Fact]
-    public async Task ExecutingProvider_ReactivatesAsInterrupted_AndReportsThroughConversationGrain_NoProviderOrQueueCall()
+    public async Task ExecutingProvider_SiloRestart_NextProgressThroughConversationGrain_Completes()
     {
         var address = NewAddress();
         var runId = Guid.NewGuid();
 
         await using (var host1 = await fixture.StartHostAsync())
         {
-            var conversationGrain = host1.GetConversationGrain(address);
-            await AcceptStartCommandAsync(conversationGrain, address, runId);
-
-            var runGrain = host1.GetMissionRunGrain(address.TenantId, runId);
-            await runGrain.ApplyDurableEventAsync(new MissionRunEventInput(
-                Guid.NewGuid(), runId, address.ConversationId, ConversationEventKind.ParticipantStarted, null));
-
-            Assert.Equal(ConversationRunStatus.Running, await runGrain.GetStatusAsync());
+            var grain = host1.GetConversationGrain(address);
+            await AcceptStartCommandAsync(grain, address, runId);
+            var started = await grain.RecordProgressAsync(RunProgress(address, runId, ConversationEventKind.ParticipantStarted));
+            Assert.Equal(ConversationProgressOutcome.Appended, started.Outcome);
         }
 
-        // Fresh Host/Silo. Task 4 wires no provider/queue at all, so "no provider/queue call" is
-        // structurally guaranteed — the only observation available is the durable status/transcript.
+        // Fresh Silo: the run grain's stored boundary is ExecutingProvider, and its first activation
+        // is started by ConversationGrain.AdvanceAsync inside RecordProgressAsync.
         await using var host2 = await fixture.StartHostAsync();
-        var runGrain2 = host2.GetMissionRunGrain(address.TenantId, runId);
+        var grain2 = host2.GetConversationGrain(address);
 
-        Assert.Equal(ConversationRunStatus.Interrupted, await runGrain2.GetStatusAsync());
+        var message = await grain2.RecordProgressAsync(
+            RunProgress(address, runId, ConversationEventKind.ParticipantMessage, text: "answer")).WaitAsync(NoDeadlockBound);
+        var completed = await grain2.RecordProgressAsync(
+            RunProgress(address, runId, ConversationEventKind.RunStatus, ConversationRunStatus.Completed)).WaitAsync(NoDeadlockBound);
 
-        var conversationGrain2 = host2.GetConversationGrain(address);
-        var events = DeserializeEvents(await conversationGrain2.ReadAfterAsync(0));
-        Assert.Contains(events, e => e.Kind == ConversationEventKind.RunStatus && e.RunStatus == ConversationRunStatus.Interrupted);
+        Assert.Equal(ConversationProgressOutcome.Appended, message.Outcome);
+        Assert.Equal(ConversationProgressOutcome.Appended, completed.Outcome);
+        await AssertCompletedByRunnerAsync(host2, address, runId);
+    }
+
+    [Fact]
+    public async Task LegacyWedgedState_ReplaysPendingNotification_AndCompletes()
+    {
+        var address = NewAddress();
+        var runId = Guid.NewGuid();
+
+        // The conversation half of the incident state: ParticipantStarted notified the run grain
+        // (call #3), then the ParticipantMessage append succeeded but its run-grain notification
+        // (call #4) never completed — a PendingTransition with NotifyMissionRun = true.
+        await using (var host1 = await fixture.StartHostAsync(
+            decorateGrainFactory: factory => new ThrowOnNthNotifyGrainFactory(factory, throwOnCallNumber: 4)))
+        {
+            var grain = host1.GetConversationGrain(address);
+            await AcceptStartCommandAsync(grain, address, runId);
+            await grain.RecordProgressAsync(RunProgress(address, runId, ConversationEventKind.ParticipantStarted));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => grain.RecordProgressAsync(
+                RunProgress(address, runId, ConversationEventKind.ParticipantMessage, text: "answer")));
+        }
+
+        await using var host2 = await fixture.StartHostAsync();
+
+        // The run half, exactly as Host 0.4.0 left it after its first failed activation:
+        // Interrupted/Terminal with a stable interruption ID that was never recorded.
+        await SeedLegacyInterruptedRunStateAsync(host2, address, runId);
+
+        var grain2 = host2.GetConversationGrain(address);
+        var completed = await grain2.RecordProgressAsync(
+            RunProgress(address, runId, ConversationEventKind.RunStatus, ConversationRunStatus.Completed)).WaitAsync(NoDeadlockBound);
+
+        Assert.Equal(ConversationProgressOutcome.Appended, completed.Outcome);
+        await AssertCompletedByRunnerAsync(host2, address, runId);
+    }
+
+    /// <summary>Read-modify-write through the Silo's own named grain-storage provider, so the stored
+    /// row is exactly what <c>MissionRunGrain</c>'s persistent state would have written.</summary>
+    private static async Task SeedLegacyInterruptedRunStateAsync(ConversationHostInstance host, ConversationAddress address, Guid runId)
+    {
+        var storage = host.Services.GetRequiredKeyedService<Orleans.Storage.IGrainStorage>("mission-run-checkpoint");
+        var grainId = Orleans.Runtime.GrainId.Create("missionrun", $"{address.TenantId}|{runId:N}");
+        var state = new Orleans.GrainState<MissionRunCheckpoint>(new MissionRunCheckpoint());
+        await storage.ReadStateAsync("mission-run-checkpoint", grainId, state);
+        Assert.True(state.RecordExists, "The run grain's stored checkpoint must exist before it is seeded.");
+        Assert.Equal(MissionRunExecutionBoundary.ExecutingProvider, state.State.ExecutionBoundary);
+
+        state.State.Status = ConversationRunStatus.Interrupted;
+        state.State.ExecutionBoundary = MissionRunExecutionBoundary.Terminal;
+        state.State.InterruptionEventId = Guid.NewGuid();
+        state.State.InterruptionOccurredAtUtc = DateTimeOffset.UtcNow;
+        await storage.WriteStateAsync("mission-run-checkpoint", grainId, state);
+    }
+
+    /// <summary>The runner's Completed fact is the outcome: the conversation closes the run, no
+    /// synthetic Interrupted fact exists, and the run grain mirrors Completed.</summary>
+    private static async Task AssertCompletedByRunnerAsync(ConversationHostInstance host, ConversationAddress address, Guid runId)
+    {
+        var grain = host.GetConversationGrain(address);
+        var snapshot = DeserializeSnapshot(await grain.GetSnapshotAsync());
+        Assert.Equal(ConversationRunStatus.Completed, snapshot.Status);
+        Assert.Null(snapshot.ActiveRunId);
+
+        var events = DeserializeEvents(await grain.ReadAfterAsync(0));
+        Assert.Equal(Enumerable.Range(1, events.Count).Select(i => (long)i), events.Select(e => e.Sequence));
+        Assert.Contains(events, e => e.Kind == ConversationEventKind.ParticipantMessage);
+        Assert.DoesNotContain(events, e => e.RunStatus == ConversationRunStatus.Interrupted);
+
+        Assert.Equal(ConversationRunStatus.Completed, await host.GetMissionRunGrain(address.TenantId, runId).GetStatusAsync());
     }
 
     [Fact]

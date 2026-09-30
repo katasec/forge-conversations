@@ -11,14 +11,18 @@ namespace ForgeMission.ConversationHost.Messaging;
 /// fact outcomes are null. True means both the Error and the RunStatus:Failed fact were attempted
 /// against the grain; their outcomes are reported independently — a rejected terminal fact is never
 /// folded into a blanket "applied" (Phase 43.16 Task 8c). True with both outcomes null is a
-/// dead-lettered live-only delta, which records nothing (Phase 53.8).</summary>
+/// dead-lettered live-only delta, which records nothing (Phase 53.8). A non-null
+/// <paramref name="GaveUpReason"/> means recording the failure facts itself threw: the handler gives
+/// up rather than throwing, because a dead-letter sub-queue has no further delivery limit and a
+/// throw would retry the message forever (Incident 2026-09-30).</summary>
 public sealed record ConversationProgressDeadLetterResult(
     bool WasAddressable,
     ConversationProgressUnaddressableCategory? DiscardCategory,
     ConversationProgressHandlingOutcome? ErrorFactOutcome,
     string? ErrorFactRejectionReason,
     ConversationProgressHandlingOutcome? FailedFactOutcome,
-    string? FailedFactRejectionReason);
+    string? FailedFactRejectionReason,
+    string? GaveUpReason = null);
 
 /// <summary>
 /// SDK-independent handler for the <c>conversation-progress</c> queue's dead-letter sub-queue — a
@@ -44,6 +48,19 @@ public sealed class ConversationProgressDeadLetterHandler(IGrainFactory grainFac
         if (addressable.Progress.Kind == ConversationEventKind.ParticipantDelta)
             return new ConversationProgressDeadLetterResult(true, null, null, null, null, null);
 
+        try
+        {
+            return await RecordFailureFactsAsync(addressable);
+        }
+        catch (Exception exception) when (!ct.IsCancellationRequested)
+        {
+            return new ConversationProgressDeadLetterResult(true, null, null, null, null, null,
+                $"Recording the failure facts threw {exception.GetType().Name}.");
+        }
+    }
+
+    private async Task<ConversationProgressDeadLetterResult> RecordFailureFactsAsync(AddressableProgress addressable)
+    {
         var address = new ConversationAddress(addressable.TenantId, addressable.Progress.ConversationId);
         var grain = grainFactory.GetGrain<IConversationGrain>(address.ToString());
 

@@ -210,6 +210,10 @@ public sealed class ConversationHostInstance(WebApplication app, Uri baseAddress
 
     public IConversationEventStore EventStore => app.Services.GetRequiredService<IConversationEventStore>();
 
+    /// <summary>The Silo's own service provider — used only to reach a named Orleans grain-storage
+    /// provider and seed a legacy stored grain state exactly as an older Host wrote it.</summary>
+    public IServiceProvider Services => app.Services;
+
     public IConversationEventNotifier Notifier => app.Services.GetRequiredService<IConversationEventNotifier>();
 
     public IProjectRunIndexStore ProjectRunIndexStore => app.Services.GetRequiredService<IProjectRunIndexStore>();

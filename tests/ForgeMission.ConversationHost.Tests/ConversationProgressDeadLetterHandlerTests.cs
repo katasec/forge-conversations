@@ -71,6 +71,27 @@ public class ConversationProgressDeadLetterHandlerTests(AzuriteFixture fixture)
         Assert.Null(result.FailedFactOutcome);
     }
 
+    // Incident 2026-09-30: a dead-letter sub-queue has no delivery limit, so a handler that throws
+    // would retry forever. A grain failure while recording the failure facts gives up instead.
+    [Fact]
+    public async Task GrainFailure_GivesUp_WithoutThrowing()
+    {
+        var handler = new ConversationProgressDeadLetterHandler(System.Reflection.DispatchProxy
+            .Create<Orleans.IGrainFactory, ConversationProgressHandlerTests.ThrowingGrainFactoryProxy>());
+        var conversationId = Guid.NewGuid();
+        var eventId = Guid.NewGuid();
+        var body = System.Text.Json.JsonSerializer.Serialize(
+            ValidProgress(conversationId, Guid.NewGuid(), eventId), ConversationContractsJsonContext.Default.ConversationProgress);
+
+        var result = await handler.HandleAsync(
+            RawMessage(body, sessionId: conversationId.ToString("N"), messageId: eventId.ToString("N")), CancellationToken.None);
+
+        Assert.True(result.WasAddressable);
+        Assert.Contains(nameof(TimeoutException), result.GaveUpReason);
+        Assert.Null(result.ErrorFactOutcome);
+        Assert.Null(result.FailedFactOutcome);
+    }
+
     [Fact]
     public async Task AddressableMessage_BothFactsApplied_RecordsErrorThenFailedInOrder()
     {

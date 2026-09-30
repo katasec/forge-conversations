@@ -3,6 +3,7 @@ using ForgeMission.ConversationHost.Grains;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 
 namespace ForgeMission.ConversationHost.Api;
 
@@ -16,19 +17,27 @@ namespace ForgeMission.ConversationHost.Api;
 /// <c>after</c>: (1) read and emit durable Table events with <c>Sequence &gt; cursor</c>, advancing
 /// <c>cursor</c> after each; (2) subscribe to the address's hub BEFORE the final catch-up; (3) read
 /// and emit durable events after the new cursor again, skipping anything already emitted; (4) drain
-/// the subscription, emitting only events past <c>cursor</c>. The first replay supplies history;
+/// the subscription under the gap rule below. The first replay supplies history;
 /// subscribing before the second read closes the append race (an event appended between step 1 and
 /// the subscribe would otherwise never publish to a not-yet-existing subscription); the second
 /// durable read closes the subscribe race (an event appended between subscribe and the second read
 /// would otherwise arrive only via the live channel, which this second read already covers); the
 /// cursor removes the harmless duplicate an append landing in both sources could otherwise produce.
 ///
+/// Gap rule (Phase 54 E5): sequences are contiguous, so a live event is written only when it is
+/// <c>cursor + 1</c>. One at or below the cursor is skipped. One further ahead means a publish was
+/// missed (an ambiguous commit publishes nothing), so the missing range is replayed from the Table
+/// first; writing it directly would move the reader's <c>id:</c> past an event it never received,
+/// and a reconnect would never replay it. If the Table still lacks the live event, the stream ends
+/// and the client reconnects from its last <c>id:</c>.
+///
 /// Live-only deltas (Phase 53.8): written only when the reader asked for them and only when the
 /// delta's sequence equals the cursor (it belongs after the last event this reader has seen). A
 /// delta never advances the cursor and has no <c>id:</c> line, so a reconnect resumes from the last
 /// durable event.
 /// </summary>
-public sealed class ConversationSseWriter(IConversationEventStore eventStore, IConversationEventNotifier notifier)
+public sealed class ConversationSseWriter(
+    IConversationEventStore eventStore, IConversationEventNotifier notifier, ILogger<ConversationSseWriter> logger)
 {
     public async Task WriteAsync(HttpResponse response, ConversationAddress address, long after, bool includeDeltas, CancellationToken ct)
     {
@@ -56,12 +65,28 @@ public sealed class ConversationSseWriter(IConversationEventStore eventStore, IC
             }
 
             if (@event.Sequence <= cursor)
-                continue; // Already emitted by one of the two durable reads above — harmless overlap.
+                continue; // Already emitted by a durable read — harmless overlap.
+
+            if (@event.Sequence > cursor + 1)
+            {
+                cursor = await ReplayDurableEventsAsync(response, address, cursor, ct);
+                if (@event.Sequence > cursor)
+                {
+                    LogUnreplayableGap(address, cursor, @event.Sequence);
+                    return; // Never write past a gap; the client reconnects and the Table replays.
+                }
+                continue; // The replay covered this event.
+            }
 
             await WriteEventAsync(response, @event, ct);
             cursor = @event.Sequence;
         }
     }
+
+    private void LogUnreplayableGap(ConversationAddress address, long cursor, long liveSequence) =>
+        logger.LogWarning(
+            "SSE gap the Table cannot fill for {Address}: cursor {Cursor}, live sequence {LiveSequence}; ending the stream.",
+            address.PartitionKey, cursor, liveSequence);
 
     /// <summary>Trusts <see cref="IConversationEventStore.ReadAfterAsync"/>'s own postcondition
     /// (strictly <c>Sequence &gt; after</c>, ascending) rather than re-checking it here.</summary>

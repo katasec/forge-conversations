@@ -52,10 +52,12 @@ public sealed class ConversationSseWriter(
         response.Headers.ContentType = "text/event-stream";
         response.Headers.CacheControl = "no-cache";
         response.Headers["X-Accel-Buffering"] = "no";
-        // Flush headers immediately, independent of how long the first body write takes — a client
-        // using HttpCompletionOption.ResponseHeadersRead must not block on the first durable/live
-        // event when there happens to be none yet.
+        // StartAsync only commits the headers; Kestrel sends them on the first flush. Flush now so a
+        // client using HttpCompletionOption.ResponseHeadersRead (and ForgeAPI's proxy, which
+        // forwards headers only once ours arrive) gets 200 on an idle conversation, not with the
+        // first event (Phase 57 S1).
         await response.StartAsync(ct);
+        await response.Body.FlushAsync(ct);
 
         try
         {

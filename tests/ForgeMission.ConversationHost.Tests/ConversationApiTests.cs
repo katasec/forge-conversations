@@ -916,6 +916,29 @@ public class ConversationApiTests(AzuriteFixture fixture)
 
     // ── 5. SSE: disconnect/reconnect replay, subscribe/catch-up overlap ─────────────
 
+    /// <summary>Phase 57 S1: a live stream on an idle conversation gets its headers at once, not
+    /// with the first event — a client waiting for headers must never time out on a quiet one.</summary>
+    [Fact]
+    public async Task Sse_IdleConversation_SendsHeadersBeforeAnyEvent()
+    {
+        await using var host = await fixture.StartHostAsync();
+        using var client = CreateClient(host);
+        client.Timeout = TimeSpan.FromSeconds(2);
+
+        var startResponse = await host.SendCommandAsync(ConversationMessageNames.StartConversation, new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), ConversationContractsJsonContext.Default.StartConversationRequest);
+        var startBody = await startResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.StartConversationResponse);
+        var address = TestMembers.Address(startBody!.ConversationId);
+
+        long last = 0;
+        await foreach (var row in host.EventStore.ReadAfterAsync(address, 0, CancellationToken.None))
+            last = row.Event.Sequence;
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/conversations/{startBody.ConversationId}/events?after={last}");
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
     [Fact]
     public async Task Sse_DisconnectAndReconnect_ReplaysExactlyTheMissedEvents()
     {

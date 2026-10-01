@@ -64,5 +64,6 @@ flowchart LR
 
 ## Related documentation
 
-- [Durable conversations](https://github.com/katasec/mission-control-language/blob/main/docs/design/durable-conversations.md)
+- [How conversations work](https://github.com/katasec/mission-control-language/blob/main/docs/design/how-conversations-work.md)
+- [Durable conversations (historical design)](https://github.com/katasec/mission-control-language/blob/main/docs/design/durable-conversations.md)
 - [Phase 43.23 completed ownership evidence](https://github.com/katasec/mission-control-language/blob/main/docs/phases/phase-43.23-domain-ownership_completed.md)

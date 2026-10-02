@@ -104,5 +104,9 @@ namespace ForgeMission.Conversations.Contracts;
 [JsonSerializable(typeof(StartEvaluationIngress))]
 [JsonSerializable(typeof(SubmitMissionToolResultIngress))]
 [JsonSerializable(typeof(CancelMissionHandsAttemptIngress))]
+// Phase 58: the MissionInput body format (Contracts 0.8.0).
+[JsonSerializable(typeof(MissionHistory))]
+[JsonSerializable(typeof(MissionHistoryMessage))]
+[JsonSerializable(typeof(MissionHistoryRole))]
 [JsonSerializable(typeof(JsonElement))]
 public partial class ConversationContractsJsonContext : JsonSerializerContext;

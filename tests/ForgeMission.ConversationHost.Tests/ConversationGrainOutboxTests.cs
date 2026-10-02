@@ -122,6 +122,9 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
         Assert.Empty(host2.Dispatcher.Sent);
     }
 
+    private static readonly string EarlierHistoryJson = MissionHistoryJson.Serialize(new MissionHistory(
+        [new(MissionHistoryRole.User, "earlier"), new(MissionHistoryRole.Assistant, "earlier answer")]));
+
     [Fact]
     public async Task MatchingToolResult_SendsOneDeterministicContinueAfterToolCommand_PreservingMissionGoalAndCapabilities()
     {
@@ -131,7 +134,7 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
         var capabilities = new[] { new ConversationCapabilityDeclaration("Read", "reads a file", schemaDoc.RootElement) };
         var command = new ConversationCommand(
             Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal text"), capabilities, null,
-            MissionInput: await fixture.BodyAsync(address, "user: earlier\n\nuser: goal text"));
+            MissionInput: await fixture.BodyAsync(address, EarlierHistoryJson));
 
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
@@ -169,9 +172,9 @@ public class ConversationGrainOutboxTests(AzuriteFixture fixture)
         Assert.NotNull(continuation.ToolResult);
         Assert.Equal(toolRequest.RequestId, continuation.ToolResult!.RequestId);
         Assert.Equal("file contents", await fixture.ReadBodyAsync(address, continuation.ToolResult.Content!));
-        // Turn memory is start-only: the runner resumes from the continuation (Phase 53.3).
-        Assert.Equal("user: earlier\n\nuser: goal text", await fixture.ReadBodyAsync(address, host.Dispatcher.Sent[0].Command.MissionInput!));
-        Assert.Null(continuation.MissionInput);
+        // The continuation carries the start command's history reference: the same body (Phase 58).
+        Assert.Equal(host.Dispatcher.Sent[0].Command.MissionInput, continuation.MissionInput);
+        Assert.Equal(EarlierHistoryJson, await fixture.ReadBodyAsync(address, continuation.MissionInput!));
     }
 
     [Fact]

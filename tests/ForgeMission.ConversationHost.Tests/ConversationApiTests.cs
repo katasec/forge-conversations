@@ -314,26 +314,26 @@ public class ConversationApiTests(AzuriteFixture fixture)
     // ── Phase 53.3: Mission Conversation memory ─────────────────────────────────────
 
     [Fact]
-    public async Task MissionConversation_TurnMemory_CarriesLatestAttemptsOnceAndMarksUnfinishedTurns()
+    public async Task MissionConversation_TurnMemory_CarriesEarlierLatestAttemptsOnceWithPlaceholderReplies()
     {
         await using var host = await fixture.StartHostAsync();
         var (conversationId, _) = await CreateMissionConversationAsync(host);
         var grain = host.GetConversationGrain(TestMembers.Address(conversationId));
 
         var first = await SubmitTurnAsync(host, conversationId, "my name is Ameer");
-        Assert.Null(SentStart(host, first.TurnAttemptId).MissionInput); // no prior turn: runner uses Goal
+        Assert.Null(SentStart(host, first.TurnAttemptId).MissionInput); // no earlier turn: no history
         await FinishAttemptAsync(grain, conversationId, first.TurnAttemptId, ConversationRunStatus.Completed, "Hi Ameer");
 
         var second = await SubmitTurnAsync(host, conversationId, "what is my name?");
         var secondStart = SentStart(host, second.TurnAttemptId);
         Assert.Equal("what is my name?", await BodyAsync(conversationId, secondStart.Goal));
-        var secondMemory = await BodyAsync(conversationId, secondStart.MissionInput);
-        Assert.Equal("user: my name is Ameer\n\nassistant: Hi Ameer\n\nuser: what is my name?", secondMemory);
+        Assert.Equal([User("my name is Ameer"), Assistant("Hi Ameer")], await HistoryAsync(conversationId, secondStart.MissionInput));
         await FinishAttemptAsync(grain, conversationId, second.TurnAttemptId, ConversationRunStatus.Failed, null);
 
         // A retry does not list its own turn as history.
         var retry = await RetryTurnAsync(host, conversationId, second.TurnId);
-        Assert.Equal(secondMemory, await BodyAsync(conversationId, SentStart(host, retry.TurnAttemptId).MissionInput));
+        Assert.Equal([User("my name is Ameer"), Assistant("Hi Ameer")],
+            await HistoryAsync(conversationId, SentStart(host, retry.TurnAttemptId).MissionInput));
         await FinishAttemptAsync(grain, conversationId, retry.TurnAttemptId, ConversationRunStatus.Completed, "Your name is Ameer");
 
         var third = await SubmitTurnAsync(host, conversationId, "remember blue");
@@ -342,16 +342,60 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var fourth = await SubmitTurnAsync(host, conversationId, "what colour?");
         var fourthStart = SentStart(host, fourth.TurnAttemptId);
         Assert.Equal(
-            "user: my name is Ameer\n\nassistant: Hi Ameer\n\n" +
-            "user: what is my name?\n\nassistant: Your name is Ameer\n\n" +
-            "user: remember blue\n(no reply: run failed)\n\n" +
-            "user: what colour?",
-            await BodyAsync(conversationId, fourthStart.MissionInput));
+            [User("my name is Ameer"), Assistant("Hi Ameer"),
+             User("what is my name?"), Assistant("Your name is Ameer"),
+             User("remember blue"), Assistant("(no reply: run failed)")],
+            await HistoryAsync(conversationId, fourthStart.MissionInput));
         Assert.Equal("what colour?", await BodyAsync(conversationId, fourthStart.Goal));
     }
 
     [Fact]
-    public async Task MissionConversation_TurnMemoryBudget_DropsOldestTurnsAndNeverTheNewMessage()
+    public async Task MissionConversation_TurnMemory_EveryNoReplyTurnEndsWithAPlaceholderAssistantMessage()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var (conversationId, _) = await CreateMissionConversationAsync(host);
+        var grain = host.GetConversationGrain(TestMembers.Address(conversationId));
+        var rejected = await SubmitTurnAsync(host, conversationId, "a");
+        await FinishAttemptAsync(grain, conversationId, rejected.TurnAttemptId, ConversationRunStatus.Rejected, null);
+        var interrupted = await SubmitTurnAsync(host, conversationId, "b");
+        await FinishAttemptAsync(grain, conversationId, interrupted.TurnAttemptId, ConversationRunStatus.Interrupted, null);
+        // Completed without any participant message: no answer to send.
+        var silent = await SubmitTurnAsync(host, conversationId, "c");
+        await RecordAsync(grain, conversationId, silent.TurnAttemptId, ConversationEventKind.RunStatus, null, ConversationRunStatus.Completed);
+
+        var next = await SubmitTurnAsync(host, conversationId, "next");
+        var history = await HistoryAsync(conversationId, SentStart(host, next.TurnAttemptId).MissionInput);
+        Assert.Equal(
+            [User("a"), Assistant("(no reply: rejected)"),
+             User("b"), Assistant("(no reply: run interrupted)"),
+             User("c"), Assistant("(no reply)")],
+            history);
+        Assert.All(history, (message, i) => Assert.Equal(i % 2 == 0 ? MissionHistoryRole.User : MissionHistoryRole.Assistant, message.Role));
+    }
+
+    [Fact]
+    public async Task MissionConversation_TurnMemory_StoresNonLatinTextAsUtf8Characters()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var (conversationId, _) = await CreateMissionConversationAsync(host);
+        var grain = host.GetConversationGrain(TestMembers.Address(conversationId));
+        const string tamilQuestion = "வணக்கம், என் பெயர் அமீர்";
+        const string tamilAnswer = "வணக்கம் அமீர்!";
+        var first = await SubmitTurnAsync(host, conversationId, tamilQuestion);
+        await FinishAttemptAsync(grain, conversationId, first.TurnAttemptId, ConversationRunStatus.Completed, tamilAnswer);
+
+        var next = await SubmitTurnAsync(host, conversationId, "என் பெயர் என்ன?");
+        var reference = SentStart(host, next.TurnAttemptId).MissionInput;
+        var stored = await BodyAsync(conversationId, reference);
+        Assert.Contains(tamilQuestion, stored);
+        Assert.Contains(tamilAnswer, stored);
+        Assert.DoesNotContain("\\u", stored);
+        Assert.Equal(Encoding.UTF8.GetByteCount(stored!), reference!.Utf8Bytes);
+        Assert.Equal([User(tamilQuestion), Assistant(tamilAnswer)], await HistoryAsync(conversationId, reference));
+    }
+
+    [Fact]
+    public async Task MissionConversation_TurnMemoryBudget_DropsOldestTurnsAndCountsTheGoal()
     {
         await using var host = await fixture.StartHostAsync();
         var (conversationId, _) = await CreateMissionConversationAsync(host);
@@ -364,12 +408,15 @@ public class ConversationApiTests(AzuriteFixture fixture)
         }
 
         var latest = await SubmitTurnAsync(host, conversationId, "latest message");
-        var memory = await BodyAsync(conversationId, SentStart(host, latest.TurnAttemptId).MissionInput);
-        Assert.True(Encoding.UTF8.GetByteCount(memory!) <= 32 * 1024); // the fixed budget (B14)
-        Assert.EndsWith("user: latest message", memory);
-        Assert.DoesNotContain("turn-00", memory);
-        Assert.Contains("user: turn-14", memory);
-        Assert.Contains("answer-14", memory);
+        var latestStart = SentStart(host, latest.TurnAttemptId);
+        var memory = await BodyAsync(conversationId, latestStart.MissionInput);
+        // The fixed budget (B14) covers the goal plus the history JSON.
+        Assert.True(latestStart.Goal.Utf8Bytes + Encoding.UTF8.GetByteCount(memory!) <= 32 * 1024);
+        var history = MissionHistoryJson.Deserialize(memory!)!.Messages;
+        Assert.DoesNotContain(history, message => message.Text == "turn-00");
+        Assert.Equal(User("turn-14"), history[^2]);
+        Assert.StartsWith("answer-14", history[^1].Text);
+        Assert.DoesNotContain(history, message => message.Text == "latest message"); // the new message stays in Goal
         await FinishAttemptAsync(grain, conversationId, latest.TurnAttemptId, ConversationRunStatus.Completed, "ok");
 
         // Under ~1 KB of budget left after the new message: the goal alone, still accepted.
@@ -393,9 +440,9 @@ public class ConversationApiTests(AzuriteFixture fixture)
         await FinishAttemptAsync(grain, conversationId, big.TurnAttemptId, ConversationRunStatus.Completed, "noted");
 
         var next = await SubmitTurnAsync(host, conversationId, "and now?");
-        var memory = await BodyAsync(conversationId, SentStart(host, next.TurnAttemptId).MissionInput);
         // B14: the turn over the budget is left out; the rest of memory is unchanged.
-        Assert.Equal("user: small question\n\nassistant: small answer\n\nuser: and now?", memory);
+        Assert.Equal([User("small question"), Assistant("small answer")],
+            await HistoryAsync(conversationId, SentStart(host, next.TurnAttemptId).MissionInput));
     }
 
     [Fact]
@@ -489,6 +536,18 @@ public class ConversationApiTests(AzuriteFixture fixture)
             await fixture.StoreAsync(TestMembers.Address(extraction.ConversationId), body);
         return extraction.Command;
     }
+
+    /// <summary>The history a start command carries, as the runner reads it; the command must carry one.</summary>
+    private async Task<MissionHistoryMessage[]> HistoryAsync(Guid conversationId, ConversationBodyReference? reference)
+    {
+        var json = await BodyAsync(conversationId, reference);
+        Assert.NotNull(json);
+        return [.. MissionHistoryJson.Deserialize(json)!.Messages];
+    }
+
+    private static MissionHistoryMessage User(string text) => new(MissionHistoryRole.User, text);
+
+    private static MissionHistoryMessage Assistant(string text) => new(MissionHistoryRole.Assistant, text);
 
     private static ConversationCommand SentStart(ConversationHostInstance host, Guid attemptId) =>
         host.Dispatcher.Sent.Last(sent => sent.Command.RunId == attemptId && sent.Command.Kind == ConversationCommandKind.StartMission).Command;
@@ -728,7 +787,8 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var duplicateBody = await duplicateResponse.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.SubmitToolResultResponse);
         Assert.Equal(firstBody.AcceptedSequence, duplicateBody!.AcceptedSequence);
 
-        Assert.Single(host.Dispatcher.Sent, s => s.Command.Kind == ConversationCommandKind.ContinueAfterTool);
+        var toolContinuation = Assert.Single(host.Dispatcher.Sent, s => s.Command.Kind == ConversationCommandKind.ContinueAfterTool).Command;
+        Assert.Null(toolContinuation.MissionInput); // a turn with no history: its continuation carries none either
         var eventsAfterDuplicate = await grain.ReadAfterAsync(0);
         var deserialized = eventsAfterDuplicate.EventJson
             .Select(json => JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.ConversationEvent)!).ToList();

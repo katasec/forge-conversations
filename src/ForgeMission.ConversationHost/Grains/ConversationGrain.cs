@@ -1,11 +1,9 @@
 using System.Text;
 using System.Text.Json;
 using System.Security.Cryptography;
-using CoreConversation = ForgeMission.Core.Runtime.Conversation;
 using ForgeMission.ConversationHost.Messaging;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
-using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Orleans;
 using Orleans.EventSourcing;
@@ -565,6 +563,8 @@ public sealed class ConversationGrain(
                 ?? throw new InvalidOperationException("No active generic start command for a mission hands result."),
             ConversationContractsJsonContext.Default.ConversationCommand)
             ?? throw new InvalidOperationException("Active generic start command deserialized to null.");
+        // The continuation keeps the start command's MissionInput reference: the same history body,
+        // already written at the start send, so a resumed run keeps the chat history (Phase 58).
         var continuation = startCommand with
         {
             CommandId = ConversationDeterministicIds.MissionHandsContinuation(result.ToolRequestId),
@@ -573,8 +573,6 @@ public sealed class ConversationGrain(
                 result.Outcome != MissionToolOutcome.Succeeded),
             OpaqueContinuation = ConversationBodyJson.Reference(State.MissionHandsContinuationBodyJson),
             ProviderToolCallId = outstanding.ProviderToolCallId,
-            // The runner resumes from the continuation; turn memory is start-only (Phase 53.3).
-            MissionInput = null,
         };
         var fact = new ConversationEvent(result.CommandId, 1, Address.ConversationId, State.ActiveRunId,
             State.LastSequence + 1, ConversationEventKind.MissionHandsResult, ConversationParticipant.Forge,
@@ -860,13 +858,13 @@ public sealed class ConversationGrain(
                 ?? throw new InvalidOperationException("No ActiveStartCommandJson for a conversation with an outstanding tool result."),
             ConversationContractsJsonContext.Default.ConversationCommand)
             ?? throw new InvalidOperationException("ActiveStartCommandJson deserialized to null.");
+        // The continuation keeps the start command's MissionInput reference: the same history body,
+        // already written at the start send, so a resumed run keeps the chat history (Phase 58).
         var continuation = startCommand with
         {
             CommandId = ConversationDeterministicIds.Continuation(progress.EventId),
             Kind = ConversationCommandKind.ContinueAfterTool,
             ToolResult = progress.ToolResult,
-            // The runner resumes from the continuation; turn memory is start-only (Phase 53.3).
-            MissionInput = null,
         };
         return new(appended, EventTransition(planned, plannedBodies, Owed(continuation)));
     }
@@ -1090,12 +1088,13 @@ public sealed class ConversationGrain(
     /// <summary>One prior turn as the model sees it.</summary>
     private sealed record MissionMemoryTurn(string UserText, ConversationRunStatus? Status, string? Answer);
 
-    /// <summary>Composes the model input for a new Mission Conversation turn: prior turns, oldest
-    /// first, then the new message, rendered by Core's <c>Conversation</c> within the fixed
+    /// <summary>Composes the history for a new Mission Conversation turn: the earlier turns, oldest
+    /// first, as a <see cref="MissionHistory"/> body (Phase 58). The new message is not in it; it
+    /// stays in <see cref="ConversationCommand.Goal"/>. The goal plus the history JSON fit the fixed
     /// <see cref="ConversationJsonLimits.MaxMissionInputBytes"/> budget (B14); the oldest turns are
-    /// dropped first and a turn larger than the budget is left out. Null — the runner then uses the
-    /// goal alone — when the new message leaves under <see cref="MissionMemoryMinimumBytes"/>, or no
-    /// prior turn fits. Reads bodies only; the composed text is written to Blob at send (D10).</summary>
+    /// dropped first and a turn larger than the budget is left out. Null when the new message leaves
+    /// under <see cref="MissionMemoryMinimumBytes"/>, or no earlier turn fits. Reads bodies only; the
+    /// composed JSON is written to Blob at send (D10).</summary>
     private async Task<(ConversationBodyReference Reference, string Text)?> ComposeMissionInputAsync(
         ConversationCommand command, Guid turnId, CancellationToken ct)
     {
@@ -1104,15 +1103,12 @@ public sealed class ConversationGrain(
             return null;
 
         var turns = await ReadRecentMissionTurnsAsync(available, turnId, ct);
-        if (turns.Count == 0)
-            return null;
-
-        var input = FitMissionInput(await bodies.ReadAsync(Address, command.Goal, ct), turns);
-        if (input is null)
+        var history = FitMissionHistory(turns, available);
+        if (history is null)
             return null;
         var reference = ConversationBodies.Reference(
-            ConversationDeterministicIds.Body(command.CommandId, ConversationBodyFields.MissionInput), Encoding.UTF8.GetBytes(input));
-        return (reference, input);
+            ConversationDeterministicIds.Body(command.CommandId, ConversationBodyFields.MissionInput), Encoding.UTF8.GetBytes(history));
+        return (reference, history);
     }
 
     /// <summary>Pages backward from the latest sequence, keeping only each turn's latest attempt,
@@ -1187,39 +1183,32 @@ public sealed class ConversationGrain(
         }
     }
 
-    /// <summary>Drops the oldest turns until the rendered input fits the fixed budget; never drops
-    /// the new message.</summary>
-    private static string? FitMissionInput(string newMessage, IReadOnlyList<MissionMemoryTurn> turns)
+    /// <summary>Drops whole oldest turns until the history JSON fits <paramref name="available"/>
+    /// bytes. Null when no turn fits.</summary>
+    private static string? FitMissionHistory(IReadOnlyList<MissionMemoryTurn> turns, int available)
     {
         for (var skip = 0; skip < turns.Count; skip++)
         {
-            var input = RenderMissionInput(turns.Skip(skip), newMessage);
-            if (Encoding.UTF8.GetByteCount(input) <= ConversationJsonLimits.MaxMissionInputBytes)
-                return input;
+            var history = MissionHistoryJson.Serialize(new MissionHistory([.. turns.Skip(skip).SelectMany(RenderMissionTurn)]));
+            if (Encoding.UTF8.GetByteCount(history) <= available)
+                return history;
         }
 
         return null;
     }
 
-    private static string RenderMissionInput(IEnumerable<MissionMemoryTurn> turns, string newMessage)
-    {
-        var messages = turns.SelectMany(RenderMissionTurn).ToList();
-        messages.Add(new ChatMessage(ChatRole.User, newMessage));
-        return new CoreConversation(messages).ToString();
-    }
+    /// <summary>Every turn is the user's text and then one assistant message, so roles alternate:
+    /// the answer when the turn completed with one, otherwise a fixed placeholder reply so the model
+    /// does not assume it answered.</summary>
+    private static MissionHistoryMessage[] RenderMissionTurn(MissionMemoryTurn turn) =>
+    [
+        new(MissionHistoryRole.User, turn.UserText),
+        new(MissionHistoryRole.Assistant, turn is { Status: ConversationRunStatus.Completed, Answer: { } answer } ? answer : NoReplyText(turn.Status)),
+    ];
 
-    /// <summary>A completed turn is the user's text and its answer. A turn that did not complete is
-    /// the user's text followed by a fixed marker, so the model does not assume it answered.</summary>
-    private static IEnumerable<ChatMessage> RenderMissionTurn(MissionMemoryTurn turn) => turn switch
+    private static string NoReplyText(ConversationRunStatus? status) => status switch
     {
-        { Status: ConversationRunStatus.Completed, Answer: { } answer } =>
-            [new ChatMessage(ChatRole.User, turn.UserText), new ChatMessage(ChatRole.Assistant, answer)],
-        { Status: ConversationRunStatus.Completed } => [new ChatMessage(ChatRole.User, turn.UserText)],
-        _ => [new ChatMessage(ChatRole.User, [new TextContent(turn.UserText), new TextContent(NoReplyMarker(turn.Status))])],
-    };
-
-    private static string NoReplyMarker(ConversationRunStatus? status) => status switch
-    {
+        ConversationRunStatus.Completed => "(no reply)",
         ConversationRunStatus.Failed => "(no reply: run failed)",
         ConversationRunStatus.Rejected => "(no reply: rejected)",
         _ => "(no reply: run interrupted)",

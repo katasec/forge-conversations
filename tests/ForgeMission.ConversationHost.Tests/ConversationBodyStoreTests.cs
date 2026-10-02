@@ -110,12 +110,14 @@ public class ConversationBodyStoreTests(AzuriteFixture fixture)
     {
         var store = fixture.BodyStore();
         var address = NewAddress();
-        var body = ConversationBodies.Create(Guid.NewGuid(), ConversationBodyFields.MissionInput, "user: hi");
+        var history = MissionHistoryJson.Serialize(new MissionHistory(
+            [new(MissionHistoryRole.User, "hi"), new(MissionHistoryRole.Assistant, "hello")]));
+        var body = ConversationBodies.Create(Guid.NewGuid(), ConversationBodyFields.MissionInput, history);
 
-        await store.WriteAsync(address, body.Reference, "user: hi", default);
-        await store.WriteAsync(address, body.Reference, "user: hi", default);
+        await store.WriteAsync(address, body.Reference, history, default);
+        await store.WriteAsync(address, body.Reference, history, default);
 
-        Assert.Equal("user: hi", await store.ReadAsync(address, body.Reference, default));
+        Assert.Equal(history, await store.ReadAsync(address, body.Reference, default));
         var otherTenant = new ConversationAddress(Guid.NewGuid().ToString("N"), address.ConversationId);
         Assert.Null(await store.ReadRawAsync(otherTenant, body.Reference.BodyId, default));
     }

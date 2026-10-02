@@ -219,9 +219,11 @@ public sealed record ConversationSnapshot(
 /// <param name="MemberId">The platform member that owns the conversation (Phase 52.1). Set by the
 /// Host from the conversation's owner; forge-runner settles each command's run segment to it. Null
 /// only on historic bodies, which the runner logs as unsettled.</param>
-/// <param name="MissionInput">The model input the Host composed for a Mission Conversation turn:
-/// prior turns plus this turn's message (Phase 53.3). <see cref="Goal"/> keeps its one meaning —
-/// what the user typed. Null means the runner uses <see cref="Goal"/> alone.</param>
+/// <param name="MissionInput">The earlier turns of a Mission Conversation, as a
+/// <see cref="MissionHistory"/> body written by <see cref="MissionHistoryJson"/> (Phase 58). It never
+/// holds this turn's message: <see cref="Goal"/> keeps its one meaning — what the user typed. A
+/// continuation of the turn carries the same reference as its start command. Null means there is no
+/// history to send.</param>
 /// <remarks>Phase 54 Task 8: every body field (<see cref="Goal"/>, the tool result content,
 /// <see cref="ProjectGoal"/>, <see cref="OpaqueContinuation"/>, <see cref="MissionInput"/>) is a
 /// <see cref="ConversationBodyReference"/>; the runner reads each through the Host body route.</remarks>

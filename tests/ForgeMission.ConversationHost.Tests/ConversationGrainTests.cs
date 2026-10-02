@@ -167,16 +167,23 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         Assert.False((await grain.AttachMissionHandsAsync(AttachInput(nowPackaged))).Accepted);
     }
 
-    [Fact]
-    public async Task GenericHands_UsesCanonicalConversationSequence_AndAcceptsOneCorrelatedResult()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GenericHands_UsesCanonicalConversationSequence_AndAcceptsOneCorrelatedResult(bool withHistory)
     {
         await using var host = await fixture.StartHostAsync();
         var address = NewAddress();
         var grain = host.GetConversationGrain(address);
         var runId = Guid.NewGuid();
         var launch = DurableLaunch(MissionHandsProfile.ProjectWorkspace);
+        var history = withHistory
+            ? await fixture.BodyAsync(address, MissionHistoryJson.Serialize(new MissionHistory(
+                [new(MissionHistoryRole.User, "earlier"), new(MissionHistoryRole.Assistant, "earlier answer")])))
+            : null;
         var genericStart = new ConversationCommand(Guid.NewGuid(), address.ConversationId, runId,
-            ConversationCommandKind.StartMission, "Durable", await fixture.BodyAsync(address, "goal"), [], null, Launch: launch);
+            ConversationCommandKind.StartMission, "Durable", await fixture.BodyAsync(address, "goal"), [], null, Launch: launch,
+            MissionInput: history);
         Assert.Equal(ConversationCommandOutcome.Accepted,
             (await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(genericStart)))).Outcome);
         var invalidLaunch = launch with { DefinitionHash = "sha256:deadbeef" };
@@ -265,6 +272,8 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         Assert.Equal(launch.Package!.PackageHash, continuation.Launch!.Package!.PackageHash);
         Assert.Equal("opaque-continuation", await fixture.ReadBodyAsync(address, continuation.OpaqueContinuation!));
         Assert.Equal(request.ProviderToolCallId, continuation.ProviderToolCallId);
+        // The continuation carries the start command's history reference, or none when it had none (Phase 58).
+        Assert.Equal(history, continuation.MissionInput);
 
         var events = DeserializeEvents(await grain.ReadAfterAsync(0));
         Assert.Equal([1L, 2L, 3L, 4L, 5L, 6L, 7L], events.Select(@event => @event.Sequence));

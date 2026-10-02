@@ -194,13 +194,28 @@ public class ConversationContractsRoundTripTests
     public void ConversationCommand_MissionInput_RoundTripsAndIsOmittedWhenAbsent()
     {
         var composed = new ConversationCommand(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.StartMission,
-            "Durable", Ref("what is my name?"), [], null, MissionInput: Ref("user: my name is Ameer\n\nuser: what is my name?"));
+            "Durable", Ref("what is my name?"), [], null, MissionInput: Ref(MissionHistoryJson.Serialize(new MissionHistory(
+                [new(MissionHistoryRole.User, "my name is Ameer"), new(MissionHistoryRole.Assistant, "Hi Ameer")]))));
         AssertRoundTrips(composed);
 
         // An older body (no missionInput) is byte-identical to before and deserializes to null.
         var older = JsonSerializer.Serialize(composed with { MissionInput = null }, ConversationContractsJsonContext.Default.ConversationCommand);
         Assert.DoesNotContain("missionInput", older);
         Assert.Null(JsonSerializer.Deserialize(older, ConversationContractsJsonContext.Default.ConversationCommand)!.MissionInput);
+    }
+
+    // Phase 58: the MissionInput body format the Host owns (Contracts 0.8.0).
+
+    [Fact]
+    public void MissionHistory_SerializesToTheHostFormatAndRoundTrips()
+    {
+        var history = new MissionHistory(
+            [new(MissionHistoryRole.User, "show me Go <hello> & \"quotes\""), new(MissionHistoryRole.Assistant, "வணக்கம்")]);
+
+        var json = MissionHistoryJson.Serialize(history);
+
+        Assert.Equal("""{"messages":[{"role":"user","text":"show me Go <hello> & \"quotes\""},{"role":"assistant","text":"வணக்கம்"}]}""", json);
+        Assert.Equal(history.Messages, MissionHistoryJson.Deserialize(json)!.Messages);
     }
 
     // Phase 53.8: the delta kind's wire name, and the opt-in flag that an older body omits.

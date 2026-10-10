@@ -72,7 +72,7 @@ public class ConversationContractsBoundaryTests
         Assert.Equal(1, projectReferenceCount);
         Assert.Contains("ForgeMission.Conversations.Contracts.csproj", text);
         Assert.DoesNotContain("ForgeMission.Core.csproj", text);
-        Assert.Contains("""<PackageReference Include="Katasec.Forge.Mcl.Core" Version="0.1.1" />""", text);
+        Assert.Contains("""<PackageReference Include="Katasec.Forge.Mcl.Core" Version="0.1.8" />""", text);
 
         // The Task-4-approved packages plus Task 5's reminder/Service Bus additions, at their
         // pinned versions — no other Orleans/Azure package, no serializer package/codec of any kind.
@@ -98,7 +98,7 @@ public class ConversationContractsBoundaryTests
         // fixed release is the real fix — never a NuGet-audit suppression for a high-severity
         // advisory.
         Assert.Contains("""<PackageReference Include="SSH.NET" Version="2026.0.0" />""", text);
-        Assert.Contains("""<PackageReference Include="Katasec.Forge.Mcl.Core" Version="0.1.1" />""", text);
+        Assert.Contains("""<PackageReference Include="Katasec.Forge.Mcl.Core" Version="0.1.8" />""", text);
         Assert.DoesNotContain("ForgeMission.Core.csproj", text);
         Assert.DoesNotContain("NU1903", text);
         Assert.DoesNotContain("Orleans", text);

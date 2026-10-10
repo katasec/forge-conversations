@@ -158,6 +158,26 @@ public sealed class ConversationCommandMessages(
 
     // ═════════════════════════════════ Mission Conversations ═════════════════════════════════
 
+    public async Task<ConversationReply> StageMissionContentChunkAsync(Guid memberId, MissionContentChunkEnvelope chunk,
+        CancellationToken ct)
+    {
+        if (RejectContentChunk(chunk) is { } invalid)
+            return invalid;
+        if (await NotOwnedAsync(memberId, chunk.ConversationId) is { } notFound)
+            return notFound;
+        try
+        {
+            var outcome = await bodies.StageContentAsync(ConversationAddress.ForMember(memberId, chunk.ConversationId),
+                chunk.Reference, chunk.Index, chunk.Bytes, ct);
+            return outcome == BodyCommitOutcome.Committed ? new ConversationReply(202, null, null)
+                : Error(409, "contentConflict", "Different content is already staged for this identity.");
+        }
+        catch (ArgumentException)
+        {
+            return Error(400, "invalidRequest", "The content descriptor or chunk is invalid.");
+        }
+    }
+
     public async Task<ConversationReply> CreateMissionConversationAsync(Guid memberId, CreateMissionConversationRequest request)
     {
         var result = await ConversationApiEndpoints.HandleCreateMissionConversationAsync(memberId, request, grains);
@@ -179,17 +199,23 @@ public sealed class ConversationCommandMessages(
     {
         if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
             return notFound;
-        if (await AdmitAsync(memberId, request.ConversationId,
-                [new(request.Text, request.CommandId, ConversationBodyFields.Text)], request.Text) is { } rejected)
+        if ((request.Text is null) == (request.Inputs is null) || request.Workspace is not null)
+            return Error(400, "invalidRequest", "A turn requires exactly one text or named-input body and no workspace.");
+        var expected = request.Text is not null
+            ? new ExpectedBody(request.Text, request.CommandId, ConversationBodyFields.Text)
+            : new ExpectedBody(request.Inputs, request.CommandId, ConversationBodyFields.MissionInputs);
+        if (await AdmitAsync(memberId, request.ConversationId, [expected], request.Text) is { } rejected)
             return rejected;
 
         var result = await Grain(memberId, request.ConversationId).AcceptMissionConversationTurnAsync(
-            new MissionConversationTurnInput(request.CommandId, null, false, ConversationBodyJson.Serialize(request.Text)));
+            new MissionConversationTurnInput(request.CommandId, null, false, ConversationBodyJson.Serialize(request.Text),
+                ConversationBodyJson.Serialize(request.Inputs), ConversationBodyJson.Serialize(request.Workspace)));
         return result.Outcome switch
         {
             ConversationCommandOutcome.Accepted => TurnAccepted(request.ConversationId, result.Acceptance!),
             ConversationCommandOutcome.RunAlreadyActive => Error(409, "runAlreadyActive", result.Reason ?? "A turn is active."),
             ConversationCommandOutcome.NotFound => Error(404, "notFound", result.Reason ?? "Conversation not found."),
+            ConversationCommandOutcome.Invalid => Error(400, "invalidRequest", result.Reason ?? "Invalid named inputs."),
             _ => Error(409, "commandConflict", result.Reason ?? "Turn conflicts."),
         };
     }
@@ -283,6 +309,27 @@ public sealed class ConversationCommandMessages(
     }
 
     // ═══════════════════════════════════════════ Helpers ═══════════════════════════════════════════
+
+    private static ConversationReply? RejectContentChunk(MissionContentChunkEnvelope chunk)
+    {
+        if (chunk.Reference.ByteLength > MissionContentLimits.MaxContentBytes ||
+            JsonSerializer.SerializeToUtf8Bytes(chunk.Reference, Json.MissionContentReference).Length > MissionContentLimits.MaxDescriptorBytes)
+            return Error(413, "contentTooLarge", "Content exceeds its fixed limit.");
+        if (chunk.ConversationId == Guid.Empty || chunk.OwnerCommandId == Guid.Empty ||
+            chunk.Reference.ByteLength < 0 || chunk.Reference.Kind != MissionContentKind.Input ||
+            !IsInputSlot(chunk.Slot) || chunk.Reference.ContentId != ConversationDeterministicIds.Body(
+                chunk.OwnerCommandId, "mission-content/" + chunk.Slot))
+            return Error(400, "invalidRequest", "The content identity or slot is invalid.");
+        var length = (int)chunk.Reference.ByteLength;
+        if (chunk.Count != ConversationBodyLimits.ChunkCount(length) || chunk.Index < 0 || chunk.Index >= chunk.Count ||
+            chunk.Bytes.Length != ConversationBodyLimits.ChunkLength(length, chunk.Index))
+            return Error(400, "invalidRequest", "The content chunk sequence or length is invalid.");
+        return null;
+    }
+
+    private static bool IsInputSlot(string slot) => slot.StartsWith("input/", StringComparison.Ordinal) &&
+        slot.Length > 6 && char.IsAsciiLetter(slot[6]) &&
+        slot.AsSpan(7).IndexOfAnyExcept("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") < 0;
 
     /// <summary>Commits and verifies a command's bodies before its grain call; null when every
     /// body is stored. <paramref name="nonBlank"/> are bodies whose text must not be blank.</summary>

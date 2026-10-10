@@ -15,6 +15,7 @@ public static class ConversationMessageNames
     public const string StartProjectMissionRun = nameof(StartProjectMissionRun);
     public const string CreateMissionConversation = nameof(CreateMissionConversation);
     public const string SubmitMissionTurn = nameof(SubmitMissionTurn);
+    public const string StageMissionContentChunk = nameof(StageMissionContentChunk);
     public const string RetryMissionTurn = nameof(RetryMissionTurn);
     public const string CancelMissionTurn = nameof(CancelMissionTurn);
     public const string StartEvaluation = nameof(StartEvaluation);
@@ -33,7 +34,7 @@ public static class ConversationMessageNames
         StartProjectMissionRun, CreateMissionConversation, SubmitMissionTurn, RetryMissionTurn,
         CancelMissionTurn, StartEvaluation, AttachMissionHands, DetachMissionHands,
         SubmitMissionHandsResult, ClaimMissionHandsWork, BeginMissionHandsConfirmation,
-        CancelMissionHandsAttempt, RecoverMissionHandsInFlight,
+        CancelMissionHandsAttempt, RecoverMissionHandsInFlight, StageMissionContentChunk,
     ];
 }
 

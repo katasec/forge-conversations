@@ -18,6 +18,8 @@ public sealed record MissionNamedInputs(
     Dictionary<string, string> Strings,
     Dictionary<string, MissionContentReference> Artifacts);
 
+public sealed record MissionWorkspaceDescription(string[] Roots);
+
 public sealed record StageMissionContentChunkRequest(
     Guid ConversationId, Guid OwnerCommandId, string Slot,
     MissionContentReference Reference, int Index, int Count, byte[] Bytes);

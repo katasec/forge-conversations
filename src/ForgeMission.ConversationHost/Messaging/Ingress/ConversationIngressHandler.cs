@@ -48,6 +48,10 @@ public sealed class ConversationIngressHandler(
         if (ConversationBodyChunkMessage.IsChunk(message.ApplicationProperties))
             return await StageChunkAsync(message, member, ct);
 
+        if (message.ApplicationProperties.TryGetValue(MissionContentChunkProperties.MessageKind, out var kind) &&
+            kind is MissionContentChunkProperties.ContentChunk)
+            return await StageContentChunkAsync(message, member, ct);
+
         var name = message.ApplicationProperties.TryGetValue(ConversationBusProperties.MessageName, out var raw) ? raw as string : null;
         Task<ConversationReply>? command;
         try
@@ -76,6 +80,15 @@ public sealed class ConversationIngressHandler(
 
         await bodies.StageAsync(ConversationAddress.ForMember(member, conversationId), chunk.BodyId, chunk.Index, chunk.Bytes, ct);
         await replies.SendAsync(message.ReplyToSessionId, message.MessageId, new ConversationReply(202, null, null), ct);
+        return new ConversationIngressResult(ConversationIngressOutcome.Replied, null);
+    }
+
+    private async Task<ConversationIngressResult> StageContentChunkAsync(ServiceBusReceivedMessage message, Guid member, CancellationToken ct)
+    {
+        if (!MissionContentChunkProperties.TryRead(message.ApplicationProperties, message.Body.ToMemory(), out var chunk))
+            return await RejectAsync(message, "invalidContentChunk", "invalidRequest", "The content chunk envelope is invalid.", ct);
+        var reply = await commands.StageMissionContentChunkAsync(member, chunk, ct);
+        await replies.SendAsync(message.ReplyToSessionId, message.MessageId, reply, ct);
         return new ConversationIngressResult(ConversationIngressOutcome.Replied, null);
     }
 

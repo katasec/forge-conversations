@@ -238,7 +238,8 @@ public class ConversationApiTests(AzuriteFixture fixture)
         var created = await host.SendCommandAsync(ConversationMessageNames.CreateProjectMissionContainer, new CreateProjectMissionContainerRequest(projectId, ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "goal"), ConversationContractsJsonContext.Default.CreateProjectMissionContainerRequest);
         var container = await created.Content.ReadFromJsonAsync(ConversationContractsJsonContext.Default.CreateProjectMissionContainerResponse);
         const string source = "mission Durable(task) = {\n Researcher\n}\n";
-        var expert = "---\nname: Researcher\nkind: llm\ninput: task\noutput: answer\n---\n" + new string('x', 8_100);
+        var expert = "---\nname: Researcher\nkind: llm\ninput: task\noutput: answer\n---\n" +
+            new string('x', ConversationJsonLimits.MaxStartCommandJsonBytes);
         var resolved = new DurableResolvedExpert("Researcher", "inline", "experts/Researcher/expert.md", Hash(expert), expert);
         var input = new DurableMissionPackageInput(1, "", source, "Durable", "task", [
             new DurableResolvedExpertInput(resolved.Name, resolved.LockSource, resolved.LockPath, resolved.LockHash, resolved.ExpertMarkdown)]);

@@ -66,6 +66,7 @@ public class ConversationBodyContractsTests
         var command = Guid.NewGuid();
         var projectId = Guid.NewGuid();
         var turn = ConversationIngressBodies.SubmitMissionTurn(new SubmitMissionTurnRequest(Guid.NewGuid(), command, "hi"))!;
+        Assert.NotNull(turn.Command.Text);
         Assert.Equal(ConversationDeterministicIds.Body(command, ConversationBodyFields.Text), turn.Command.Text.BodyId);
         Assert.Equal("hi", Encoding.UTF8.GetString(Assert.Single(turn.Bodies).Utf8.Span));
 

@@ -1,0 +1,133 @@
+using System.Text.Json;
+using ForgeMission.Conversations.Contracts;
+
+namespace ForgeMission.ConversationHost.Tests;
+
+/// <summary>Exercises the generated binary-content wire format without starting a Host or
+/// implying descriptor validation, admission, storage, or read authority.</summary>
+public class MissionContentContractsTests
+{
+    [Theory]
+    [InlineData(MissionContentKind.Input, 0, "input")]
+    [InlineData(MissionContentKind.Output, 1, "output")]
+    public void Kind_HasStableOrdinalAndWireName(MissionContentKind kind, int ordinal, string name)
+    {
+        Assert.Equal(ordinal, (int)kind);
+        var json = JsonSerializer.Serialize(kind, ConversationContractsJsonContext.Default.MissionContentKind);
+        Assert.Equal($"\"{name}\"", json);
+        Assert.Equal(kind, JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.MissionContentKind));
+    }
+
+    [Fact]
+    public void Reference_PreservesExactFieldsAnd64BitLength()
+    {
+        var reference = Reference() with { ByteLength = 4_294_967_297L };
+        var json = JsonSerializer.Serialize(reference, ConversationContractsJsonContext.Default.MissionContentReference);
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal(reference.ContentId.ToString(), document.RootElement.GetProperty("contentId").GetString());
+        Assert.Equal(reference.ByteLength, document.RootElement.GetProperty("byteLength").GetInt64());
+        Assert.Equal(reference.Sha256, document.RootElement.GetProperty("sha256").GetString());
+        Assert.Equal(reference.ContentType, document.RootElement.GetProperty("contentType").GetString());
+        Assert.Equal("input", document.RootElement.GetProperty("kind").GetString());
+        Assert.Equal(reference, JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.MissionContentReference));
+    }
+
+    [Fact]
+    public void NamedInputs_PreserveAuthoredKeysAndBothMaps()
+    {
+        var inputs = new MissionNamedInputs(
+            new() { ["Prompt"] = "héllo 世界", ["emptyValue"] = "" },
+            new() { ["SourceFile"] = Reference(), ["anotherFile"] = Reference() with { ContentId = Guid.NewGuid() } });
+        var json = JsonSerializer.Serialize(inputs, ConversationContractsJsonContext.Default.MissionNamedInputs);
+        var actual = JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.MissionNamedInputs)!;
+        Assert.Equal(inputs.Strings.Count, actual.Strings.Count);
+        Assert.Equal(inputs.Artifacts.Count, actual.Artifacts.Count);
+        foreach (var (name, value) in inputs.Strings)
+            Assert.Equal(value, actual.Strings[name]);
+        foreach (var (name, value) in inputs.Artifacts)
+            Assert.Equal(value, actual.Artifacts[name]);
+        Assert.False(actual.Strings.ContainsKey("prompt"));
+        Assert.False(actual.Artifacts.ContainsKey("sourceFile"));
+    }
+
+    [Fact]
+    public void Chunk_PreservesOwnershipSequenceAndBinaryBytes()
+    {
+        var chunk = Chunk();
+        var json = JsonSerializer.Serialize(chunk, ConversationContractsJsonContext.Default.StageMissionContentChunkRequest);
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal("AAF/gP8=", document.RootElement.GetProperty("bytes").GetString());
+        var actual = JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.StageMissionContentChunkRequest)!;
+        Assert.Equal(chunk.ConversationId, actual.ConversationId);
+        Assert.Equal(chunk.OwnerCommandId, actual.OwnerCommandId);
+        Assert.Equal(chunk.Slot, actual.Slot);
+        Assert.Equal(chunk.Reference, actual.Reference);
+        Assert.Equal(chunk.Index, actual.Index);
+        Assert.Equal(chunk.Count, actual.Count);
+        Assert.Equal(chunk.Bytes, actual.Bytes);
+    }
+
+    [Fact]
+    public void Query_PreservesBothIds()
+    {
+        var request = new GetMissionContentRequest(Guid.NewGuid(), Guid.NewGuid());
+        var json = JsonSerializer.Serialize(request, ConversationContractsJsonContext.Default.GetMissionContentRequest);
+        Assert.Equal(request, JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.GetMissionContentRequest));
+    }
+
+    [Fact]
+    public void MalformedBase64_FailsAtTheJsonBoundary()
+    {
+        var json = JsonSerializer.Serialize(Chunk(), ConversationContractsJsonContext.Default.StageMissionContentChunkRequest);
+        json = json.Replace("AAF/gP8=", "!invalid!");
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(json,
+            ConversationContractsJsonContext.Default.StageMissionContentChunkRequest));
+    }
+
+    [Fact]
+    public void UnknownStringKind_FailsAtTheJsonBoundary()
+    {
+        var json = JsonSerializer.Serialize(Reference(), ConversationContractsJsonContext.Default.MissionContentReference);
+        json = json.Replace("\"input\"", "\"archive\"");
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(json,
+            ConversationContractsJsonContext.Default.MissionContentReference));
+    }
+
+    [Fact]
+    public void ExistingTurnAndTextBodyShapes_RemainUnchanged()
+    {
+        var conversation = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var command = Guid.Parse("22222222-2222-2222-2222-222222222222");
+        var body = new ConversationBodyReference(command, 3, "abc");
+        Assert.Equal("""{"bodyId":"22222222-2222-2222-2222-222222222222","utf8Bytes":3,"sha256":"abc"}""",
+            JsonSerializer.Serialize(body, ConversationContractsJsonContext.Default.ConversationBodyReference));
+        Assert.Equal("""{"conversationId":"11111111-1111-1111-1111-111111111111","commandId":"22222222-2222-2222-2222-222222222222","text":"old text"}""",
+            JsonSerializer.Serialize(new SubmitMissionTurnRequest(conversation, command, "old text"),
+                ConversationContractsJsonContext.Default.SubmitMissionTurnRequest));
+        Assert.Equal("""{"conversationId":"11111111-1111-1111-1111-111111111111","commandId":"22222222-2222-2222-2222-222222222222","text":{"bodyId":"22222222-2222-2222-2222-222222222222","utf8Bytes":3,"sha256":"abc"}}""",
+            JsonSerializer.Serialize(new SubmitMissionTurnIngress(conversation, command, body),
+                ConversationContractsJsonContext.Default.SubmitMissionTurnIngress));
+    }
+
+    [Fact]
+    public void Vocabulary_DoesNotRegisterOperationsOrReplaceBodyBounds()
+    {
+        Assert.Equal(17, ConversationMessageNames.All.Count);
+        Assert.Equal(9, ConversationQueryNames.All.Count);
+        Assert.DoesNotContain("StageMissionContentChunk", ConversationMessageNames.All);
+        Assert.DoesNotContain("GetMissionContent", ConversationQueryNames.All);
+        Assert.Equal(104_857_600, MissionContentLimits.MaxContentBytes);
+        Assert.Equal(32, MissionContentLimits.MaxInputCount);
+        Assert.Equal(104_857_600, MissionContentLimits.MaxInputBytes);
+        Assert.Equal(32_768, MissionContentLimits.MaxDescriptorBytes);
+        Assert.Equal(196_608, ConversationBodyLimits.ChunkBytes);
+        Assert.Equal(4_194_304, ConversationBodyLimits.MaxBodyBytes);
+    }
+
+    private static MissionContentReference Reference() => new(
+        Guid.Parse("33333333-3333-3333-3333-333333333333"), 5, new string('a', 64),
+        "application/octet-stream", MissionContentKind.Input);
+
+    private static StageMissionContentChunkRequest Chunk() => new(
+        Guid.NewGuid(), Guid.NewGuid(), "sourceFile", Reference(), 1, 2, [0, 1, 127, 128, 255]);
+}

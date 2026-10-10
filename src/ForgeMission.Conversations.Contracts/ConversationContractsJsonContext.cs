@@ -108,5 +108,10 @@ namespace ForgeMission.Conversations.Contracts;
 [JsonSerializable(typeof(MissionHistory))]
 [JsonSerializable(typeof(MissionHistoryMessage))]
 [JsonSerializable(typeof(MissionHistoryRole))]
+[JsonSerializable(typeof(MissionContentKind))]
+[JsonSerializable(typeof(MissionContentReference))]
+[JsonSerializable(typeof(MissionNamedInputs))]
+[JsonSerializable(typeof(StageMissionContentChunkRequest))]
+[JsonSerializable(typeof(GetMissionContentRequest))]
 [JsonSerializable(typeof(JsonElement))]
 public partial class ConversationContractsJsonContext : JsonSerializerContext;

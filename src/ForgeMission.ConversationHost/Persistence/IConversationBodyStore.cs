@@ -3,17 +3,18 @@ using ForgeMission.Conversations.Contracts;
 
 namespace ForgeMission.ConversationHost.Persistence;
 
-/// <summary>What committing a staged body produced.</summary>
+/// <summary>The result of staging binary content or committing a body/content payload.</summary>
 public enum BodyCommitOutcome
 {
-    /// <summary>The body is stored and matches its reference (now or already).</summary>
+    /// <summary>Stage: the chunk is durably staged. Commit: the complete payload is stored and
+    /// verified (now or already). Neither operation adopts content into conversation state.</summary>
     Committed,
 
-    /// <summary>Chunks are missing, or the assembled bytes do not match the reference.</summary>
+    /// <summary>Required staging metadata/chunks are missing or unusable, or newly assembled bytes
+    /// do not match the reference.</summary>
     Incomplete,
 
-    /// <summary>A different body is already stored under this id: the owning id was reused with
-    /// different content.</summary>
+    /// <summary>Different descriptor, chunk bytes or stored payload under a reused identity.</summary>
     Conflict,
 }
 
@@ -25,8 +26,9 @@ public sealed class ConversationBodyUnavailableException(string message) : Excep
 
 /// <summary>
 /// The Host's one Blob seam (Phase 54 Task 8, B7): the only reader and writer of conversation
-/// bodies in <c>forgeconversationartifacts</c>, at <c>{escaped-tenant}/{conversationId:N}/bodies/{bodyId:N}</c>.
-/// Derives every path from the address and body id; never accepts a path from a message.
+/// bodies and binary content in <c>forgeconversationartifacts</c>, under
+/// <c>{escaped-tenant}/{conversationId:N}/bodies/{bodyId:N}</c> or <c>contents/{contentId:N}/</c>.
+/// Derives every path from the address and id; never accepts a path from a message.
 /// </summary>
 public interface IConversationBodyStore
 {
@@ -48,4 +50,18 @@ public interface IConversationBodyStore
 
     /// <summary>The committed bytes of <paramref name="bodyId"/>, or null when there is none.</summary>
     Task<byte[]?> ReadRawAsync(ConversationAddress address, Guid bodyId, CancellationToken ct);
+
+    /// <summary>Stages exact binary bytes after create-only descriptor and chunk-hash receipts.
+    /// Different metadata/bytes under the same identity conflict before block mutation.</summary>
+    Task<BodyCommitOutcome> StageContentAsync(ConversationAddress address, MissionContentReference reference,
+        int index, ReadOnlyMemory<byte> bytes, CancellationToken ct);
+
+    /// <summary>Verifies ownership identity and commits the exact binary payload create-only.
+    /// Missing staging is incomplete; different stored content conflicts.</summary>
+    Task<BodyCommitOutcome> CommitContentAsync(ConversationAddress address, Guid expectedOwnerId,
+        string slot, MissionContentReference reference, CancellationToken ct);
+
+    /// <summary>Reads exact verified binary bytes, or throws <see cref="ConversationBodyUnavailableException"/>.
+    /// Caller authority and canonical adoption belong to the conversation owner.</summary>
+    Task<byte[]> ReadContentAsync(ConversationAddress address, MissionContentReference reference, CancellationToken ct);
 }

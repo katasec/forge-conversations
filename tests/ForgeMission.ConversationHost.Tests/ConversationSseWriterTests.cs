@@ -195,6 +195,9 @@ public class ConversationSseWriterTests
         public Task WriteAsync(ConversationAddress address, ConversationBodyReference body, string text, CancellationToken ct) => throw new NotSupportedException();
         public Task<string> ReadAsync(ConversationAddress address, ConversationBodyReference body, CancellationToken ct) => throw new NotSupportedException();
         public Task<byte[]?> ReadRawAsync(ConversationAddress address, Guid bodyId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<BodyCommitOutcome> StageContentAsync(ConversationAddress address, MissionContentReference reference, int index, ReadOnlyMemory<byte> bytes, CancellationToken ct) => throw new NotSupportedException();
+        public Task<BodyCommitOutcome> CommitContentAsync(ConversationAddress address, Guid expectedOwnerId, string slot, MissionContentReference reference, CancellationToken ct) => throw new NotSupportedException();
+        public Task<byte[]> ReadContentAsync(ConversationAddress address, MissionContentReference reference, CancellationToken ct) => throw new NotSupportedException();
     }
 
     private sealed class ListLogger : ILogger<ConversationSseWriter>

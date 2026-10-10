@@ -24,6 +24,7 @@ public class ConversationGrainConcurrencyTests(AzuriteFixture fixture)
         nameof(IConversationGrain.GetMissionHandsWorkAsync),
         nameof(IConversationGrain.GetSnapshotAsync),
         nameof(IConversationGrain.ReadAfterAsync),
+        nameof(IConversationGrain.ReadContentReferenceAsync),
         nameof(IConversationGrain.ReadProjectCommandAsync),
     ];
 

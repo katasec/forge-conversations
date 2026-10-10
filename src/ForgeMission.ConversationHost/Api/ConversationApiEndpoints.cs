@@ -83,7 +83,9 @@ public static class ConversationApiEndpoints
         // repair a pending transition, as every grain activation does).
         api.MapPost("/mission-hands/work", (GetMissionHandsWorkRequest request, HttpContext http, IGrainFactory grains, ConversationBodyHydrator hydrator) =>
             ProjectRouteAsync(() => GetMissionHandsWorkAsync(MemberOf(http), request, grains, hydrator)));
-        // Phase 54 B10: forge-runner reads a command's bodies here, as the conversation's member.
+        api.MapGet("/conversations/{conversationId}/contents/{contentId}", (string conversationId, string contentId, HttpContext http, IGrainFactory grains, IConversationBodyStore bodies, CancellationToken ct) =>
+            ProjectRouteAsync(() => ReadContentAsync(MemberOf(http), conversationId, contentId, http.Response, grains, bodies, ct)));
+        // Phase 54 B10: forge-runner reads command bodies as the conversation's member.
         api.MapGet(ConversationBodies.RouteTemplate, (string conversationId, string bodyId, HttpContext http, IConversationBodyStore bodies, CancellationToken ct) =>
             ProjectRouteAsync(() => ReadBodyAsync(MemberOf(http), conversationId, bodyId, bodies, ct)));
     }
@@ -439,6 +441,22 @@ public static class ConversationApiEndpoints
             await TryGetExistingSnapshotAsync(MemberGrain(memberId, request.ConversationId, grains)) is null)
             return ProjectError("notFound", "Conversation not found.", StatusCodes.Status404NotFound);
         return Results.Ok(await HandleGetMissionHandsWorkAsync(memberId, request, grains, hydrator));
+    }
+
+    private static async Task<IResult> ReadContentAsync(Guid memberId, string conversationId, string contentId,
+        HttpResponse response, IGrainFactory grains, IConversationBodyStore bodies, CancellationToken ct)
+    {
+        if (!TryParseRouteId(conversationId, out var conversation) || !TryParseRouteId(contentId, out var content))
+            return BadRequest("Conversation and content ids are required.");
+        var json = await MemberGrain(memberId, conversation, grains).ReadContentReferenceAsync(content);
+        if (json is null) return Results.NotFound();
+        var reference = JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.MissionContentReference)
+            ?? throw new ConversationBodyUnavailableException("Canonical content reference could not be read.");
+        var bytes = await bodies.ReadContentAsync(ConversationAddress.ForMember(memberId, conversation), reference, ct);
+        response.Headers.ETag = $"\"sha256:{reference.Sha256}\"";
+        response.Headers["X-Forge-Content-Id"] = reference.ContentId.ToString("D");
+        response.Headers["X-Forge-Content-Sha256"] = reference.Sha256;
+        return Results.Bytes(bytes, reference.ContentType);
     }
 
     /// <summary>The raw bytes of one committed body in the member's own conversation (B10). The

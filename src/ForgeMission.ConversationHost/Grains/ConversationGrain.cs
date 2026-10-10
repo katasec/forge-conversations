@@ -1056,6 +1056,23 @@ public sealed class ConversationGrain(
             ConversationProgressOutcome.Published, State.LastSequence, null));
     }
 
+    public async Task<string?> ReadContentReferenceAsync(Guid contentId)
+    {
+        await foreach (var row in eventStore.ReadAfterAsync(Address, 0, CancellationToken.None))
+        {
+            if (row.Event.Kind != ConversationEventKind.UserMessage) continue;
+            var stored = await eventStore.FindByEventIdAsync(Address, row.Event.EventId, CancellationToken.None);
+            var command = stored?.AcceptedCommandJson is null ? null : JsonSerializer.Deserialize(
+                stored.AcceptedCommandJson, ConversationContractsJsonContext.Default.ConversationCommand);
+            if (command?.NamedInputs is not { } named) continue;
+            var inputs = await ReadNamedInputsAsync(named, false, string.Empty, CancellationToken.None)
+                ?? throw new ConversationBodyUnavailableException("Canonical named inputs could not be read.");
+            var reference = inputs.Artifacts.Values.FirstOrDefault(item => item.ContentId == contentId);
+            if (reference is not null)
+                return JsonSerializer.Serialize(reference, ConversationContractsJsonContext.Default.MissionContentReference);
+        }
+        return null;
+    }
     public Task<ConversationSnapshotResult> GetSnapshotAsync()
     {
         // MissionRef is projected as NULL when unset: a Project Mission container genuinely has no

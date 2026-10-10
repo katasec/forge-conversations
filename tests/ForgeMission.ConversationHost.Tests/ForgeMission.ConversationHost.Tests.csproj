@@ -19,7 +19,7 @@
          this version everywhere, including inside Testcontainers, which permits the newer version. -->
     <PackageReference Include="SSH.NET" Version="2026.0.0" />
     <PackageReference Include="Microsoft.Extensions.AI" Version="10.7.0" />
-    <PackageReference Include="Katasec.Forge.Mcl.Core" Version="0.1.1" />
+    <PackageReference Include="Katasec.Forge.Mcl.Core" Version="0.1.8" />
   </ItemGroup>
 
   <ItemGroup>

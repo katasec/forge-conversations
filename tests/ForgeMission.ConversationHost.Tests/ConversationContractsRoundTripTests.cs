@@ -243,10 +243,10 @@ public class ConversationContractsRoundTripTests
     }
 
     [Fact]
-    public void ConversationMessageNames_ListsSeventeenDistinctCommands()
+    public void ConversationMessageNames_ListsEighteenDistinctCommands()
     {
-        Assert.Equal(17, ConversationMessageNames.All.Count);
-        Assert.Equal(17, ConversationMessageNames.All.Distinct().Count());
+        Assert.Equal(18, ConversationMessageNames.All.Count);
+        Assert.Equal(18, ConversationMessageNames.All.Distinct().Count());
     }
 
     [Fact]

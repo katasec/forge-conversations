@@ -64,6 +64,8 @@ public static class ConversationBodyFields
     public const string Arguments = "arguments";
     public const string Continuation = "continuation";
     public const string MissionInput = "missionInput";
+    public const string MissionInputs = "mission-inputs";
+    public const string MissionWorkspace = "mission-workspace";
 }
 
 /// <summary>A body with its bytes, as a producer holds it before sending. Never serialized.</summary>
@@ -71,6 +73,64 @@ public sealed record ConversationBody(ConversationBodyReference Reference, ReadO
 
 /// <summary>One chunk message of a body, as a producer sends it. Never serialized.</summary>
 public sealed record ConversationBodyChunk(Guid MessageId, int Index, int Count, ReadOnlyMemory<byte> Bytes);
+
+/// <summary>Raw binary content on the existing ingress queue; never serialized as a JSON body.</summary>
+public sealed record MissionContentChunkEnvelope(
+    Guid ConversationId, Guid OwnerCommandId, string Slot, MissionContentReference Reference,
+    int Index, int Count, ReadOnlyMemory<byte> Bytes);
+
+/// <summary>The exact dependency-free AMQP schema shared by ForgeAPI and Host.</summary>
+public static class MissionContentChunkProperties
+{
+    public const string MessageKind = ConversationBodyChunkProperties.MessageKind;
+    public const string ContentChunk = "missionContentChunk";
+    public const string ConversationId = ConversationBodyChunkProperties.ConversationId;
+    public const string OwnerCommandId = "owner_command_id";
+    public const string Slot = "slot";
+    public const string ContentId = "content_id";
+    public const string ContentBytes = "content_bytes";
+    public const string ContentSha256 = "content_sha256";
+    public const string ContentType = "content_type";
+    public const string ContentKind = "content_kind";
+    public const string ChunkIndex = ConversationBodyChunkProperties.ChunkIndex;
+    public const string ChunkCount = ConversationBodyChunkProperties.ChunkCount;
+
+    public static bool TryRead(IReadOnlyDictionary<string, object> properties, ReadOnlyMemory<byte> bytes,
+        out MissionContentChunkEnvelope chunk)
+    {
+        chunk = null!;
+        if (!properties.TryGetValue(MessageKind, out var kind) || kind is not ContentChunk ||
+            !TryGuid(properties, ConversationId, out var conversation) ||
+            !TryGuid(properties, OwnerCommandId, out var owner) ||
+            !properties.TryGetValue(Slot, out var slot) || slot is not string slotText ||
+            !TryReference(properties, out var reference) ||
+            !properties.TryGetValue(ChunkIndex, out var index) || index is not int indexValue ||
+            !properties.TryGetValue(ChunkCount, out var count) || count is not int countValue)
+            return false;
+        chunk = new(conversation, owner, slotText, reference, indexValue, countValue, bytes);
+        return true;
+    }
+
+    private static bool TryReference(IReadOnlyDictionary<string, object> properties, out MissionContentReference reference)
+    {
+        reference = null!;
+        if (!TryGuid(properties, ContentId, out var id) ||
+            !properties.TryGetValue(ContentBytes, out var length) || length is not long byteLength ||
+            !properties.TryGetValue(ContentSha256, out var hash) || hash is not string sha256 ||
+            !properties.TryGetValue(ContentType, out var type) || type is not string contentType ||
+            !properties.TryGetValue(ContentKind, out var kind) || kind is not "input")
+            return false;
+        reference = new(id, byteLength, sha256, contentType, MissionContentKind.Input);
+        return true;
+    }
+
+    private static bool TryGuid(IReadOnlyDictionary<string, object> properties, string name, out Guid id)
+    {
+        id = Guid.Empty;
+        return properties.TryGetValue(name, out var raw) && raw is string text &&
+            Guid.TryParse(text, out id) && id != Guid.Empty;
+    }
+}
 
 /// <summary>Builds, chunks and compares bodies.</summary>
 public static class ConversationBodies

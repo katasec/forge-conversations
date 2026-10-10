@@ -104,7 +104,9 @@ public sealed record MissionConversationTurnInput(
     [property: Id(0)] Guid CommandId,
     [property: Id(1)] Guid? TurnId,
     [property: Id(2)] bool Retry,
-    [property: Id(3)] string? TextBodyJson);
+    [property: Id(3)] string? TextBodyJson,
+    [property: Id(4)] string? InputsBodyJson = null,
+    [property: Id(5)] string? WorkspaceBodyJson = null);
 
 [GenerateSerializer]
 public sealed record MissionConversationCancelInput([property: Id(0)] Guid CommandId, [property: Id(1)] Guid TurnId, [property: Id(2)] Guid TurnAttemptId);

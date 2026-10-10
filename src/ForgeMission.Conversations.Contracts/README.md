@@ -26,10 +26,20 @@ Durable conversation facts need stable identities and shapes without coupling ev
   producers reuse `ConversationDeterministicIds.Body` for identity. Generated JSON uses camelCase,
   `input`/`output` kind names and base64 chunk bytes. These are inert descriptors: they grant no
   read authority and do not prove integrity. Host admission later owns ownership, hashes, bounds,
-  name validation and adoption; no content command/query is registered or route implemented here.
+  name validation and adoption. Contracts 0.10.0 registers only `StageMissionContentChunk`;
+  `GetMissionContent` remains inert and grants no read authority.
+- Named Mission turns (0.10.0) carry exactly one `Text` or `MissionNamedInputs` bag. The original
+  three-argument submit constructor is retained. `Workspace` has its final typed shape but is
+  rejected until workspace authority is implemented. `StrictMissionInputs` rejects duplicate
+  JSON properties only at the named-input boundary; other DTO paths retain their JSON policy.
+  Ingress uses the existing body protocol for `mission-inputs`, and commands preserve trailing
+  `NamedInputs`/`Workspace` body references. Binary chunks use raw broker bytes and exact shared
+  `MissionContentChunkProperties` types: `long content_bytes`, `int chunk_index/chunk_count`, and
+  string identities, slot, hash, media type and `content_kind=input`. Sends have fresh reply IDs;
+  Host content receipts determine retries.
 - Additive generic mission-hands launch, attachment, request, and typed-result records. They contain no Project root, credential, Bob handle, or forge-runner transcript.
 - The additive immutable durable-package and generic Mission Hands vocabulary; package content has no provider or credential fields.
-- The Phase 52.1 command-bus vocabulary: `ConversationMessageNames` (the 17 commands), `ConversationBusProperties`, `ConversationMemberHeader`, `ConversationReply`, and `ConversationCommand.MemberId` (the owner forge-runner settles to).
+- The Phase 52.1 command-bus vocabulary: `ConversationMessageNames` (18 commands), `ConversationBusProperties`, `ConversationMemberHeader`, `ConversationReply`, and `ConversationCommand.MemberId` (the owner forge-runner settles to).
 - `ConversationCommand.MissionInput` (Phase 53.3; format Phase 58, 0.8.0): the Host-composed **earlier turns** of a Mission Conversation as a `MissionHistory` body — `{"messages":[{"role":"user","text":"…"},{"role":"assistant","text":"…"}]}`, oldest first, roles alternating — written and read only through `MissionHistoryJson` (UTF-8 text, no `\uXXXX` escapes). It never holds the new message: `Goal` stays what the user typed. A continuation of the turn carries the start command's reference. Null means no history. There is no other format.
 - `ConversationEventKind.ParticipantDelta` and `ReadConversationEventsRequest.IncludeDeltas` (Phase 53.8): a live-only piece of a reply, never stored, sent only to a reader that opts in. Its `Sequence` is the last durable sequence. A reader on Contracts 0.5.0 or older fails on the unknown kind, which is why the flag defaults to false.
 - Claim-check bodies (Phase 54 Task 8, 0.7.0): `ConversationBodyReference`, `ConversationBodyLimits` (4 MiB per body, 192 KiB chunks), `ConversationBodyChunkProperties` (`message_kind=bodyChunk` on both queues), `ConversationBodyFields`, `ConversationBodies` (create, chunk, compare, the Host body route) and `ConversationDeterministicIds.Body`/`BodyChunk`. Every body field on `ConversationProgress` and `ConversationCommand` is a reference; `ConversationProgress.DeltaText` is the only inline text (deltas only). The nine body-bearing commands travel on ingress as `*Ingress` records produced by `ConversationIngressBodies` (a converter returns null for a missing required body field: the edge answers 400 `invalidRequest`); clients keep sending the unchanged request records to the edge. A chunk's `MessageId` is the producer's choice and never validated: the runner uses `ConversationDeterministicIds.BodyChunk`, the edge a fresh id per chunk. `ConversationEvent` and `ConversationSnapshot` keep their inline shape: the Host hydrates them.
@@ -50,7 +60,7 @@ For transport, storage, execution, or caller-policy behavior, compose with the H
 ## Use these pieces
 
 - [Conversation contracts and route messages](ConversationContracts.cs)
-- [Edge message names: 17 bus commands, 9 direct queries, bus properties, member header, reply](ConversationMessages.cs)
+- [Edge message names: 18 bus commands, 9 direct queries, bus properties, member header, reply](ConversationMessages.cs)
 - [JSON context](ConversationContractsJsonContext.cs) and [deterministic IDs](ConversationDeterministicIds.cs)
 - [Binary mission content vocabulary and fixed limits](MissionContentContracts.cs)
 - Boundary coverage: [serialization](../../tests/ForgeMission.ConversationHost.Tests/ConversationContractsRoundTripTests.cs) and [contract isolation](../../tests/ForgeMission.ConversationHost.Tests/ConversationContractsBoundaryTests.cs)

@@ -19,7 +19,9 @@ public sealed record CreateProjectMissionContainerIngress(Guid ProjectId, Guid C
 public sealed record StartProjectMissionRunIngress(
     Guid ContainerId, Guid CommandId, string Mission, ConversationBodyReference Input, DurableMissionLaunch? Launch = null);
 
-public sealed record SubmitMissionTurnIngress(Guid ConversationId, Guid CommandId, ConversationBodyReference Text);
+public sealed record SubmitMissionTurnIngress(Guid ConversationId, Guid CommandId,
+    ConversationBodyReference? Text, ConversationBodyReference? Inputs = null,
+    ConversationBodyReference? Workspace = null);
 
 public sealed record StartEvaluationIngress(Guid ProjectId, Guid MissionId, Guid MissionVersionId, Guid EvaluationCaseId,
     Guid EvaluationResultId, int CandidateRevision, string DefinitionHash, DurableMissionLaunch Launch, ConversationBodyReference Input);
@@ -92,11 +94,16 @@ public static class ConversationIngressBodies
 
     public static ConversationIngressExtraction<SubmitMissionTurnIngress>? SubmitMissionTurn(SubmitMissionTurnRequest request)
     {
-        if (request.Text is null)
+        if ((request.Text is null) == (request.Inputs is null) || request.Workspace is not null)
             return null;
-        var text = ConversationBodies.Create(request.CommandId, ConversationBodyFields.Text, request.Text);
-        return new(new SubmitMissionTurnIngress(request.ConversationId, request.CommandId, text.Reference),
-            request.ConversationId, [text]);
+        var body = request.Text is not null
+            ? ConversationBodies.Create(request.CommandId, ConversationBodyFields.Text, request.Text)
+            : ConversationBodies.Create(request.CommandId, ConversationBodyFields.MissionInputs,
+                System.Text.Json.JsonSerializer.Serialize(request.Inputs,
+                    ConversationContractsJsonContext.StrictMissionInputs.MissionNamedInputs));
+        return new(new SubmitMissionTurnIngress(request.ConversationId, request.CommandId,
+                request.Text is null ? null : body.Reference, request.Inputs is null ? null : body.Reference),
+            request.ConversationId, [body]);
     }
 
     public static ConversationIngressExtraction<StartEvaluationIngress>? StartEvaluation(StartEvaluationRequest request)

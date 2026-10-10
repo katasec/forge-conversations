@@ -38,7 +38,7 @@ For mission execution, caller identity, billing, or local tools, compose with fo
 
 - [Service composition and health entry point](Program.cs)
 - [Transport-neutral handlers and HTTP/SSE query projection](Api/ConversationApiEndpoints.cs)
-- [The 17 commands and their replies](Api/ConversationCommandMessages.cs)
+- [The 18 commands and their replies](Api/ConversationCommandMessages.cs)
 - [`conversation-ingress` consumer and `conversation-reply` sender](Messaging/Ingress/ConversationIngressEntryPoint.cs)
 - [Canonical conversation owner](Grains/ConversationGrain.cs), its [journaled state](Grains/ConversationState.cs) and [transitions](Grains/ConversationTransition.cs)
 - Boundary coverage: [API routes](../../tests/ForgeMission.ConversationHost.Tests/ConversationApiTests.cs), [grain recovery](../../tests/ForgeMission.ConversationHost.Tests/ConversationGrainTests.cs), and [persistence](../../tests/ForgeMission.ConversationHost.Tests/ConversationPersistenceTests.cs)
@@ -57,9 +57,28 @@ flowchart LR
 
 ## Important flows and constraints
 
+- Named-input admission (Contracts 0.10.0): authenticated ForgeAPI stages raw binary chunks on
+  the existing ingress queue. Host checks the shared envelope and conversation ownership before
+  touching Blob. Stage alone creates no run or canonical state. `SubmitMissionTurn` validates
+  declared names with published Core 0.1.8, verifies every artifact, then records its canonical
+  body reference with the existing event/receipt/outbox transition. Blob staging can precede
+  rejection; there is no cross-store ACID claim or second content registry.
+- Text and named bags share this admission path. Text retains its original `Goal` and is
+  normalized under the pinned root input name; an explicit bag uses its input body as `Goal`.
+  Exact retries compare ingress references before adoption and preserve stored history. A retry
+  turn copies the original references instead of re-owning artifacts. Workspace input is rejected.
+- Rollout requires the interim Runner guard before the new ForgeAPI producer: explicit bags
+  fail before Core with `Named mission inputs are not executable on this runner version.`
+  Normal text continues to execute. The next Runner materialization increment removes this guard.
+- Local development uses non-Docker managed checks. The normal Ubuntu PR workflow runs focused
+  `MissionInputAdmissionTests` against its existing Azurite fixture before the unfiltered suite.
+  Published-package provenance and deployed default authenticated staging/submission remain
+  acceptance gates. Host publication uses the existing clean-main `Dockerfile.conversationhost`
+  build/push and forge-infra `525-conversation-app` pin/what-if/deploy route; it is not a local test.
+
 - The Host is the sole Conversation-store writer and grain caller; other bounded contexts do not query its stores directly.
 - Queue delivery is at least once; stable IDs and grain acceptance make recovery idempotent.
-- Host independently validates a generic immutable package before queueing it and again at the grain boundary; malformed or inconsistent content cannot reach forge-runner/provider execution A step may select only a Core-listed provider profile (`using anthropic`), one profile per package; any other `using` is rejected at admission.
+- Host independently validates a generic immutable package before queueing it and again at the grain boundary; malformed or inconsistent content cannot reach forge-runner/provider execution. Its temporary compatibility check permits at most one provider profile, `default` or `anthropic`, matching the current deployed Runner. Remove this check with the later Runner profile/materialization upgrade; Core's broader package validation alone does not prove current Runner compatibility.
 - Mission Conversation turn/attempt IDs, retry/cancel order, evaluation trace origins, and directory repair are Host-owned durable facts. The directory is metadata over canonical conversation state, not a Project store or transcript copy.
 - An evaluation records its declared profile only as provenance, then dispatches an immutable `NoHands` launch with no attachment or local capability declaration.
 - A forge-runner hands pause becomes one canonical `MissionHandsRequested` fact. After the exact correlated result is committed, Host dispatches its one deterministic generic continuation. The runner's saved continuation arrives on the internal progress fact and is kept only in the Host conversation state; it never appears in a client-facing event, snapshot, or hands work item, and leaves only on the internal resume command.

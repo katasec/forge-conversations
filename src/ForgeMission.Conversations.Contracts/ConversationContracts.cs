@@ -242,7 +242,9 @@ public sealed record ConversationCommand(
     string? ProviderToolCallId = null,
     Guid? TurnId = null,
     Guid? MemberId = null,
-    ConversationBodyReference? MissionInput = null);
+    ConversationBodyReference? MissionInput = null,
+    ConversationBodyReference? NamedInputs = null,
+    ConversationBodyReference? Workspace = null);
 
 /// <summary>
 /// Progress queue body sent from the Worker to the Conversation service over the
@@ -464,7 +466,14 @@ public sealed record MissionConversationSummary(Guid ConversationId, Guid Projec
     ConversationRunStatus Status, long LastSequence, DateTimeOffset UpdatedAtUtc);
 public sealed record ListMissionConversationsRequest(Guid ProjectId);
 public sealed record ListMissionConversationsResponse(MissionConversationSummary[] Conversations);
-public sealed record SubmitMissionTurnRequest(Guid ConversationId, Guid CommandId, string Text);
+[method: System.Text.Json.Serialization.JsonConstructor]
+public sealed record SubmitMissionTurnRequest(
+    Guid ConversationId, Guid CommandId, string? Text,
+    MissionNamedInputs? Inputs, MissionWorkspaceDescription? Workspace)
+{
+    public SubmitMissionTurnRequest(Guid ConversationId, Guid CommandId, string Text)
+        : this(ConversationId, CommandId, Text, null, null) { }
+}
 public sealed record SubmitMissionTurnResponse(Guid ConversationId, Guid TurnId, Guid TurnAttemptId, long AcceptedSequence, ConversationRunStatus Status);
 public sealed record RetryMissionTurnRequest(Guid ConversationId, Guid TurnId, Guid CommandId);
 public sealed record CancelMissionTurnRequest(Guid ConversationId, Guid TurnId, Guid TurnAttemptId, Guid CommandId);

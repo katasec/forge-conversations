@@ -17,7 +17,7 @@ public class ConversationIngressTests(AzuriteFixture fixture)
     private static ConversationContractsJsonContext Json => ConversationContractsJsonContext.Default;
 
     [Fact]
-    public async Task EveryCommand_RoundTripsOverTheBus_WithItsUnchangedResponseDto()
+    public async Task EveryJsonDtoCommand_RoundTripsOverTheBus_WithItsUnchangedResponseDto()
     {
         await using var host = await fixture.StartHostAsync();
         var bus = new InMemoryIngress(host);
@@ -117,7 +117,9 @@ public class ConversationIngressTests(AzuriteFixture fixture)
         Assert.Equal(evaluation.EvaluationResultId, evaluationReply.EvaluationResultId);
         Assert.Equal(ConversationDeterministicIds.EvaluationConversation(evaluation.EvaluationResultId), evaluationReply.ConversationId);
 
-        Assert.Equal(ConversationMessageNames.All.OrderBy(n => n), seen.Distinct().OrderBy(n => n));
+        // Raw AMQP content staging is exercised by MissionInputAdmissionTests, not this JSON DTO path.
+        Assert.Equal(ConversationMessageNames.All.Where(name => name != ConversationMessageNames.StageMissionContentChunk)
+            .OrderBy(n => n), seen.Distinct().OrderBy(n => n));
         // Exactly one correlated reply per command; chunk acknowledgements (202, no body) are separate.
         Assert.Equal(seen.Count, bus.Replies.Sent.Count(r => r.Reply.BodyJson is not null || r.Reply.Error is not null));
     }

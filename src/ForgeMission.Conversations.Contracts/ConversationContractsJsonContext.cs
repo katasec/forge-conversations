@@ -111,7 +111,18 @@ namespace ForgeMission.Conversations.Contracts;
 [JsonSerializable(typeof(MissionContentKind))]
 [JsonSerializable(typeof(MissionContentReference))]
 [JsonSerializable(typeof(MissionNamedInputs))]
+[JsonSerializable(typeof(MissionWorkspaceDescription))]
 [JsonSerializable(typeof(StageMissionContentChunkRequest))]
 [JsonSerializable(typeof(GetMissionContentRequest))]
 [JsonSerializable(typeof(JsonElement))]
-public partial class ConversationContractsJsonContext : JsonSerializerContext;
+public partial class ConversationContractsJsonContext : JsonSerializerContext
+{
+    /// <summary>Named-input admission rejects duplicate properties before a map can discard them.
+    /// Existing conversation DTO paths continue to use <see cref="Default"/>.</summary>
+    public static ConversationContractsJsonContext StrictMissionInputs => StrictInputs.Value;
+
+    private static readonly Lazy<ConversationContractsJsonContext> StrictInputs = new(CreateStrictInputs);
+
+    private static ConversationContractsJsonContext CreateStrictInputs() => new(
+        new JsonSerializerOptions(Default.Options) { AllowDuplicateProperties = false });
+}

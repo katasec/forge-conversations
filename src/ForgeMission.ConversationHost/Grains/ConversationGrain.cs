@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using ForgeMission.ConversationHost.Messaging;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
+using ForgeMission.Core.Runtime;
 using Microsoft.Extensions.Logging;
 using Orleans;
 using Orleans.EventSourcing;
@@ -278,37 +279,183 @@ public sealed class ConversationGrain(
         var ct = CancellationToken.None;
         if (State.Purpose != ConversationPurpose.MissionConversation || State.ProjectId is null)
             return CommandOutcome(ConversationCommandOutcome.Conflict, "This conversation is not a Mission Conversation.");
-        if (input.CommandId == Guid.Empty || (!input.Retry && ConversationBodyJson.Reference(input.TextBodyJson) is null))
-            return CommandOutcome(ConversationCommandOutcome.Invalid, "A turn requires a command id and text.");
-        var launch = DeserializeMissionHands(State.MissionConversationLaunchJson,
-            ConversationContractsJsonContext.Default.DurableMissionLaunch);
-        string? reason = null;
-        if (!DurableMissionPackageAdmission.TryValidate(launch, out reason))
-            return CommandOutcome(ConversationCommandOutcome.Conflict, reason ?? "The pinned launch is invalid.");
-        var turnId = input.Retry ? input.TurnId : ConversationDeterministicIds.MissionTurn(input.CommandId);
-        if (turnId is null || turnId == Guid.Empty)
-            return CommandOutcome(ConversationCommandOutcome.Invalid, "A retry requires its original turn id.");
-        var original = input.Retry ? await FindMissionTurnAsync(turnId.Value, ct) : null;
+        var text = ConversationBodyJson.Reference(input.TextBodyJson);
+        var named = ConversationBodyJson.Reference(input.InputsBodyJson);
+        var workspace = ConversationBodyJson.Reference(input.WorkspaceBodyJson);
+        var (invalid, launch, package, turnId) = DecideMissionTurnIdentity(input, text, named, workspace);
+        if (invalid is not null)
+            return invalid.Value;
+        var original = input.Retry ? await FindMissionTurnAsync(turnId, ct) : null;
         if (input.Retry && original is null)
             return CommandOutcome(ConversationCommandOutcome.NotFound, "The turn was not found.");
-        var existing = await eventStore.FindByEventIdAsync(Address, input.CommandId, ct);
-        if (existing is not null)
-        {
-            var accepted = existing.AcceptedCommandJson is null ? null : JsonSerializer.Deserialize(existing.AcceptedCommandJson, ConversationContractsJsonContext.Default.ConversationCommand);
-            return accepted is not null && accepted.TurnId == turnId
-                ? Done(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
-                    new ConversationCommandAcceptance(Address.ConversationId, accepted.RunId, existing.Event.Sequence + 1, ConversationRunStatus.Queued, accepted.TurnId), null))
-                : CommandOutcome(ConversationCommandOutcome.Conflict, "The command id was already used differently.");
-        }
+        var duplicate = await ResolveMissionTurnReceiptAsync(input, turnId, launch!, original, text, named, workspace, ct);
+        if (duplicate is not null)
+            return duplicate.Value;
         if (State.ActiveRunId is not null)
             return CommandOutcome(ConversationCommandOutcome.RunAlreadyActive, "This Mission Conversation already has an active turn.");
-        // A retry reuses the original goal's stored body; nothing is re-sent.
-        var goal = input.Retry ? original!.Goal : BodyRef(input.TextBodyJson);
+        // A retry keeps the original content identity; it never adopts under the retry command id.
+        var goal = input.Retry ? original!.Goal : text ?? named!;
+        var canonical = input.Retry ? original!.NamedInputs : null;
+        if (!input.Retry)
+        {
+            var admission = await AdmitNamedInputsAsync(input.CommandId, goal, named, package!, ct);
+            if (admission.Outcome != ConversationCommandOutcome.Accepted)
+                return CommandOutcome(admission.Outcome, admission.Reason);
+            canonical = admission.Reference;
+        }
         var command = new ConversationCommand(input.CommandId, Address.ConversationId,
             ConversationDeterministicIds.MissionTurnAttempt(input.CommandId), ConversationCommandKind.StartMission,
-            "Durable", goal, [], null, Launch: launch, TurnId: turnId);
-        var memory = await ComposeMissionInputAsync(command, turnId.Value, ct);
+            "Durable", goal, [], null, Launch: launch, TurnId: turnId, NamedInputs: canonical,
+            Workspace: input.Retry ? original!.Workspace : workspace);
+        var memory = await ComposeMissionInputAsync(command, turnId, ct);
         return PlanRunStart(command with { MissionInput = memory?.Reference }, memory?.Text, []);
+    }
+
+    private (Decision<ConversationCommandOutcomeResult>? Rejection, DurableMissionLaunch? Launch,
+        ValidatedDurableMissionPackage? Package, Guid TurnId) DecideMissionTurnIdentity(
+        MissionConversationTurnInput input, ConversationBodyReference? text,
+        ConversationBodyReference? named, ConversationBodyReference? workspace)
+    {
+        if (input.CommandId == Guid.Empty || workspace is not null ||
+            (!input.Retry && (text is null) == (named is null)))
+            return (CommandOutcome(ConversationCommandOutcome.Invalid,
+                "A turn requires exactly one text or named-input body and no workspace."), null, null, Guid.Empty);
+        var launch = DeserializeMissionHands(State.MissionConversationLaunchJson,
+            ConversationContractsJsonContext.Default.DurableMissionLaunch);
+        if (!DurableMissionPackageAdmission.TryValidate(launch, out var package, out var reason))
+            return (CommandOutcome(ConversationCommandOutcome.Conflict,
+                reason ?? "The pinned launch is invalid."), null, null, Guid.Empty);
+        var turnId = input.Retry ? input.TurnId : ConversationDeterministicIds.MissionTurn(input.CommandId);
+        if (turnId is null || turnId == Guid.Empty)
+            return (CommandOutcome(ConversationCommandOutcome.Invalid,
+                "A retry requires its original turn id."), null, null, Guid.Empty);
+        return (null, launch, package, turnId.Value);
+    }
+
+    private async Task<Decision<ConversationCommandOutcomeResult>?> ResolveMissionTurnReceiptAsync(
+        MissionConversationTurnInput input, Guid turnId, DurableMissionLaunch launch, ConversationCommand? original,
+        ConversationBodyReference? text, ConversationBodyReference? named, ConversationBodyReference? workspace, CancellationToken ct)
+    {
+        var existing = await eventStore.FindByEventIdAsync(Address, input.CommandId, ct);
+        if (existing is null)
+            return null;
+        var accepted = existing.AcceptedCommandJson is null ? null : JsonSerializer.Deserialize(
+            existing.AcceptedCommandJson, ConversationContractsJsonContext.Default.ConversationCommand);
+        return accepted is not null && SameMissionTurn(accepted, input, turnId, launch, original, text, named, workspace)
+            ? Done(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
+                new ConversationCommandAcceptance(Address.ConversationId, accepted.RunId, existing.Event.Sequence + 1,
+                    ConversationRunStatus.Queued, accepted.TurnId), null))
+            : CommandOutcome(ConversationCommandOutcome.Conflict, "The command id was already used differently.");
+    }
+
+    private async Task<(ConversationBodyReference? Reference, ConversationCommandOutcome Outcome, string? Reason)> AdmitNamedInputsAsync(
+        Guid commandId, ConversationBodyReference goal, ConversationBodyReference? submitted,
+        ValidatedDurableMissionPackage package, CancellationToken ct)
+    {
+        var inputs = await ReadNamedInputsAsync(goal, submitted is null, package.Input.RootInputName, ct);
+        var reason = ValidateNamedInputs(inputs, package);
+        if (reason is not null)
+            return (null, ConversationCommandOutcome.Invalid, reason);
+        reason = await AdoptInputArtifactsAsync(commandId, inputs!, ct);
+        if (reason is not null)
+            return (null, ConversationCommandOutcome.Invalid, reason);
+        var committed = await CommitNamedInputsAsync(commandId, inputs!, submitted, ct);
+        return committed.Outcome == BodyCommitOutcome.Conflict
+            ? (null, ConversationCommandOutcome.Conflict, "Different named inputs are already recorded for this command.")
+            : (committed.Reference, ConversationCommandOutcome.Accepted, null);
+    }
+
+    private bool SameMissionTurn(ConversationCommand accepted, MissionConversationTurnInput input, Guid turnId,
+        DurableMissionLaunch launch, ConversationCommand? original, ConversationBodyReference? text,
+        ConversationBodyReference? named, ConversationBodyReference? workspace)
+    {
+        var sameInput = input.Retry
+            ? ConversationBodies.Same(accepted.Goal, original!.Goal) &&
+                ConversationBodies.Same(accepted.NamedInputs, original.NamedInputs)
+            : text is not null ? ConversationBodies.Same(accepted.Goal, text)
+                : ConversationBodies.Same(accepted.NamedInputs, named);
+        return sameInput && accepted.CommandId == input.CommandId && accepted.ConversationId == Address.ConversationId &&
+            accepted.TurnId == turnId && accepted.RunId == ConversationDeterministicIds.MissionTurnAttempt(input.CommandId) &&
+            accepted.Launch is not null && DurableMissionLaunchComparison.SameLaunch(accepted.Launch, launch) &&
+            ConversationBodies.Same(accepted.Workspace, input.Retry ? original!.Workspace : workspace);
+    }
+
+    private async Task<MissionNamedInputs?> ReadNamedInputsAsync(ConversationBodyReference source, bool isText,
+        string rootInputName, CancellationToken ct)
+    {
+        if (!ConversationBodies.IsValid(source))
+            return null;
+        var content = await bodies.ReadAsync(Address, source, ct);
+        if (isText)
+            return new(new(StringComparer.Ordinal) { [rootInputName] = content }, new(StringComparer.Ordinal));
+        try
+        {
+            return JsonSerializer.Deserialize(content, ConversationContractsJsonContext.StrictMissionInputs.MissionNamedInputs);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string? ValidateNamedInputs(MissionNamedInputs? inputs, ValidatedDurableMissionPackage package)
+    {
+        if (inputs?.Strings is null || inputs.Artifacts is null || inputs.Strings.Values.Any(value => value is null))
+            return "Named inputs require string and artifact maps with non-null values.";
+        var names = inputs.Strings.Keys.Concat(inputs.Artifacts.Keys).ToArray();
+        if (names.Length > MissionContentLimits.MaxInputCount)
+            return "Named input count exceeds 32.";
+        if (!DurableMissionPackageValidator.TryValidateInputNames(package, names, out var reason))
+            return reason;
+        long bytes = 0;
+        foreach (var reference in inputs.Artifacts.Values)
+        {
+            if (reference is null || reference.Kind != MissionContentKind.Input ||
+                reference.ByteLength < 0 || reference.ByteLength > MissionContentLimits.MaxContentBytes)
+                return "An input artifact descriptor is invalid.";
+            bytes += reference.ByteLength;
+        }
+        if (bytes > MissionContentLimits.MaxInputBytes ||
+            JsonSerializer.SerializeToUtf8Bytes(inputs with { Strings = [] },
+                ConversationContractsJsonContext.StrictMissionInputs.MissionNamedInputs).Length > MissionContentLimits.MaxDescriptorBytes)
+            return "Input artifacts exceed their fixed aggregate or descriptor limit.";
+        return JsonSerializer.SerializeToUtf8Bytes(inputs,
+                ConversationContractsJsonContext.StrictMissionInputs.MissionNamedInputs).Length > ConversationBodyLimits.MaxBodyBytes
+            ? "Named input JSON exceeds 4 MiB." : null;
+    }
+
+    private async Task<string?> AdoptInputArtifactsAsync(Guid commandId, MissionNamedInputs inputs, CancellationToken ct)
+    {
+        foreach (var (name, reference) in inputs.Artifacts)
+        {
+            try
+            {
+                if (await bodies.CommitContentAsync(Address, commandId, "input/" + name, reference, ct) != BodyCommitOutcome.Committed)
+                    return "An input artifact is incomplete or conflicts with its staged content.";
+            }
+            catch (ArgumentException)
+            {
+                return "An input artifact identity or descriptor is invalid.";
+            }
+        }
+        return null;
+    }
+
+    private async Task<(ConversationBodyReference Reference, BodyCommitOutcome Outcome)> CommitNamedInputsAsync(
+        Guid commandId, MissionNamedInputs inputs, ConversationBodyReference? submitted, CancellationToken ct)
+    {
+        var body = ConversationBodies.Create(commandId, ConversationBodyFields.MissionInputs,
+            JsonSerializer.Serialize(inputs, ConversationContractsJsonContext.StrictMissionInputs.MissionNamedInputs));
+        if (submitted is null)
+        {
+            foreach (var chunk in ConversationBodies.Chunks(body))
+                await bodies.StageAsync(Address, body.Reference.BodyId, chunk.Index, chunk.Bytes, ct);
+        }
+        var reference = submitted ?? body.Reference;
+        var committed = await bodies.CommitAsync(Address, reference, ct);
+        if (committed.Outcome == BodyCommitOutcome.Incomplete)
+            throw new ConversationBodyUnavailableException("The canonical named-input body is incomplete.");
+        return (reference, committed.Outcome);
     }
 
     public Task<ConversationCommandOutcomeResult> AcceptEvaluationCreateAsync(EvaluationCreateInput input)

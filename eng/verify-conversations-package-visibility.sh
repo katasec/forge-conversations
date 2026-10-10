@@ -24,20 +24,21 @@ for attempt in {1..60}; do
     echo "Verified ${package} ${version}: private, repository=${GITHUB_REPOSITORY}, exactly one version."
     exit 0
   fi
-  if (( attempt == 60 )); then
-    echo "${package} ${version} did not become private, repository-associated, and version-visible." >&2
-    if gh api "${package_endpoint}" > "${RUNNER_TEMP}/${package}.json" 2>> "$api_error"; then
-      jq -r --arg expected_repository "${GITHUB_REPOSITORY}" '"visibility=\(.visibility // "missing") repository=\(.repository.full_name // "missing") expected_repository=\($expected_repository)"' "${RUNNER_TEMP}/${package}.json" >&2
-    else
-      echo "Package visibility and repository association could not be fetched." >&2
-    fi
-    if gh api --paginate --slurp "${versions_endpoint}" > "${RUNNER_TEMP}/${package}-versions.json" 2>> "$api_error"; then
-      jq -r --arg version "$version" '[.[].[] | select(.name == $version)] | "version_\($version)_count=\(length)"' "${RUNNER_TEMP}/${package}-versions.json" >&2
-    else
-      echo "Package version count could not be fetched." >&2
-    fi
-    cat "$api_error" >&2 || true
-    exit 1
+  if (( attempt < 60 )); then
+    sleep 5
   fi
-  sleep 5
 done
+
+echo "${package} ${version} did not become private, repository-associated, and version-visible." >&2
+if gh api "${package_endpoint}" > "${RUNNER_TEMP}/${package}.json" 2>> "$api_error"; then
+  jq -r --arg expected_repository "${GITHUB_REPOSITORY}" '"visibility=\(.visibility // "missing") repository=\(.repository.full_name // "missing") expected_repository=\($expected_repository)"' "${RUNNER_TEMP}/${package}.json" >&2
+else
+  echo "Package visibility and repository association could not be fetched." >&2
+fi
+if gh api --paginate --slurp "${versions_endpoint}" > "${RUNNER_TEMP}/${package}-versions.json" 2>> "$api_error"; then
+  jq -r --arg version "$version" '[.[].[] | select(.name == $version)] | "version_\($version)_count=\(length)"' "${RUNNER_TEMP}/${package}-versions.json" >&2
+else
+  echo "Package version count could not be fetched." >&2
+fi
+cat "$api_error" >&2 || true
+exit 1

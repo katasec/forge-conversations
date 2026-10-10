@@ -19,6 +19,14 @@ Durable conversation facts need stable identities and shapes without coupling ev
 ## Owns
 
 - Versioned conversation commands, event/snapshot/projection records, JSON source generation, and deterministic IDs.
+- Additive binary mission-content values (0.9.0): `MissionContentReference`, `MissionNamedInputs`,
+  `StageMissionContentChunkRequest`, `GetMissionContentRequest`, and `MissionContentKind`.
+  `MissionContentLimits` fixes 100 MiB per content/combined binary inputs, 32 inputs and a 32 KiB
+  descriptor envelope. Chunk size remains `ConversationBodyLimits.ChunkBytes` (192 KiB), and later
+  producers reuse `ConversationDeterministicIds.Body` for identity. Generated JSON uses camelCase,
+  `input`/`output` kind names and base64 chunk bytes. These are inert descriptors: they grant no
+  read authority and do not prove integrity. Host admission later owns ownership, hashes, bounds,
+  name validation and adoption; no content command/query is registered or route implemented here.
 - Additive generic mission-hands launch, attachment, request, and typed-result records. They contain no Project root, credential, Bob handle, or forge-runner transcript.
 - The additive immutable durable-package and generic Mission Hands vocabulary; package content has no provider or credential fields.
 - The Phase 52.1 command-bus vocabulary: `ConversationMessageNames` (the 17 commands), `ConversationBusProperties`, `ConversationMemberHeader`, `ConversationReply`, and `ConversationCommand.MemberId` (the owner forge-runner settles to).
@@ -44,6 +52,7 @@ For transport, storage, execution, or caller-policy behavior, compose with the H
 - [Conversation contracts and route messages](ConversationContracts.cs)
 - [Edge message names: 17 bus commands, 9 direct queries, bus properties, member header, reply](ConversationMessages.cs)
 - [JSON context](ConversationContractsJsonContext.cs) and [deterministic IDs](ConversationDeterministicIds.cs)
+- [Binary mission content vocabulary and fixed limits](MissionContentContracts.cs)
 - Boundary coverage: [serialization](../../tests/ForgeMission.ConversationHost.Tests/ConversationContractsRoundTripTests.cs) and [contract isolation](../../tests/ForgeMission.ConversationHost.Tests/ConversationContractsBoundaryTests.cs)
 
 ## Communicates with

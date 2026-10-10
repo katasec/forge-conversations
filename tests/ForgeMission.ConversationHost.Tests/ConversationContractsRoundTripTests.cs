@@ -1,5 +1,7 @@
 using System.Text.Json;
 using ForgeMission.Conversations.Contracts;
+using ForgeMission.ConversationHost.Grains;
+using ForgeMission.Core.Runtime;
 
 namespace ForgeMission.ConversationHost.Tests;
 
@@ -11,6 +13,71 @@ namespace ForgeMission.ConversationHost.Tests;
 /// have reference-based default equality even when their content is identical.</summary>
 public class ConversationContractsRoundTripTests
 {
+    [Fact]
+    public void Package_assets_round_trip_through_generated_JSON_and_preserve_legacy_ABI()
+    {
+        var package = TestLaunches.Launch(MissionHandsProfile.NoHands).Package!;
+        Assert.NotNull(typeof(DurableMissionPackage).GetConstructor([
+            typeof(int), typeof(string), typeof(string), typeof(string), typeof(string), typeof(DurableResolvedExpert[])]));
+        var oldJson = JsonSerializer.Serialize(package, ConversationContractsJsonContext.Default.DurableMissionPackage);
+        Assert.DoesNotContain("assets", oldJson);
+        Assert.True(DurableMissionLaunchComparison.SamePackage(package,
+            JsonSerializer.Deserialize(oldJson, ConversationContractsJsonContext.Default.DurableMissionPackage)));
+        Assert.True(DurableMissionLaunchComparison.SamePackage(package, package with { Assets = [] }));
+        var asset = new DurableMissionAsset("experts/Researcher/data.bin", "application/octet-stream", [0, 255, 128],
+            "sha256:" + ConversationBodies.Sha256Hex([0, 255, 128]), true);
+        var withAsset = package with { Assets = [asset] };
+        var json = JsonSerializer.Serialize(withAsset, ConversationContractsJsonContext.Default.DurableMissionPackage);
+        var restored = JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.DurableMissionPackage)!;
+        Assert.Equal(asset.Bytes, Assert.Single(restored.Assets!).Bytes);
+        Assert.True(restored.Assets![0].Executable);
+        Assert.Contains("\"bytes\":\"AP+A\"", json);
+        Assert.True(DurableMissionLaunchComparison.SamePackage(withAsset, restored));
+        Assert.False(DurableMissionLaunchComparison.SamePackage(withAsset, restored with { Assets = [asset with { Executable = false }] }));
+        Assert.False(DurableMissionLaunchComparison.SamePackage(withAsset, restored with { Assets = [asset with { Bytes = [1] }] }));
+    }
+
+    [Theory]
+    [InlineData("valid", true)]
+    [InlineData("traversal", false)]
+    [InlineData("inputCollision", false)]
+    [InlineData("markdownCollision", false)]
+    [InlineData("hash", false)]
+    public void Host_admission_validates_transported_assets_with_Core(string fault, bool accepted)
+    {
+        var launch = TestLaunches.Launch(MissionHandsProfile.NoHands);
+        var package = launch.Package!;
+        var path = fault switch
+        {
+            "traversal" => "experts/Researcher/../data.bin",
+            "inputCollision" => "inputs/data.bin",
+            "markdownCollision" => "experts/Researcher/expert.md",
+            _ => "experts/Researcher/data.bin",
+        };
+        var asset = new DurableMissionAsset(path, "application/octet-stream", [0, 255, 128],
+            "sha256:" + ConversationBodies.Sha256Hex(fault == "hash" ? [1] : [0, 255, 128]), true);
+        var input = new DurableMissionPackageInput(package.FormatVersion, "", package.MissionSource,
+            package.RootMissionName, package.RootInputName, package.ResolvedExperts.Select(expert =>
+                new DurableResolvedExpertInput(expert.Name, expert.LockSource, expert.LockPath, expert.LockHash, expert.ExpertMarkdown)).ToArray(),
+            [new(asset.Path, asset.ContentType, asset.Bytes, asset.Sha256, asset.Executable)]);
+        package = package with { Assets = [asset], PackageHash = DurableMissionPackageValidator.ComputeHash(input) };
+        Assert.Equal(accepted, DurableMissionPackageAdmission.TryValidate(launch with { Package = package }, out var validated, out var reason));
+        if (accepted) Assert.Equal(asset.Bytes, Assert.Single(validated!.Input.Assets!).Bytes);
+        else Assert.False(string.IsNullOrWhiteSpace(reason));
+    }
+
+    [Fact]
+    public void Host_admission_rejects_a_null_asset_from_generated_JSON()
+    {
+        var launch = TestLaunches.Launch(MissionHandsProfile.NoHands);
+        var json = JsonSerializer.Serialize(launch.Package! with { Assets = [null!] },
+            ConversationContractsJsonContext.Default.DurableMissionPackage);
+        Assert.Contains("\"assets\":[null]", json);
+        var package = JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.DurableMissionPackage);
+        Assert.False(DurableMissionPackageAdmission.TryValidate(launch with { Package = package }, out var reason));
+        Assert.False(string.IsNullOrWhiteSpace(reason));
+    }
+
     private static void AssertRoundTrips<T>(T value)
     {
         var json1 = JsonSerializer.Serialize(value, typeof(T), ConversationContractsJsonContext.Default);

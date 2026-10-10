@@ -25,13 +25,28 @@ public sealed record DurableMissionLaunch(
 /// executable declaration and resolved expert content only: provider selection, credentials,
 /// filesystem roots and capability handles are not representable here.
 /// </summary>
+[method: JsonConstructor]
 public sealed record DurableMissionPackage(
     int FormatVersion,
     string PackageHash,
     string MissionSource,
     string RootMissionName,
     string RootInputName,
-    DurableResolvedExpert[] ResolvedExperts);
+    DurableResolvedExpert[] ResolvedExperts,
+    DurableMissionAsset[]? Assets = null)
+{
+    public DurableMissionPackage(int FormatVersion, string PackageHash, string MissionSource,
+        string RootMissionName, string RootInputName, DurableResolvedExpert[] ResolvedExperts)
+        : this(FormatVersion, PackageHash, MissionSource, RootMissionName, RootInputName, ResolvedExperts, null) { }
+
+    public void Deconstruct(out int formatVersion, out string packageHash, out string missionSource,
+        out string rootMissionName, out string rootInputName, out DurableResolvedExpert[] resolvedExperts)
+        => (formatVersion, packageHash, missionSource, rootMissionName, rootInputName, resolvedExperts) =
+            (FormatVersion, PackageHash, MissionSource, RootMissionName, RootInputName, ResolvedExperts);
+}
+
+/// <summary>One declared package file; its path, bytes, hash and executable bit are validated by Core.</summary>
+public sealed record DurableMissionAsset(string Path, string ContentType, byte[] Bytes, string Sha256, bool Executable = false);
 
 /// <summary>One already-resolved expert, retained as bounded immutable content rather than a
 /// Worker image path or a registry reference.</summary>
@@ -87,8 +102,17 @@ public static class DurableMissionLaunchComparison
                 string.Equals(pair.First.LockSource, pair.Second.LockSource, StringComparison.Ordinal) &&
                 string.Equals(pair.First.LockPath, pair.Second.LockPath, StringComparison.Ordinal) &&
                 string.Equals(pair.First.LockHash, pair.Second.LockHash, StringComparison.Ordinal) &&
-                string.Equals(pair.First.ExpertMarkdown, pair.Second.ExpertMarkdown, StringComparison.Ordinal));
+                string.Equals(pair.First.ExpertMarkdown, pair.Second.ExpertMarkdown, StringComparison.Ordinal)) &&
+            SameAssets(left.Assets ?? [], right.Assets ?? []);
     }
+
+    private static bool SameAssets(DurableMissionAsset[] left, DurableMissionAsset[] right)
+        => left.Length == right.Length && left.OrderBy(asset => asset.Path, StringComparer.Ordinal)
+                .Zip(right.OrderBy(asset => asset.Path, StringComparer.Ordinal)).All(pair =>
+                    string.Equals(pair.First.Path, pair.Second.Path, StringComparison.Ordinal) &&
+                    string.Equals(pair.First.ContentType, pair.Second.ContentType, StringComparison.Ordinal) &&
+                    string.Equals(pair.First.Sha256, pair.Second.Sha256, StringComparison.Ordinal) &&
+                    pair.First.Executable == pair.Second.Executable && pair.First.Bytes.AsSpan().SequenceEqual(pair.Second.Bytes));
 }
 
 public enum MissionHandsStatus

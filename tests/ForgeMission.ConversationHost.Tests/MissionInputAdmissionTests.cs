@@ -28,8 +28,26 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
         {
             conversation = await CreateAsync(host);
             await StageAllAsync(host, conversation, commandId, "task", reference, bytes);
+            using var client = TestMembers.Client(host);
+            var route = $"/conversations/{conversation:D}/contents/{reference.ContentId:D}";
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, (await client.GetAsync(route)).StatusCode);
+            Assert.Equal(BodyCommitOutcome.Committed, await host.Bodies.CommitContentAsync(TestMembers.Address(conversation),
+                commandId, "input/task", reference, default));
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, (await client.GetAsync(route)).StatusCode);
             var request = Turn(conversation, commandId, new([], new() { ["task"] = reference }));
             accepted = Accepted(await SubmitAsync(host, request));
+            using var response = await client.GetAsync(route);
+            Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(bytes, await response.Content.ReadAsByteArrayAsync());
+            Assert.Equal(reference.ByteLength, response.Content.Headers.ContentLength);
+            Assert.Equal(reference.ContentType, response.Content.Headers.ContentType!.ToString());
+            Assert.Equal($"\"sha256:{reference.Sha256}\"", response.Headers.ETag!.Tag);
+            Assert.Equal(reference.ContentId.ToString("D"), Assert.Single(response.Headers.GetValues("X-Forge-Content-Id")));
+            Assert.Equal(reference.Sha256, Assert.Single(response.Headers.GetValues("X-Forge-Content-Sha256")));
+            using var foreign = TestMembers.Client(host, TestMembers.Other);
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, (await foreign.GetAsync(route)).StatusCode);
+            using var anonymous = new HttpClient { BaseAddress = host.BaseAddress };
+            Assert.Equal(System.Net.HttpStatusCode.BadRequest, (await anonymous.GetAsync(route)).StatusCode);
             Assert.Equal(accepted, Accepted(await SubmitAsync(host, request)));
             var sent = Assert.Single(host.Dispatcher.Sent).Command;
             Assert.True(ConversationBodies.Same(sent.Goal, sent.NamedInputs));
@@ -41,11 +59,25 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
             var stored = JsonSerializer.Deserialize(receipt!.AcceptedCommandJson!, Json.ConversationCommand)!;
             Assert.Equal(sent.NamedInputs, stored.NamedInputs);
             Assert.Equal(bytes, await fixture.BodyStore().ReadContentAsync(TestMembers.Address(conversation), reference, default));
+            var completed = new ConversationProgress(Guid.NewGuid(), conversation, accepted.TurnAttemptId,
+                ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, null, null, null, null, null,
+                ConversationRunStatus.Completed, DateTimeOffset.UtcNow);
+            await host.GetConversationGrain(TestMembers.Address(conversation)).RecordProgressAsync(
+                new(JsonSerializer.Serialize(completed, Json.ConversationProgress)));
+            Assert.Equal(bytes, await client.GetByteArrayAsync(route));
         }
         await using var fresh = await fixture.StartHostAsync();
         Assert.Equal(accepted, Accepted(await SubmitAsync(fresh,
             Turn(conversation, commandId, new([], new() { ["task"] = reference })))));
         Assert.Empty(fresh.Dispatcher.Sent);
+        using var freshClient = TestMembers.Client(fresh);
+        Assert.Equal(bytes, await freshClient.GetByteArrayAsync($"/conversations/{conversation:D}/contents/{reference.ContentId:D}"));
+        var blob = new Azure.Storage.Blobs.BlobServiceClient(fixture.ConnectionString)
+            .GetBlobContainerClient("forgeconversationartifacts")
+            .GetBlobClient($"{TestMembers.Tenant}/{conversation:N}/contents/{reference.ContentId:N}/payload");
+        await blob.DeleteAsync();
+        Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable,
+            (await freshClient.GetAsync($"/conversations/{conversation:D}/contents/{reference.ContentId:D}")).StatusCode);
     }
 
     [Fact]

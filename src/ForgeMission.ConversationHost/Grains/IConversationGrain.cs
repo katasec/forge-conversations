@@ -57,6 +57,9 @@ public interface IConversationGrain : Orleans.IGrainWithStringKey
     Task<MissionHandsGrainResult> AcceptMissionHandsResultAsync(MissionHandsJsonInput input);
     // Phase 54 E1: a pure read of confirmed State or the store; overlaps only other ReadOnly calls.
     [ReadOnly]
+    Task<string?> ReadContentReferenceAsync(Guid contentId);
+
+    [ReadOnly]
     Task<MissionHandsGrainResult> GetMissionHandsWorkAsync(MissionHandsJsonInput input);
     Task<MissionHandsGrainResult> ClaimMissionHandsWorkAsync(MissionHandsJsonInput input);
     Task<MissionHandsGrainResult> BeginMissionHandsConfirmationAsync(MissionHandsJsonInput input);

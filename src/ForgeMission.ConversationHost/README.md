@@ -112,3 +112,5 @@ flowchart LR
 - [Durable conversations](https://github.com/katasec/mission-control-language/blob/main/docs/design/durable-conversations.md)
 - [Security architecture](https://github.com/katasec/mission-control-language/blob/main/docs/design/security-architecture.md)
 - [Phase 43.23 completed ownership evidence](https://github.com/katasec/mission-control-language/blob/main/docs/phases/phase-43.23-domain-ownership_completed.md)
+
+- Generic exec output chunks reuse the existing progress queue and binary content store. The Host checks the active producing run and deterministic output slot, verifies all bytes before accepting the Artifact fact, and exposes accepted descriptors through the existing canonical content-read route. Missing/corrupt content and cumulative 32-file/100 MiB limits fail the run; storage outages retain broker retry.

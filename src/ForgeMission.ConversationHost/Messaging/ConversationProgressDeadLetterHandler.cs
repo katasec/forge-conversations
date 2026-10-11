@@ -43,7 +43,7 @@ public sealed class ConversationProgressDeadLetterHandler(IGrainFactory grainFac
             return new ConversationProgressDeadLetterResult(false, unaddressable.Category, null, null, null, null);
 
         // A dead-lettered chunk records nothing: its fact then finds the body incomplete and fails the run.
-        if (classification is AddressableChunk)
+        if (classification is AddressableChunk or AddressableContentChunk)
             return new ConversationProgressDeadLetterResult(true, null, null, null, null, null);
 
         var addressable = (AddressableProgress)classification;

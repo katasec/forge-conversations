@@ -14,6 +14,23 @@ namespace ForgeMission.ConversationHost.Tests;
 public class ConversationContractsRoundTripTests
 {
     [Fact]
+    public void Output_artifact_round_trips_and_retains_three_argument_ABI()
+    {
+        Assert.NotNull(typeof(ConversationArtifactReference).GetConstructor([typeof(string), typeof(string), typeof(string)]));
+        var legacy = new ConversationArtifactReference("old", "text/plain", "old.txt");
+        var oldJson = JsonSerializer.Serialize(legacy, ConversationContractsJsonContext.Default.ConversationArtifactReference);
+        Assert.DoesNotContain("relativePath", oldJson);
+        Assert.DoesNotContain("\"content\"", oldJson);
+        var content = new MissionContentReference(Guid.NewGuid(), 100, new string('a', 64), "application/octet-stream", MissionContentKind.Output);
+        var artifact = legacy with { ArtifactId = content.ContentId.ToString("N"), ContentType = content.ContentType,
+            Content = content, RelativePath = "outputs/" + new string('b', 64) + "/1/result.bin" };
+        var json = JsonSerializer.Serialize(artifact, ConversationContractsJsonContext.Default.ConversationArtifactReference);
+        Assert.Equal(artifact, JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.ConversationArtifactReference));
+        var (id, type, name) = legacy;
+        Assert.Equal(("old", "text/plain", "old.txt"), (id, type, name));
+    }
+
+    [Fact]
     public void Package_assets_round_trip_through_generated_JSON_and_preserve_legacy_ABI()
     {
         var package = TestLaunches.Launch(MissionHandsProfile.NoHands).Package!;

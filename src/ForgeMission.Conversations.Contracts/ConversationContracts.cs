@@ -128,10 +128,20 @@ public sealed record ConversationToolResult(
 
 /// <summary>Payload for <see cref="ConversationEventKind.Artifact"/> — a reference to Blob-stored
 /// content, never the raw bytes.</summary>
+[method: System.Text.Json.Serialization.JsonConstructor]
 public sealed record ConversationArtifactReference(
     string ArtifactId,
     string ContentType,
-    string? FileName);
+    string? FileName,
+    MissionContentReference? Content = null,
+    string? RelativePath = null)
+{
+    public ConversationArtifactReference(string ArtifactId, string ContentType, string? FileName)
+        : this(ArtifactId, ContentType, FileName, null, null) { }
+
+    public void Deconstruct(out string artifactId, out string contentType, out string? fileName)
+    { artifactId = ArtifactId; contentType = ContentType; fileName = FileName; }
+}
 
 /// <summary>A capability the submitting client makes available to the run.</summary>
 public sealed record ConversationCapabilityDeclaration(

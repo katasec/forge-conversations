@@ -21,6 +21,12 @@ public class MissionProducedFilesContractsTests
         json = JsonSerializer.Serialize(command with { ProducedFiles = null }, ConversationContractsJsonContext.Default.ConversationCommand);
         Assert.DoesNotContain("producedFiles", json);
         Assert.Null(JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.ConversationCommand)!.ProducedFiles);
+        var pause = new ConversationProgress(Guid.NewGuid(), Guid.NewGuid(), RunId, ConversationEventKind.MissionHandsRequested,
+            ConversationParticipant.Forge, 1, null, null, null, null, null, null, null, DateTimeOffset.UtcNow, ProducedFiles: body.Reference);
+        json = JsonSerializer.Serialize(pause, ConversationContractsJsonContext.Default.ConversationProgress);
+        Assert.Equal(body.Reference, JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.ConversationProgress)!.ProducedFiles);
+        json = JsonSerializer.Serialize(pause with { ProducedFiles = null }, ConversationContractsJsonContext.Default.ConversationProgress);
+        Assert.Null(JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.ConversationProgress)!.ProducedFiles);
         Assert.Null(typeof(ConversationEvent).GetProperty("ProducedFiles"));
         Assert.Null(typeof(ConversationSnapshot).GetProperty("ProducedFiles"));
         Assert.Null(typeof(MissionHandsWorkItem).GetProperty("ProducedFiles"));
@@ -70,6 +76,14 @@ public class MissionProducedFilesContractsTests
         Assert.Throws<ArgumentException>(() => MissionProducedFiles.Parse(RunId, "[]".PadRight(MissionProducedFiles.MaxManifestBytes + 1)));
         Assert.Throws<ArgumentException>(() => MissionProducedFiles.Parse(RunId, "null"));
         Assert.Throws<JsonException>(() => MissionProducedFiles.Parse(RunId, "{"));
+    }
+
+    [Fact]
+    public void Utf8_step_and_filename_bounds_include_the_exact_limit()
+    {
+        Assert.Single(MissionProducedFiles.Parse(RunId, Json([File(new string('é', 64), new string('é', 128))])));
+        Assert.Throws<ArgumentException>(() => MissionProducedFiles.Parse(RunId, Json([File("a.bin", new string('é', 129))])));
+        Assert.Null(MissionProducedFiles.OutputPathSlot(new string('a', MissionProducedFiles.MaxPathBytes + 1)));
     }
 
     [Theory]

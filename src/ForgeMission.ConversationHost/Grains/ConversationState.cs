@@ -74,6 +74,9 @@ public sealed class ConversationState
 
     [Id(37)] public string? EvaluationTerminalReasonBodyJson { get; set; }
 
+    /// <summary>Server-only produced-file manifest, retained with the outstanding continuation.</summary>
+    [Id(38)] public string? MissionHandsProducedFilesBodyJson { get; set; }
+
     /// <summary>Folds one transition: its events in order, then its facts.</summary>
     public void Apply(ConversationTransition transition)
     {
@@ -180,6 +183,7 @@ public sealed class ConversationState
             case HandsRequested requested:
                 MissionHandsRequestJson = requested.RequestWireJson;
                 MissionHandsContinuationBodyJson = requested.ContinuationBodyJson;
+                MissionHandsProducedFilesBodyJson = requested.ProducedFilesBodyJson;
                 MissionHandsCancelled = false;
                 MissionHandsInterrupted = false;
                 MissionHandsTerminalReason = null;
@@ -238,6 +242,7 @@ public sealed class ConversationState
     {
         MissionHandsRequestJson = null;
         MissionHandsContinuationBodyJson = null;
+        MissionHandsProducedFilesBodyJson = null;
         MissionHandsAwaitingToolConfirmation = false;
         MissionHandsInFlight = false;
     }

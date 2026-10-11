@@ -98,7 +98,8 @@ public sealed record HandsDetached([property: Id(0)] string? PromotedAttachmentJ
 [GenerateSerializer]
 public sealed record HandsRequested(
     [property: Id(0)] string RequestWireJson,
-    [property: Id(1)] string ContinuationBodyJson) : ConversationFact;
+    [property: Id(1)] string ContinuationBodyJson,
+    [property: Id(2)] string? ProducedFilesBodyJson = null) : ConversationFact;
 
 [GenerateSerializer]
 public sealed record HandsClaimed : ConversationFact;

@@ -647,15 +647,8 @@ public sealed class ConversationGrain(
             request.TurnAttemptId == Guid.Empty || string.IsNullOrWhiteSpace(request.ToolName) ||
             ConversationBodyJson.Reference(input.ContinuationBodyJson) is not { Utf8Bytes: > 0 } || State.MissionHandsLaunchJson is null)
             return Done(MissionHandsReject("Invalid mission hands request."));
-        var outstanding = DeserializeMissionHands(State.MissionHandsRequestJson,
-            ConversationContractsJsonContext.Default.MissionToolRequestWire);
-        if (outstanding is not null)
-            return Done(outstanding.ToolRequestId == request.ToolRequestId
-                ? MissionHandsAccept(State.MissionHandsAttachmentJson is null ? MissionHandsStatus.AwaitingHands : MissionHandsStatus.Attached,
-                    State.LastSequence)
-                : MissionHandsReject("A mission attempt already has an outstanding hands request."));
-        if (State.MissionHandsCompletedToolRequestId == request.ToolRequestId)
-            return Done(MissionHandsReject("The mission hands request is late."));
+        if (ReplayMissionHandsRequest(input, request) is { } replay)
+            return Done(replay);
 
         var now = DateTimeOffset.UtcNow;
         var requested = new ConversationEvent(request.ToolRequestId, 1, Address.ConversationId, State.ActiveRunId,
@@ -663,7 +656,7 @@ public sealed class ConversationGrain(
             null, null, null, null, null, null, null, null, now, MissionHandsRequest: ClientRequest(request));
         var requestedBodies = new ConversationEventBodies(HandsArguments: request.Arguments);
         var fact = new HandsRequested(JsonSerializer.Serialize(request, ConversationContractsJsonContext.Default.MissionToolRequestWire),
-            input.ContinuationBodyJson!);
+            input.ContinuationBodyJson!, input.ProducedFilesBodyJson);
         if (State.MissionHandsAttachmentJson is not null)
             return new(MissionHandsAccept(MissionHandsStatus.Attached, requested.Sequence),
                 new ConversationTransition([ToTransitionEvent(requested, requestedBodies)], [fact], now));
@@ -674,6 +667,23 @@ public sealed class ConversationGrain(
             "Awaiting a live Application/Bob attachment.", null, null, null, null, null, now);
         return new(MissionHandsAccept(MissionHandsStatus.AwaitingHands, awaiting.Sequence),
             new ConversationTransition([ToTransitionEvent(requested, requestedBodies), ToTransitionEvent(awaiting)], [fact], now));
+    }
+
+    private MissionHandsGrainResult? ReplayMissionHandsRequest(MissionHandsRequestInput input, MissionToolRequestWire request)
+    {
+        if (State.MissionHandsRequestJson is not null)
+        {
+            var requestJson = JsonSerializer.Serialize(request, ConversationContractsJsonContext.Default.MissionToolRequestWire);
+            var same = State.MissionHandsRequestJson == requestJson &&
+                ConversationBodies.Same(ConversationBodyJson.Reference(State.MissionHandsContinuationBodyJson),
+                    ConversationBodyJson.Reference(input.ContinuationBodyJson)) &&
+                ConversationBodies.Same(ConversationBodyJson.Reference(State.MissionHandsProducedFilesBodyJson),
+                    ConversationBodyJson.Reference(input.ProducedFilesBodyJson));
+            return same ? MissionHandsAccept(State.MissionHandsAttachmentJson is null ? MissionHandsStatus.AwaitingHands : MissionHandsStatus.Attached,
+                State.LastSequence) : MissionHandsReject("A mission attempt already has a different outstanding hands request.");
+        }
+        return State.MissionHandsCompletedToolRequestId == request.ToolRequestId
+            ? MissionHandsReject("The mission hands request is late.") : null;
     }
 
     public Task<MissionHandsGrainResult> AcceptMissionHandsResultAsync(MissionHandsJsonInput input) =>
@@ -719,6 +729,7 @@ public sealed class ConversationGrain(
             ToolResult = new ConversationToolResultWire(result.ToolRequestId, result.Content ?? result.Reason,
                 result.Outcome != MissionToolOutcome.Succeeded),
             OpaqueContinuation = ConversationBodyJson.Reference(State.MissionHandsContinuationBodyJson),
+            ProducedFiles = ConversationBodyJson.Reference(State.MissionHandsProducedFilesBodyJson),
             ProviderToolCallId = outstanding.ProviderToolCallId,
         };
         var fact = new ConversationEvent(result.CommandId, 1, Address.ConversationId, State.ActiveRunId,
@@ -917,7 +928,7 @@ public sealed class ConversationGrain(
             ?? throw new InvalidOperationException("ProgressJson deserialized to null.");
 
         return progress.Kind == ConversationEventKind.MissionHandsRequested
-            ? await RecordProgressHandsRequestAsync(progress)
+            ? await CommitTransitionAsync(() => DecideProgressHandsRequestAsync(progress, input.IntakeFailureReason))
             : await CommitTransitionAsync(() => DecideProgressAsync(progress, input.ForgeReason));
     }
 
@@ -945,26 +956,60 @@ public sealed class ConversationGrain(
     /// <summary>A Core root pause is represented as a runner progress fact, but only the Host turns it
     /// into the canonical MissionHandsRequested/AwaitingHands sequence. The runner supplies opaque
     /// continuation content; it cannot sequence, attach Bob, or dispatch a result.</summary>
-    private async Task<ConversationProgressAcceptance> RecordProgressHandsRequestAsync(ConversationProgress progress)
+    private async Task<Decision<ConversationProgressAcceptance>> DecideProgressHandsRequestAsync(
+        ConversationProgress progress, string? intakeFailureReason)
     {
-        if (RejectProgress(progress) is { } rejected)
-            return rejected;
-        if (progress.MissionHandsRequest is null || progress.EventId != progress.MissionHandsRequest.ToolRequestId)
-            return ProgressRejected("Invalid generic mission hands request.");
-        var activeStart = State.ActiveStartCommandJson is { } activeStartJson
-            ? JsonSerializer.Deserialize(activeStartJson, ConversationContractsJsonContext.Default.ConversationCommand)
-            : null;
-        var pinnedLaunch = DeserializeMissionHands(State.MissionHandsLaunchJson,
-            ConversationContractsJsonContext.Default.DurableMissionLaunch);
-        if (State.MissionHandsExpectedCommandId != progress.MissionHandsRequest.TurnAttemptId ||
-            activeStart?.Launch is null || pinnedLaunch is null || !DurableMissionLaunchComparison.SameLaunch(activeStart.Launch, pinnedLaunch))
-            return ProgressRejected("The mission hands request is not correlated to the current Host-dispatched generic command.");
-        var hands = await RecordMissionHandsRequestAsync(new MissionHandsRequestInput(JsonSerializer.Serialize(
-            progress.MissionHandsRequest, ConversationContractsJsonContext.Default.MissionToolRequestWire),
-            ConversationBodyJson.Serialize(progress.OpaqueContinuation)));
-        return hands.Accepted
-            ? new ConversationProgressAcceptance(ConversationProgressOutcome.Appended, State.LastSequence, null)
-            : ProgressRejected("Mission hands request was rejected.");
+        if (RejectProgress(progress) is { } rejected) return Done(rejected);
+        if (!IsCorrelatedMissionPause(progress))
+            return Done(ProgressRejected("The mission hands request is not correlated to the current Host-dispatched generic command."));
+        var input = new MissionHandsRequestInput(JsonSerializer.Serialize(progress.MissionHandsRequest,
+            ConversationContractsJsonContext.Default.MissionToolRequestWire),
+            ConversationBodyJson.Serialize(progress.OpaqueContinuation), ConversationBodyJson.Serialize(progress.ProducedFiles));
+        if (ReplayMissionHandsRequest(input, progress.MissionHandsRequest!) is { } replay)
+            return Done(PauseAcceptance(replay));
+        if (intakeFailureReason is not null)
+            return Done(new ConversationProgressAcceptance(ConversationProgressOutcome.InvalidMissionPause, null, intakeFailureReason));
+
+        var decision = DecideMissionHandsRequest(input);
+        if (decision.Transition is null) return Done(PauseAcceptance(decision.Result));
+        if (await ProducedFilesFailureAsync(progress) is { } invalid)
+            return Done(new ConversationProgressAcceptance(ConversationProgressOutcome.InvalidMissionPause, null, invalid));
+        return new(PauseAcceptance(decision.Result), decision.Transition);
+    }
+
+    private bool IsCorrelatedMissionPause(ConversationProgress progress)
+    {
+        if (progress.MissionHandsRequest is not { } request || progress.EventId != request.ToolRequestId ||
+            request.ConversationId != Address.ConversationId || request.ToolRequestId == Guid.Empty ||
+            request.TurnAttemptId == Guid.Empty || string.IsNullOrWhiteSpace(request.ToolName)) return false;
+        var activeStart = State.ActiveStartCommandJson is { } json
+            ? JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.ConversationCommand) : null;
+        var pinned = DeserializeMissionHands(State.MissionHandsLaunchJson, ConversationContractsJsonContext.Default.DurableMissionLaunch);
+        return State.MissionHandsExpectedCommandId == request.TurnAttemptId && activeStart?.Launch is not null &&
+            pinned is not null && DurableMissionLaunchComparison.SameLaunch(activeStart.Launch, pinned);
+    }
+
+    private static ConversationProgressAcceptance PauseAcceptance(MissionHandsGrainResult result) => result.Accepted
+        ? new(ConversationProgressOutcome.Appended, JsonSerializer.Deserialize(result.ResultJson,
+            ConversationContractsJsonContext.Default.MissionHandsResult)!.AcceptedSequence, null)
+        : ProgressRejected("Mission hands request was rejected.");
+
+    private async Task<string?> ProducedFilesFailureAsync(ConversationProgress progress)
+    {
+        var artifacts = new List<ConversationEvent>();
+        await foreach (var row in eventStore.ReadAfterAsync(Address, 0, CancellationToken.None))
+            if (row.Event.RunId == progress.RunId && row.Event.Kind == ConversationEventKind.Artifact && row.Event.Artifact?.Content is not null)
+                artifacts.Add(row.Event);
+        try
+        {
+            var files = progress.ProducedFiles is { } reference
+                ? MissionProducedFiles.Parse(progress.RunId!.Value, await bodies.ReadAsync(Address, reference, CancellationToken.None)) : [];
+            return MissionProducedFilesAdmission.Matches(files, artifacts) ? null : "Produced-file manifest does not match canonical output artifacts.";
+        }
+        catch (Exception exception) when (exception is JsonException or ArgumentException)
+        {
+            return "Produced-file manifest is invalid.";
+        }
     }
 
     private async Task<Decision<ConversationProgressAcceptance>> DecideProgressAsync(ConversationProgress progress, string? forgeReason)

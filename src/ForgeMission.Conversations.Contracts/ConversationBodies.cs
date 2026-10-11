@@ -66,6 +66,7 @@ public static class ConversationBodyFields
     public const string MissionInput = "missionInput";
     public const string MissionInputs = "mission-inputs";
     public const string MissionWorkspace = "mission-workspace";
+    public const string MissionProducedFiles = "mission-produced-files";
 }
 
 /// <summary>A body with its bytes, as a producer holds it before sending. Never serialized.</summary>

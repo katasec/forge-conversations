@@ -21,7 +21,8 @@ public sealed record ConversationCommandInput([property: Id(0)] string CommandJs
 [GenerateSerializer]
 public sealed record ConversationProgressInput(
     [property: Id(0)] string ProgressJson,
-    [property: Id(1)] string? ForgeReason = null);
+    [property: Id(1)] string? ForgeReason = null,
+    [property: Id(2)] string? IntakeFailureReason = null);
 
 /// <summary>Grain-interface wrapper for a <see cref="ConversationSnapshot"/>; the caller
 /// deserializes it with <see cref="ConversationContractsJsonContext"/>.</summary>
@@ -58,7 +59,8 @@ public sealed record MissionHandsJsonInput([property: Id(0)] string Json);
 [GenerateSerializer]
 public sealed record MissionHandsRequestInput(
     [property: Id(0)] string RequestWireJson,
-    [property: Id(1)] string? ContinuationBodyJson);
+    [property: Id(1)] string? ContinuationBodyJson,
+    [property: Id(2)] string? ProducedFilesBodyJson = null);
 
 /// <summary><see cref="ArgumentsBodyJson"/> is the work item request's arguments reference, which the
 /// query adapter hydrates (Phase 54 Task 8); null for every other result.</summary>
@@ -149,6 +151,7 @@ public enum ConversationProgressOutcome
     AlreadyRecorded,
     Rejected,
     Published,
+    InvalidMissionPause,
 }
 
 /// <summary>Result of <c>ConversationGrain.RecordProgressAsync</c>.</summary>

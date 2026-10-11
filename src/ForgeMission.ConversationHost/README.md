@@ -89,6 +89,17 @@ flowchart LR
 - Mission Conversation turn/attempt IDs, retry/cancel order, evaluation trace origins, and directory repair are Host-owned durable facts. The directory is metadata over canonical conversation state, not a Project store or transcript copy.
 - An evaluation records its declared profile only as provenance, then dispatches an immutable `NoHands` launch with no attachment or local capability declaration.
 - A forge-runner hands pause becomes one canonical `MissionHandsRequested` fact. After the exact correlated result is committed, Host dispatches its one deterministic generic continuation. The runner's saved continuation arrives on the internal progress fact and is kept only in the Host conversation state; it never appears in a client-facing event, snapshot, or hands work item, and leaves only on the internal resume command.
+- Output continuation admission (Contracts 0.13.0) verifies the bounded produced-file manifest
+  through existing body intake, then compares its complete set with this run's canonical binary
+  Artifact paths, descriptors and producing attempts. Correlation and exact outstanding-request
+  replay checks precede manifest reads. A valid pause atomically retains only its manifest and
+  opaque-continuation references; the correlated result copies both into the existing deterministic
+  outbox command and clears both with the outstanding request. Changed replay references reject.
+  Invalid intake or canonical membership on a current correlated new pause returns
+  `InvalidMissionPause`; the progress adapter records the existing Error + Failed pair. Stale,
+  duplicate or wrong-correlated pauses do not fail the active run. Storage outages propagate for
+  broker redelivery. Managed/package tests prove this producer boundary; default cloud acceptance
+  still requires the published Runner consumer, API projection and normal deployment.
 - Current routes are an adapter projection, not the semantic definition of the shared messages.
 - Identity (Phase 52.1): every HTTP (query) route requires `X-Forge-Member-Id`, and every ingress message requires `member_id`; only the trusted edge sets either, and the Host has internal ingress only. A missing or malformed member is rejected before any grain call. Another member's id reads as not found, never forbidden. Pre-52.1 `dev`-tenant data is unreachable.
 - Commands vs queries: the 17 commands arrive on `conversation-ingress` (edge-facing namespace, `ConversationIngress:FullyQualifiedNamespace`, managed identity) and are answered on the session-enabled `conversation-reply` queue (`SessionId` = the request's `ReplyToSessionId`, `CorrelationId` = its `MessageId`) with a `ConversationReply` wrapping the unchanged response DTO. That setting is required: ingress is the only command path, so the Host fails startup without it. Poison (no member, unknown name, bad body) is dead-lettered after a 400 reply; a storage/Orleans failure is abandoned for broker retry, and grain idempotency makes the redelivery repeat the same acceptance. There are no HTTP command routes (Phase 52.1 Task 7 removed them); ForgeAPI is the only sender. Queries (conversation, events, run history, command receipt, directory, evaluation, hands work poll) stay direct HTTP.

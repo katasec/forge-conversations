@@ -60,7 +60,7 @@ For transport, storage, execution, or caller-policy behavior, compose with the H
 ## Use these pieces
 
 - [Conversation contracts and route messages](ConversationContracts.cs)
-- [Edge message names: 18 bus commands, 9 direct queries, bus properties, member header, reply](ConversationMessages.cs)
+- [Edge message names: 18 bus commands, 10 direct queries, bus properties, member header, reply](ConversationMessages.cs)
 - [JSON context](ConversationContractsJsonContext.cs) and [deterministic IDs](ConversationDeterministicIds.cs)
 - [Binary mission content vocabulary and fixed limits](MissionContentContracts.cs)
 - Boundary coverage: [serialization](../../tests/ForgeMission.ConversationHost.Tests/ConversationContractsRoundTripTests.cs) and [contract isolation](../../tests/ForgeMission.ConversationHost.Tests/ConversationContractsBoundaryTests.cs)
@@ -88,3 +88,11 @@ flowchart LR
 - [Phase 43.23 completed ownership evidence](https://github.com/katasec/mission-control-language/blob/main/docs/phases/phase-43.23-domain-ownership_completed.md)
 
 - Contracts 0.12.0 adds optional `Content` and workspace-relative `RelativePath` to the existing Artifact reference, preserving its three-argument constructor and deconstruction. Output chunk messages use the existing binary envelope with a producing `run_id`; no public upload route or additional queue is introduced.
+- Contracts 0.13.0 adds server-only optional `ProducedFiles` body references to progress and
+  continuation commands. `MissionProducedFile[]` uses generated JSON and the fixed
+  `mission-produced-files` body field. `MissionProducedFiles` validates the inert output grammar,
+  producing step/attempt, run-derived identity and bounds: 32 KiB JSON, 32 files, 100 MiB total,
+  256-byte UTF-8 paths/step keys and 128-byte filenames. Host alone checks canonical Artifact
+  membership. No manifest reference enters public events, snapshots or Hands work items.
+  `ConversationQueryNames.GetMissionContent` names the existing binary-read DTO for the later
+  authenticated edge projection; naming the query grants no read authority.

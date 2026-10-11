@@ -63,21 +63,39 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory, ICon
         if (addressable.Progress.Kind == ConversationEventKind.ParticipantDelta)
             return await PublishDeltaAsync(grain, progressJson, ct);
 
-        if (await CommitBodiesAsync(grain, address, addressable.Progress, ct) is { } rejected)
-            return rejected;
+        var intake = await CommitBodiesAsync(address, addressable.Progress, ct);
+        if (intake.Outcome == BodyIntakeOutcome.Conflict)
+            return new(ConversationProgressHandlingOutcome.Rejected, "Event ID already recorded with different content.");
+        if (intake.Outcome != BodyIntakeOutcome.Accepted)
+        {
+            if (addressable.Progress.Kind == ConversationEventKind.MissionHandsRequested)
+                return await RecordFactAsync(grain, addressable.Progress, progressJson, intake.Reason);
+            await ConversationRunFailureRecorder.RecordAsync(grain, addressable.Progress, "progress-body",
+                $"A progress fact could not be recorded: {intake.Reason}");
+            return new(ConversationProgressHandlingOutcome.Rejected, intake.Reason);
+        }
         if (await CommitOutputAsync(grain, address, addressable.Progress, ct) is { } invalidOutput)
             return invalidOutput;
 
-        var acceptance = await grain.RecordProgressAsync(new ConversationProgressInput(progressJson));
-        if (acceptance.Outcome == ConversationProgressOutcome.Rejected && addressable.Progress.Artifact?.Content is not null)
-            await ConversationRunFailureRecorder.RecordAsync(grain, addressable.Progress, "progress-content-limit",
+        return await RecordFactAsync(grain, addressable.Progress, progressJson, null);
+    }
+
+    private static async Task<ConversationProgressHandlingResult> RecordFactAsync(IConversationGrain grain,
+        ConversationProgress progress, string progressJson, string? intakeFailureReason)
+    {
+        var acceptance = await grain.RecordProgressAsync(new ConversationProgressInput(progressJson, IntakeFailureReason: intakeFailureReason));
+        if (acceptance.Outcome == ConversationProgressOutcome.Rejected && progress.Artifact?.Content is not null)
+            await ConversationRunFailureRecorder.RecordAsync(grain, progress, "progress-content-limit",
                 acceptance.RejectionReason ?? "Output content was rejected.");
 
+        if (acceptance.Outcome == ConversationProgressOutcome.InvalidMissionPause)
+            await ConversationRunFailureRecorder.RecordAsync(grain, progress, "progress-pause",
+                acceptance.RejectionReason ?? "Mission pause was invalid.");
         return acceptance.Outcome switch
         {
             ConversationProgressOutcome.Appended or ConversationProgressOutcome.AlreadyRecorded
                 => new ConversationProgressHandlingResult(ConversationProgressHandlingOutcome.Applied, null),
-            ConversationProgressOutcome.Rejected
+            ConversationProgressOutcome.Rejected or ConversationProgressOutcome.InvalidMissionPause
                 => new ConversationProgressHandlingResult(ConversationProgressHandlingOutcome.Rejected, acceptance.RejectionReason),
             _ => throw new InvalidOperationException($"Unhandled {nameof(ConversationProgressOutcome)} '{acceptance.Outcome}'."),
         };
@@ -129,41 +147,21 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory, ICon
 
     private static string? OutputSlot(Guid runId, ConversationArtifactReference artifact)
     {
-        if (artifact.Content is not { Kind: MissionContentKind.Output } content || OutputPathSlot(artifact.RelativePath) is not { } slot)
+        if (artifact.Content is not { Kind: MissionContentKind.Output } content || MissionProducedFiles.OutputPathSlot(artifact.RelativePath) is not { } slot)
             return null;
         return content.ContentId == ConversationDeterministicIds.Body(runId, "mission-content/" + slot) &&
             artifact.ArtifactId == content.ContentId.ToString("N") && artifact.ContentType == content.ContentType ? slot : null;
     }
 
-    private static string? OutputPathSlot(string? path)
+    /// <summary>Commits and verifies bodies before the grain decides whether to adopt the fact.</summary>
+    private async Task<BodyIntakeResult> CommitBodiesAsync(
+        ConversationAddress address, ConversationProgress progress, CancellationToken ct)
     {
-        if (path is null || System.Text.Encoding.UTF8.GetByteCount(path) > 256) return null;
-        var parts = path.Split('/');
-        if (parts.Length != 4 || parts[0] != "outputs" || parts[1].Length != 64 ||
-            parts[1].Any(c => c is not (>= '0' and <= '9') and not (>= 'a' and <= 'f')) ||
-            !int.TryParse(parts[2], out var attempt) || attempt <= 0 || parts[2] != attempt.ToString(System.Globalization.CultureInfo.InvariantCulture) ||
-            parts[3] is "" or "." or ".." || parts[3].Any(c => c is '\\' or ':' || char.IsControl(c)))
-            return null;
-        return "output/" + string.Join('/', parts.Skip(1));
-    }
-
-    /// <summary>Commits the fact's bodies before its grain call; null when every body is stored.</summary>
-    private async Task<ConversationProgressHandlingResult?> CommitBodiesAsync(
-        IConversationGrain grain, ConversationAddress address, ConversationProgress progress, CancellationToken ct)
-    {
-        var intake = progress.DeltaText is not null
-            ? new BodyIntakeResult(BodyIntakeOutcome.Invalid, "Only a live delta carries inline text.", new Dictionary<Guid, string>())
-            : await new ConversationBodyIntake(bodies).CommitAsync(address, ExpectedBodies(progress), ct);
-        switch (intake.Outcome)
-        {
-            case BodyIntakeOutcome.Accepted:
-                return null;
-            case BodyIntakeOutcome.Conflict:
-                return new ConversationProgressHandlingResult(ConversationProgressHandlingOutcome.Rejected, "Event ID already recorded with different content.");
-            default:
-                await ConversationRunFailureRecorder.RecordAsync(grain, progress, "progress-body", $"A progress fact could not be recorded: {intake.Reason}");
-                return new ConversationProgressHandlingResult(ConversationProgressHandlingOutcome.Rejected, intake.Reason);
-        }
+        if (progress.DeltaText is not null)
+            return new(BodyIntakeOutcome.Invalid, "Only a live delta carries inline text.", new Dictionary<Guid, string>());
+        if (progress.ProducedFiles is { Utf8Bytes: > MissionProducedFiles.MaxManifestBytes })
+            return new(BodyIntakeOutcome.Invalid, "Produced-file manifest exceeds 32 KiB.", new Dictionary<Guid, string>());
+        return await new ConversationBodyIntake(bodies).CommitAsync(address, ExpectedBodies(progress), ct);
     }
 
     /// <summary>Every body field a progress fact may carry, each owned by its event id.</summary>
@@ -176,6 +174,7 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory, ICon
         new(progress.MissionHandsRequest?.Arguments, progress.EventId, ConversationBodyFields.Arguments,
             Required: progress.MissionHandsRequest is not null, IsJson: true),
         new(progress.OpaqueContinuation, progress.EventId, ConversationBodyFields.Continuation, Required: false),
+        new(progress.ProducedFiles, progress.EventId, ConversationBodyFields.MissionProducedFiles, Required: false, IsJson: true),
     ];
 
     /// <summary>A live-only delta (Phase 53.8): never stored, and never thrown — a failed publish is

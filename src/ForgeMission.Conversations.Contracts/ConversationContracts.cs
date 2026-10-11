@@ -254,7 +254,8 @@ public sealed record ConversationCommand(
     Guid? MemberId = null,
     ConversationBodyReference? MissionInput = null,
     ConversationBodyReference? NamedInputs = null,
-    ConversationBodyReference? Workspace = null);
+    ConversationBodyReference? Workspace = null,
+    ConversationBodyReference? ProducedFiles = null);
 
 /// <summary>
 /// Progress queue body sent from the Worker to the Conversation service over the
@@ -288,7 +289,8 @@ public sealed record ConversationProgress(
     // continuation. The Host keeps it in its checkpoint and never copies it into any
     // client-facing event, snapshot, or work item (Phase 52.1).
     ConversationBodyReference? OpaqueContinuation = null,
-    string? DeltaText = null);
+    string? DeltaText = null,
+    ConversationBodyReference? ProducedFiles = null);
 
 /// <summary>The wire form of a <see cref="ConversationToolRequest"/> between services: its
 /// arguments are a body.</summary>

@@ -50,6 +50,7 @@ public static class ConversationQueryNames
     public const string ListMissionConversations = nameof(ListMissionConversations);
     public const string GetEvaluation = nameof(GetEvaluation);
     public const string GetMissionHandsWork = nameof(GetMissionHandsWork);
+    public const string GetMissionContent = nameof(GetMissionContent);
     public const string ListProjectRuns = nameof(ListProjectRuns);
     public const string GetProjectRun = nameof(GetProjectRun);
     public const string ListProjectRunEvents = nameof(ListProjectRunEvents);
@@ -60,7 +61,7 @@ public static class ConversationQueryNames
     public static IReadOnlyList<string> All { get; } =
     [
         GetConversation, ListMissionConversations, GetEvaluation, GetMissionHandsWork, ListProjectRuns,
-        GetProjectRun, ListProjectRunEvents, GetProjectCommand, StreamConversationEvents,
+        GetProjectRun, ListProjectRunEvents, GetProjectCommand, StreamConversationEvents, GetMissionContent,
     ];
 }
 

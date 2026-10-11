@@ -11,6 +11,22 @@ namespace ForgeMission.ConversationHost.Tests;
 public class ConversationProgressHandlerTests(AzuriteFixture fixture)
 {
     [Fact]
+    public async Task Output_chunks_reject_filenames_over_the_shared_utf8_bound()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var address = new ConversationAddress("dev", Guid.NewGuid());
+        var run = Guid.NewGuid();
+        await AcceptStartCommandAsync(host, address, run);
+        var chunk = ConversationProgressMessageClassifierTests.OutputChunk(address.ConversationId, run, [1]);
+        var slot = chunk.Slot.Replace("result.bin", new string('é', 65), StringComparison.Ordinal);
+        chunk = chunk with { Slot = slot, Reference = chunk.Reference with {
+            ContentId = ConversationDeterministicIds.Body(run, "mission-content/" + slot) } };
+        Assert.Equal(ConversationProgressHandlingOutcome.Rejected, (await new ConversationProgressHandler(host.GrainFactory,
+            host.Bodies).HandleAsync(ConversationProgressMessageClassifierTests.ContentMessage(chunk), default)).Outcome);
+        Assert.Equal(run, (await SnapshotAsync(host.GetConversationGrain(address))).ActiveRunId);
+    }
+
+    [Fact]
     public async Task Output_chunks_reject_foreign_runs_and_the_33rd_artifact_fails_the_run()
     {
         await using var host = await fixture.StartHostAsync();

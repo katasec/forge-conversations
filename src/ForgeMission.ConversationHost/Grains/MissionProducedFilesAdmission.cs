@@ -8,7 +8,10 @@ internal static class MissionProducedFilesAdmission
     public static bool Matches(MissionProducedFile[] files, IReadOnlyList<ConversationEvent> artifacts)
     {
         if (files.Length != artifacts.Count) return false;
-        return artifacts.All(item => files.Count(file => item.Attempt == file.ProducingAttempt &&
-            item.Artifact?.RelativePath == file.RelativePath && item.Artifact.Content == file.Content) == 1);
+        var remaining = artifacts.Select(item => (item.Artifact?.RelativePath, item.Artifact?.Content, item.Attempt)).ToHashSet();
+        if (remaining.Count != artifacts.Count) return false;
+        foreach (var file in files)
+            if (!remaining.Remove((file.RelativePath, file.Content, file.ProducingAttempt))) return false;
+        return true;
     }
 }

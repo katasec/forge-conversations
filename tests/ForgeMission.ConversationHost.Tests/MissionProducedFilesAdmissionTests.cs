@@ -30,6 +30,14 @@ public class MissionProducedFilesAdmissionTests
             Content = file.Content with { Sha256 = new string('b', 64) } } }]));
     }
 
+    [Fact]
+    public void Duplicate_canonical_facts_cannot_hide_an_unbacked_manifest_entry()
+    {
+        var accepted = File();
+        var invented = File("invented.bin");
+        Assert.False(MissionProducedFilesAdmission.Matches([accepted, invented], [Fact(accepted), Fact(accepted)]));
+    }
+
     internal static ConversationEvent Fact(MissionProducedFile file) => new(Guid.NewGuid(), 1, Guid.NewGuid(), RunId, 1,
         ConversationEventKind.Artifact, ConversationParticipant.Forge, file.ProducingAttempt, null, null, null, null, null,
         new(file.Content.ContentId.ToString("N"), file.Content.ContentType, null, file.Content, file.RelativePath), null, DateTimeOffset.UtcNow);

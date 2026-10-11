@@ -10,6 +10,70 @@ namespace ForgeMission.ConversationHost.Tests;
 [Collection("Azurite")]
 public class ConversationProgressHandlerTests(AzuriteFixture fixture)
 {
+    [Fact]
+    public async Task Output_chunks_reject_foreign_runs_and_the_33rd_artifact_fails_the_run()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var address = new ConversationAddress("dev", Guid.NewGuid());
+        var run = Guid.NewGuid();
+        await AcceptStartCommandAsync(host, address, run);
+        var handler = new ConversationProgressHandler(host.GrainFactory, fixture.BodyStore());
+        var foreign = ConversationProgressMessageClassifierTests.OutputChunk(address.ConversationId, Guid.NewGuid(), [1]);
+        Assert.Equal(ConversationProgressHandlingOutcome.Rejected, (await handler.HandleAsync(
+            ConversationProgressMessageClassifierTests.ContentMessage(foreign), default)).Outcome);
+        for (var index = 0; index < 33; index++)
+        {
+            var chunk = ConversationProgressMessageClassifierTests.OutputChunk(address.ConversationId, run, [1]);
+            var slot = chunk.Slot.Replace("result.bin", $"result{index}.bin", StringComparison.Ordinal);
+            chunk = chunk with { Slot = slot, Reference = chunk.Reference with {
+                ContentId = ConversationDeterministicIds.Body(run, "mission-content/" + slot) } };
+            Assert.Equal(ConversationProgressHandlingOutcome.Applied, (await handler.HandleAsync(
+                ConversationProgressMessageClassifierTests.ContentMessage(chunk), default)).Outcome);
+            var fact = new ConversationProgress(Guid.NewGuid(), address.ConversationId, run, ConversationEventKind.Artifact,
+                ConversationParticipant.Forge, 1, null, null, null, null, null,
+                new(chunk.Reference.ContentId.ToString("N"), chunk.Reference.ContentType, $"result{index}.bin", chunk.Reference,
+                    "outputs/" + slot["output/".Length..]), null, DateTimeOffset.UtcNow);
+            Assert.Equal(index < 32 ? ConversationProgressHandlingOutcome.Applied : ConversationProgressHandlingOutcome.Rejected,
+                (await handler.HandleAsync(Message(fact), default)).Outcome);
+        }
+        Assert.Null((await SnapshotAsync(host.GetConversationGrain(address))).ActiveRunId);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Output_artifact_requires_verified_chunks_before_canonical_membership(bool stage)
+    {
+        await using var host = await fixture.StartHostAsync();
+        var address = new ConversationAddress("dev", Guid.NewGuid());
+        var run = Guid.NewGuid();
+        await AcceptStartCommandAsync(host, address, run);
+        var handler = new ConversationProgressHandler(host.GrainFactory, fixture.BodyStore());
+        var chunk = ConversationProgressMessageClassifierTests.OutputChunk(address.ConversationId, run, [0, 255, 128]);
+        if (stage)
+            Assert.Equal(ConversationProgressHandlingOutcome.Applied,
+                (await handler.HandleAsync(ConversationProgressMessageClassifierTests.ContentMessage(chunk), CancellationToken.None)).Outcome);
+        var progress = new ConversationProgress(Guid.NewGuid(), address.ConversationId, run, ConversationEventKind.Artifact,
+            ConversationParticipant.Forge, 1, null, null, null, null, null,
+            new(chunk.Reference.ContentId.ToString("N"), chunk.Reference.ContentType, "result.bin", chunk.Reference,
+                "outputs/" + chunk.Slot["output/".Length..]), null, DateTimeOffset.UtcNow);
+        var result = await handler.HandleAsync(Message(progress), CancellationToken.None);
+        Assert.Equal(stage ? ConversationProgressHandlingOutcome.Applied : ConversationProgressHandlingOutcome.Rejected, result.Outcome);
+        var grain = host.GetConversationGrain(address);
+        var reference = await grain.ReadContentReferenceAsync(chunk.Reference.ContentId);
+        if (stage)
+        {
+            Assert.NotNull(reference);
+            Assert.Equal(chunk.Bytes.ToArray(), await fixture.BodyStore().ReadContentAsync(address, chunk.Reference, CancellationToken.None));
+            Assert.Equal(ConversationProgressHandlingOutcome.Applied, (await handler.HandleAsync(Message(progress), CancellationToken.None)).Outcome);
+        }
+        else
+        {
+            Assert.Null(reference);
+            Assert.Null((await SnapshotAsync(grain)).ActiveRunId);
+        }
+    }
+
     private static ServiceBusReceivedMessage RawMessage(string body, string? sessionId = null, string? messageId = null, IDictionary<string, object>? properties = null) =>
         ServiceBusModelFactory.ServiceBusReceivedMessage(
             body: BinaryData.FromString(body),

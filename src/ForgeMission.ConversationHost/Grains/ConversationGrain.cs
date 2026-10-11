@@ -995,6 +995,8 @@ public sealed class ConversationGrain(
         }
 
         var appended = new ConversationProgressAcceptance(ConversationProgressOutcome.Appended, planned.Sequence, null);
+        if (progress.Artifact?.Content is { } output && await OutputLimitReasonAsync(progress.RunId!.Value, output) is { } limit)
+            return Done(ProgressRejected(limit));
         if (progress.Kind != ConversationEventKind.ToolResult)
             return new(appended, EventTransition(planned, plannedBodies));
 
@@ -1014,6 +1016,20 @@ public sealed class ConversationGrain(
             ToolResult = progress.ToolResult,
         };
         return new(appended, EventTransition(planned, plannedBodies, Owed(continuation)));
+    }
+
+    private async Task<string?> OutputLimitReasonAsync(Guid runId, MissionContentReference candidate)
+    {
+        var count = 1;
+        var bytes = candidate.ByteLength;
+        await foreach (var row in eventStore.ReadAfterAsync(Address, 0, CancellationToken.None))
+        {
+            if (row.Event.RunId != runId || row.Event.Artifact?.Content is not { } content) continue;
+            count++;
+            bytes += content.ByteLength;
+        }
+        return count > 32 || bytes > MissionContentLimits.MaxContentBytes
+            ? "Produced files exceed the run's 32-file or 100 MiB limit." : null;
     }
 
     // -- Live observers (Phase 54 F1): synchronous, in-memory only, so they may interleave --
@@ -1060,6 +1076,8 @@ public sealed class ConversationGrain(
     {
         await foreach (var row in eventStore.ReadAfterAsync(Address, 0, CancellationToken.None))
         {
+            if (row.Event.Kind == ConversationEventKind.Artifact && row.Event.Artifact?.Content is { } output && output.ContentId == contentId)
+                return JsonSerializer.Serialize(output, ConversationContractsJsonContext.Default.MissionContentReference);
             if (row.Event.Kind != ConversationEventKind.UserMessage) continue;
             var stored = await eventStore.FindByEventIdAsync(Address, row.Event.EventId, CancellationToken.None);
             var command = stored?.AcceptedCommandJson is null ? null : JsonSerializer.Deserialize(

@@ -39,6 +39,8 @@ public sealed record UnaddressableProgress(ConversationProgressUnaddressableCate
 /// before the fact that references it (Phase 54 Task 8).</summary>
 public sealed record AddressableChunk(ConversationBodyChunkEnvelope Chunk, string TenantId, Guid ConversationId) : ConversationProgressClassification;
 
+public sealed record AddressableContentChunk(MissionContentChunkEnvelope Chunk, string TenantId) : ConversationProgressClassification;
+
 /// <summary>
 /// The one shared classification seam for the <c>conversation-progress</c> queue — deserialize
 /// then validate the envelope — used by both <see cref="ConversationProgressHandler"/> (main queue)
@@ -50,6 +52,9 @@ public static class ConversationProgressMessageClassifier
 {
     public static ConversationProgressClassification Classify(ServiceBusReceivedMessage message)
     {
+        if (message.ApplicationProperties.TryGetValue(MissionContentChunkProperties.MessageKind, out var kind) &&
+            kind is MissionContentChunkProperties.ContentChunk)
+            return ClassifyContentChunk(message);
         if (ConversationBodyChunkMessage.IsChunk(message.ApplicationProperties))
             return ClassifyChunk(message);
 
@@ -83,6 +88,24 @@ public static class ConversationProgressMessageClassifier
         }
 
         return ConversationProgressClassification.Addressable(progress, validation.TenantId!);
+    }
+
+    private static ConversationProgressClassification ClassifyContentChunk(ServiceBusReceivedMessage message)
+    {
+        message.ApplicationProperties.TryGetValue("tenant_id", out var tenant);
+        if (tenant is not string { Length: > 0 } tenantId)
+            return ConversationProgressClassification.Unaddressable(ConversationProgressUnaddressableCategory.MissingTenantProperty);
+        if (!MissionContentChunkProperties.TryRead(message.ApplicationProperties, message.Body.ToMemory(), out var chunk) ||
+            chunk.Reference.Kind != MissionContentKind.Output ||
+            chunk.Reference.ByteLength is < 0 or > MissionContentLimits.MaxContentBytes ||
+            chunk.Count != ConversationBodyLimits.ChunkCount((int)chunk.Reference.ByteLength) ||
+            chunk.Index < 0 || chunk.Index >= chunk.Count ||
+            chunk.Bytes.Length != ConversationBodyLimits.ChunkLength((int)chunk.Reference.ByteLength, chunk.Index) ||
+            message.MessageId != ConversationDeterministicIds.BodyChunk(chunk.Reference.ContentId, chunk.Index).ToString("N"))
+            return ConversationProgressClassification.Unaddressable(ConversationProgressUnaddressableCategory.InvalidChunk);
+        if (message.SessionId != chunk.ConversationId.ToString("N"))
+            return ConversationProgressClassification.Unaddressable(ConversationProgressUnaddressableCategory.SessionIdMismatch);
+        return new AddressableContentChunk(chunk, tenantId);
     }
 
     /// <summary>A chunk is addressed by its trusted <c>tenant_id</c> and its session (the conversation).</summary>

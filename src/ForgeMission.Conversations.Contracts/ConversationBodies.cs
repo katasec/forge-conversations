@@ -86,6 +86,7 @@ public static class MissionContentChunkProperties
     public const string ContentChunk = "missionContentChunk";
     public const string ConversationId = ConversationBodyChunkProperties.ConversationId;
     public const string OwnerCommandId = "owner_command_id";
+    public const string RunId = "run_id";
     public const string Slot = "slot";
     public const string ContentId = "content_id";
     public const string ContentBytes = "content_bytes";
@@ -101,9 +102,9 @@ public static class MissionContentChunkProperties
         chunk = null!;
         if (!properties.TryGetValue(MessageKind, out var kind) || kind is not ContentChunk ||
             !TryGuid(properties, ConversationId, out var conversation) ||
-            !TryGuid(properties, OwnerCommandId, out var owner) ||
             !properties.TryGetValue(Slot, out var slot) || slot is not string slotText ||
             !TryReference(properties, out var reference) ||
+            !TryGuid(properties, reference.Kind == MissionContentKind.Output ? RunId : OwnerCommandId, out var owner) ||
             !properties.TryGetValue(ChunkIndex, out var index) || index is not int indexValue ||
             !properties.TryGetValue(ChunkCount, out var count) || count is not int countValue)
             return false;
@@ -118,9 +119,9 @@ public static class MissionContentChunkProperties
             !properties.TryGetValue(ContentBytes, out var length) || length is not long byteLength ||
             !properties.TryGetValue(ContentSha256, out var hash) || hash is not string sha256 ||
             !properties.TryGetValue(ContentType, out var type) || type is not string contentType ||
-            !properties.TryGetValue(ContentKind, out var kind) || kind is not "input")
+            !properties.TryGetValue(ContentKind, out var kind) || kind is not ("input" or "output"))
             return false;
-        reference = new(id, byteLength, sha256, contentType, MissionContentKind.Input);
+        reference = new(id, byteLength, sha256, contentType, kind is "input" ? MissionContentKind.Input : MissionContentKind.Output);
         return true;
     }
 

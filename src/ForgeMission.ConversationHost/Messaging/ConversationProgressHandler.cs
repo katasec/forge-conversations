@@ -52,6 +52,8 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory, ICon
                 await bodies.StageAsync(new ConversationAddress(chunk.TenantId, chunk.ConversationId),
                     chunk.Chunk.BodyId, chunk.Chunk.Index, chunk.Chunk.Bytes, ct);
                 return new ConversationProgressHandlingResult(ConversationProgressHandlingOutcome.Applied, null);
+            case AddressableContentChunk content:
+                return await StageOutputAsync(content, ct);
         }
 
         var addressable = (AddressableProgress)classification;
@@ -63,8 +65,13 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory, ICon
 
         if (await CommitBodiesAsync(grain, address, addressable.Progress, ct) is { } rejected)
             return rejected;
+        if (await CommitOutputAsync(grain, address, addressable.Progress, ct) is { } invalidOutput)
+            return invalidOutput;
 
         var acceptance = await grain.RecordProgressAsync(new ConversationProgressInput(progressJson));
+        if (acceptance.Outcome == ConversationProgressOutcome.Rejected && addressable.Progress.Artifact?.Content is not null)
+            await ConversationRunFailureRecorder.RecordAsync(grain, addressable.Progress, "progress-content-limit",
+                acceptance.RejectionReason ?? "Output content was rejected.");
 
         return acceptance.Outcome switch
         {
@@ -74,6 +81,66 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory, ICon
                 => new ConversationProgressHandlingResult(ConversationProgressHandlingOutcome.Rejected, acceptance.RejectionReason),
             _ => throw new InvalidOperationException($"Unhandled {nameof(ConversationProgressOutcome)} '{acceptance.Outcome}'."),
         };
+    }
+
+    private async Task<ConversationProgressHandlingResult> StageOutputAsync(AddressableContentChunk message, CancellationToken ct)
+    {
+        var chunk = message.Chunk;
+        var address = new ConversationAddress(message.TenantId, chunk.ConversationId);
+        var grain = grainFactory.GetGrain<IConversationGrain>(address.ToString());
+        if (!chunk.Slot.StartsWith("output/", StringComparison.Ordinal) || !await IsActiveRunAsync(grain, chunk.OwnerCommandId) || OutputSlot(chunk.OwnerCommandId,
+                new(chunk.Reference.ContentId.ToString("N"), chunk.Reference.ContentType, null, chunk.Reference,
+                    "outputs/" + chunk.Slot["output/".Length..])) != chunk.Slot)
+            return new(ConversationProgressHandlingOutcome.Rejected, "Output content does not match the active producing run.");
+        try
+        {
+            var outcome = await bodies.StageContentAsync(address, chunk.Reference, chunk.Index, chunk.Bytes, ct);
+            return new(outcome == BodyCommitOutcome.Committed ? ConversationProgressHandlingOutcome.Applied :
+                ConversationProgressHandlingOutcome.Rejected, outcome == BodyCommitOutcome.Committed ? null : "Output content conflicts with staged bytes.");
+        }
+        catch (ArgumentException) { return new(ConversationProgressHandlingOutcome.Rejected, "Output content descriptor is invalid."); }
+    }
+
+    private async Task<ConversationProgressHandlingResult?> CommitOutputAsync(IConversationGrain grain,
+        ConversationAddress address, ConversationProgress progress, CancellationToken ct)
+    {
+        if (progress.Artifact?.Content is null && progress.Artifact?.RelativePath is null) return null;
+        var slot = progress.RunId is { } runId && progress.Kind == ConversationEventKind.Artifact
+            ? OutputSlot(runId, progress.Artifact!) : null;
+        var outcome = BodyCommitOutcome.Incomplete;
+        try
+        {
+            if (slot is not null && await IsActiveRunAsync(grain, progress.RunId!.Value))
+                outcome = await bodies.CommitContentAsync(address, progress.RunId!.Value, slot, progress.Artifact!.Content!, ct);
+        }
+        catch (ArgumentException) { /* Invalid descriptors follow the existing intake failure path. */ }
+        if (outcome == BodyCommitOutcome.Committed) return null;
+        const string reason = "Output content is invalid, incomplete or does not match its producing run.";
+        await ConversationRunFailureRecorder.RecordAsync(grain, progress, "progress-content", reason);
+        return new(ConversationProgressHandlingOutcome.Rejected, reason);
+    }
+
+    private static async Task<bool> IsActiveRunAsync(IConversationGrain grain, Guid runId)
+    {
+        var snapshot = await grain.GetSnapshotAsync();
+        return JsonSerializer.Deserialize(snapshot.SnapshotJson,
+            ConversationContractsJsonContext.Default.ConversationSnapshot)?.ActiveRunId == runId;
+    }
+
+    private static string? OutputSlot(Guid runId, ConversationArtifactReference artifact)
+    {
+        if (artifact.Content is not { Kind: MissionContentKind.Output } content ||
+            artifact.RelativePath is not { } path || System.Text.Encoding.UTF8.GetByteCount(path) > 256)
+            return null;
+        var parts = path.Split('/');
+        if (parts.Length != 4 || parts[0] != "outputs" || parts[1].Length != 64 ||
+            parts[1].Any(c => c is not (>= '0' and <= '9') and not (>= 'a' and <= 'f')) ||
+            !int.TryParse(parts[2], out var attempt) || attempt <= 0 || parts[2] != attempt.ToString(System.Globalization.CultureInfo.InvariantCulture) ||
+            parts[3] is "" or "." or ".." || parts[3].Any(c => c is '\\' or ':' || char.IsControl(c)))
+            return null;
+        var slot = "output/" + string.Join('/', parts.Skip(1));
+        return content.ContentId == ConversationDeterministicIds.Body(runId, "mission-content/" + slot) &&
+            artifact.ArtifactId == content.ContentId.ToString("N") && artifact.ContentType == content.ContentType ? slot : null;
     }
 
     /// <summary>Commits the fact's bodies before its grain call; null when every body is stored.</summary>

@@ -129,18 +129,22 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory, ICon
 
     private static string? OutputSlot(Guid runId, ConversationArtifactReference artifact)
     {
-        if (artifact.Content is not { Kind: MissionContentKind.Output } content ||
-            artifact.RelativePath is not { } path || System.Text.Encoding.UTF8.GetByteCount(path) > 256)
+        if (artifact.Content is not { Kind: MissionContentKind.Output } content || OutputPathSlot(artifact.RelativePath) is not { } slot)
             return null;
+        return content.ContentId == ConversationDeterministicIds.Body(runId, "mission-content/" + slot) &&
+            artifact.ArtifactId == content.ContentId.ToString("N") && artifact.ContentType == content.ContentType ? slot : null;
+    }
+
+    private static string? OutputPathSlot(string? path)
+    {
+        if (path is null || System.Text.Encoding.UTF8.GetByteCount(path) > 256) return null;
         var parts = path.Split('/');
         if (parts.Length != 4 || parts[0] != "outputs" || parts[1].Length != 64 ||
             parts[1].Any(c => c is not (>= '0' and <= '9') and not (>= 'a' and <= 'f')) ||
             !int.TryParse(parts[2], out var attempt) || attempt <= 0 || parts[2] != attempt.ToString(System.Globalization.CultureInfo.InvariantCulture) ||
             parts[3] is "" or "." or ".." || parts[3].Any(c => c is '\\' or ':' || char.IsControl(c)))
             return null;
-        var slot = "output/" + string.Join('/', parts.Skip(1));
-        return content.ContentId == ConversationDeterministicIds.Body(runId, "mission-content/" + slot) &&
-            artifact.ArtifactId == content.ContentId.ToString("N") && artifact.ContentType == content.ContentType ? slot : null;
+        return "output/" + string.Join('/', parts.Skip(1));
     }
 
     /// <summary>Commits the fact's bodies before its grain call; null when every body is stored.</summary>

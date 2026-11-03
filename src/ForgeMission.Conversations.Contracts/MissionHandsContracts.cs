@@ -45,8 +45,8 @@ public sealed record DurableMissionPackage(
             (FormatVersion, PackageHash, MissionSource, RootMissionName, RootInputName, ResolvedExperts);
 }
 
-/// <summary>One declared package file; its path, bytes, hash and executable bit are validated by Core.</summary>
-public sealed record DurableMissionAsset(string Path, string ContentType, byte[] Bytes, string Sha256, bool Executable = false);
+/// <summary>One declared package file; its path, bytes and hash are validated by Core.</summary>
+public sealed record DurableMissionAsset(string Path, string ContentType, byte[] Bytes, string Sha256);
 
 /// <summary>One already-resolved expert, retained as bounded immutable content rather than a
 /// Worker image path or a registry reference.</summary>
@@ -112,7 +112,7 @@ public static class DurableMissionLaunchComparison
                     string.Equals(pair.First.Path, pair.Second.Path, StringComparison.Ordinal) &&
                     string.Equals(pair.First.ContentType, pair.Second.ContentType, StringComparison.Ordinal) &&
                     string.Equals(pair.First.Sha256, pair.Second.Sha256, StringComparison.Ordinal) &&
-                    pair.First.Executable == pair.Second.Executable && pair.First.Bytes.AsSpan().SequenceEqual(pair.Second.Bytes));
+                    pair.First.Bytes.AsSpan().SequenceEqual(pair.Second.Bytes));
 }
 
 public enum MissionHandsStatus

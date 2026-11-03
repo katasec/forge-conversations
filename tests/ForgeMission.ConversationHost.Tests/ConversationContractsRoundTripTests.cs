@@ -42,15 +42,18 @@ public class ConversationContractsRoundTripTests
             JsonSerializer.Deserialize(oldJson, ConversationContractsJsonContext.Default.DurableMissionPackage)));
         Assert.True(DurableMissionLaunchComparison.SamePackage(package, package with { Assets = [] }));
         var asset = new DurableMissionAsset("experts/Researcher/data.bin", "application/octet-stream", [0, 255, 128],
-            "sha256:" + ConversationBodies.Sha256Hex([0, 255, 128]), true);
+            "sha256:" + ConversationBodies.Sha256Hex([0, 255, 128]));
         var withAsset = package with { Assets = [asset] };
         var json = JsonSerializer.Serialize(withAsset, ConversationContractsJsonContext.Default.DurableMissionPackage);
         var restored = JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.DurableMissionPackage)!;
         Assert.Equal(asset.Bytes, Assert.Single(restored.Assets!).Bytes);
-        Assert.True(restored.Assets![0].Executable);
+        Assert.DoesNotContain("executable", json, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("\"bytes\":\"AP+A\"", json);
         Assert.True(DurableMissionLaunchComparison.SamePackage(withAsset, restored));
-        Assert.False(DurableMissionLaunchComparison.SamePackage(withAsset, restored with { Assets = [asset with { Executable = false }] }));
+        var legacyJson = json.Replace("\"bytes\":\"AP+A\"", "\"bytes\":\"AP+A\",\"executable\":true", StringComparison.Ordinal);
+        Assert.NotEqual(json, legacyJson);
+        Assert.True(DurableMissionLaunchComparison.SamePackage(withAsset,
+            JsonSerializer.Deserialize(legacyJson, ConversationContractsJsonContext.Default.DurableMissionPackage)));
         Assert.False(DurableMissionLaunchComparison.SamePackage(withAsset, restored with { Assets = [asset with { Bytes = [1] }] }));
     }
 
@@ -72,11 +75,11 @@ public class ConversationContractsRoundTripTests
             _ => "experts/Researcher/data.bin",
         };
         var asset = new DurableMissionAsset(path, "application/octet-stream", [0, 255, 128],
-            "sha256:" + ConversationBodies.Sha256Hex(fault == "hash" ? [1] : [0, 255, 128]), true);
+            "sha256:" + ConversationBodies.Sha256Hex(fault == "hash" ? [1] : [0, 255, 128]));
         var input = new DurableMissionPackageInput(package.FormatVersion, "", package.MissionSource,
             package.RootMissionName, package.RootInputName, package.ResolvedExperts.Select(expert =>
                 new DurableResolvedExpertInput(expert.Name, expert.LockSource, expert.LockPath, expert.LockHash, expert.ExpertMarkdown)).ToArray(),
-            [new(asset.Path, asset.ContentType, asset.Bytes, asset.Sha256, asset.Executable)]);
+            [new(asset.Path, asset.ContentType, asset.Bytes, asset.Sha256)]);
         package = package with { Assets = [asset], PackageHash = DurableMissionPackageValidator.ComputeHash(input) };
         Assert.Equal(accepted, DurableMissionPackageAdmission.TryValidate(launch with { Package = package }, out var validated, out var reason));
         if (accepted) Assert.Equal(asset.Bytes, Assert.Single(validated!.Input.Assets!).Bytes);

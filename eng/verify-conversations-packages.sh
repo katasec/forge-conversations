@@ -49,5 +49,5 @@ verify_package() {
   fi
 }
 
-verify_package "Katasec.Forge.Conversations.Contracts" "0.13.0" "ForgeMission.Conversations.Contracts"
+verify_package "Katasec.Forge.Conversations.Contracts" "0.14.0" "ForgeMission.Conversations.Contracts"
 verify_package "Katasec.Forge.ConversationPresentation" "0.8.0" "ForgeMission.ConversationPresentation" "Microsoft.AspNetCore.Components.Web"

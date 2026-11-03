@@ -84,7 +84,7 @@ flowchart LR
 
 - The Host is the sole Conversation-store writer and grain caller; other bounded contexts do not query its stores directly.
 - Queue delivery is at least once; stable IDs and grain acceptance make recovery idempotent.
-- Host forwards declared package assets from Contracts 0.11.0 to the existing Core validator, including decoded bytes, canonical path, hash and executable bit; invalid assets never reach dispatch.
+- Host forwards declared package assets from Contracts 0.11.0 to the existing Core validator, including decoded bytes, canonical path and hash (Contracts 0.14.0 carries no executable bit); invalid assets never reach dispatch.
 - Host independently validates a generic immutable package before queueing it and again at the grain boundary; malformed or inconsistent content cannot reach forge-runner/provider execution. Its temporary compatibility check permits at most one provider profile, `default` or `anthropic`, matching the current deployed Runner. Remove this check with the later Runner profile/materialization upgrade; Core's broader package validation alone does not prove current Runner compatibility.
 - Mission Conversation turn/attempt IDs, retry/cancel order, evaluation trace origins, and directory repair are Host-owned durable facts. The directory is metadata over canonical conversation state, not a Project store or transcript copy.
 - An evaluation records its declared profile only as provenance, then dispatches an immutable `NoHands` launch with no attachment or local capability declaration.

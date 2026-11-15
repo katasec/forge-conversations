@@ -115,15 +115,17 @@ public static class DurableMissionLaunchComparison
                     pair.First.Bytes.AsSpan().SequenceEqual(pair.Second.Bytes));
 }
 
+/// <summary>Where one Hands request stands. Each member keeps the number it had before 0.15.0,
+/// because code compiled against an older Contracts has those numbers built in; the deleted
+/// number 2 (awaiting tool confirmation) is never reused.</summary>
 public enum MissionHandsStatus
 {
-    [JsonStringEnumMemberName("attached")] Attached,
-    [JsonStringEnumMemberName("awaitingHands")] AwaitingHands,
-    [JsonStringEnumMemberName("awaitingToolConfirmation")] AwaitingToolConfirmation,
-    [JsonStringEnumMemberName("inFlight")] InFlight,
-    [JsonStringEnumMemberName("completed")] Completed,
-    [JsonStringEnumMemberName("cancelled")] Cancelled,
-    [JsonStringEnumMemberName("interrupted")] Interrupted,
+    [JsonStringEnumMemberName("attached")] Attached = 0,
+    [JsonStringEnumMemberName("awaitingHands")] AwaitingHands = 1,
+    [JsonStringEnumMemberName("inFlight")] InFlight = 3,
+    [JsonStringEnumMemberName("completed")] Completed = 4,
+    [JsonStringEnumMemberName("cancelled")] Cancelled = 5,
+    [JsonStringEnumMemberName("interrupted")] Interrupted = 6,
 }
 
 public enum MissionToolOutcome
@@ -186,8 +188,6 @@ public sealed record ClaimMissionHandsWorkResponse(
 public sealed record MissionHandsWorkItem(
     MissionHandsStatus Status, MissionHandsAttachment? Attachment, MissionToolRequest? Request,
     long? Sequence, string? Reason = null);
-public sealed record BeginMissionHandsConfirmationRequest(
-    Guid ConversationId, Guid AttachmentId, Guid ToolRequestId);
 public sealed record CancelMissionHandsAttemptRequest(
     Guid ConversationId, Guid AttachmentId, Guid TurnAttemptId, Guid ToolRequestId, string Reason);
 /// <summary>A fresh pending attachment terminalizes an unknown old in-flight operation. Host

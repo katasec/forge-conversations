@@ -98,7 +98,6 @@ public sealed class AzuriteFixture : IAsyncLifetime
                 sp.GetRequiredService<TableServiceClient>(), sp.GetRequiredService<ConversationStorageOptions>());
             return decorateEventStore is null ? real : decorateEventStore(real);
         });
-        builder.Services.AddSingleton<IProjectRunIndexStore, AzureTableProjectRunIndexStore>();
         builder.Services.AddSingleton<IProjectMissionConversationDirectoryStore, AzureTableProjectMissionConversationDirectoryStore>();
         builder.Services.AddSingleton<IConversationBodyStore, AzureBlobConversationBodyStore>();
         builder.Services.AddSingleton<ConversationBodyHydrator>();
@@ -191,8 +190,6 @@ public sealed class ConversationHostInstance(WebApplication app, Uri baseAddress
 
     /// <summary>This Host's Silo address — used to place and locate grains in two-silo tests.</summary>
     public SiloAddress SiloAddress => app.Services.GetRequiredService<ILocalSiloDetails>().SiloAddress;
-
-    public IProjectRunIndexStore ProjectRunIndexStore => app.Services.GetRequiredService<IProjectRunIndexStore>();
 
     public IProjectMissionConversationDirectoryStore MissionConversationDirectory =>
         app.Services.GetRequiredService<IProjectMissionConversationDirectoryStore>();

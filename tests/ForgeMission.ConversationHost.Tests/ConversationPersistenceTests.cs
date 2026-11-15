@@ -22,11 +22,11 @@ public class ConversationPersistenceTests(AzuriteFixture fixture)
 
     private static ConversationEvent UserMessage(ConversationAddress address, Guid runId, long sequence, string text = "hello")
         => new(Guid.NewGuid(), 1, address.ConversationId, runId, sequence, ConversationEventKind.UserMessage,
-               ConversationParticipant.User, null, text, null, null, null, null, null, null, DateTimeOffset.UtcNow);
+               ConversationParticipant.User, null, text, null, null, null, DateTimeOffset.UtcNow);
 
     private static ConversationEvent RunStatusEvent(ConversationAddress address, Guid runId, long sequence, ConversationRunStatus status)
         => new(Guid.NewGuid(), 1, address.ConversationId, runId, sequence, ConversationEventKind.RunStatus,
-               ConversationParticipant.Forge, null, null, null, null, null, null, null, status, DateTimeOffset.UtcNow);
+               ConversationParticipant.Forge, null, null, null, null, status, DateTimeOffset.UtcNow);
 
     private static ConversationTransition Transition(params ConversationEvent[] events) => new(
         [.. events.Select(e => new ConversationTransitionEvent(

@@ -38,7 +38,6 @@ var blobServiceClient = BuildBlobServiceClient(storageOptions);
 builder.Services.AddSingleton(tableServiceClient);
 builder.Services.AddSingleton(blobServiceClient);
 builder.Services.AddSingleton<IConversationEventStore, AzureTableConversationEventStore>();
-builder.Services.AddSingleton<IProjectRunIndexStore, AzureTableProjectRunIndexStore>();
 builder.Services.AddSingleton<IProjectMissionConversationDirectoryStore, AzureTableProjectMissionConversationDirectoryStore>();
 // Phase 54 Task 8: the one Blob seam (claim-check bodies) and the one hydration seam.
 builder.Services.AddSingleton<IConversationBodyStore, AzureBlobConversationBodyStore>();

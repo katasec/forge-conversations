@@ -10,39 +10,29 @@ namespace ForgeMission.ConversationHost.Tests;
 public class ConversationDeterministicIdsTests
 {
     [Fact]
-    public void Conversation_IsDeterministic()
+    public void MissionConversation_IsDeterministic_AndDistinctPerCommandId()
     {
         var commandId = Guid.NewGuid();
-        Assert.Equal(ConversationDeterministicIds.Conversation(commandId), ConversationDeterministicIds.Conversation(commandId));
+        Assert.Equal(ConversationDeterministicIds.MissionConversation(commandId), ConversationDeterministicIds.MissionConversation(commandId));
+        Assert.NotEqual(ConversationDeterministicIds.MissionConversation(Guid.NewGuid()), ConversationDeterministicIds.MissionConversation(Guid.NewGuid()));
     }
 
     [Fact]
-    public void Conversation_DifferentCommandId_ProducesDifferentId()
-    {
-        Assert.NotEqual(ConversationDeterministicIds.Conversation(Guid.NewGuid()), ConversationDeterministicIds.Conversation(Guid.NewGuid()));
-    }
-
-    [Fact]
-    public void InitialRun_IsDeterministic_AndDistinctFromConversation()
+    public void MissionTurnIds_AreDistinctFromOtherDeterministicIdMethods()
     {
         var commandId = Guid.NewGuid();
-        Assert.Equal(ConversationDeterministicIds.InitialRun(commandId), ConversationDeterministicIds.InitialRun(commandId));
-        Assert.NotEqual(ConversationDeterministicIds.InitialRun(commandId), ConversationDeterministicIds.Conversation(commandId));
+        Assert.NotEqual(ConversationDeterministicIds.MissionTurnAttempt(commandId), ConversationDeterministicIds.MissionTurn(commandId));
+        Assert.NotEqual(ConversationDeterministicIds.MissionTurnAttempt(commandId), ConversationDeterministicIds.MissionConversation(commandId));
+        Assert.NotEqual(ConversationDeterministicIds.MissionConversation(commandId), ConversationDeterministicIds.MissionHandsContinuation(commandId));
+        Assert.NotEqual(ConversationDeterministicIds.MissionTurnAttempt(commandId), ConversationDeterministicIds.Progress(commandId, 0));
     }
 
     [Fact]
-    public void Conversation_AndInitialRun_AreDistinctFromOtherDeterministicIdMethods()
+    public void MissionHandsContinuation_IsDeterministic()
     {
-        var commandId = Guid.NewGuid();
-        Assert.NotEqual(ConversationDeterministicIds.Conversation(commandId), ConversationDeterministicIds.Continuation(commandId));
-        Assert.NotEqual(ConversationDeterministicIds.InitialRun(commandId), ConversationDeterministicIds.Progress(commandId, 0));
-    }
-
-    [Fact]
-    public void Continuation_IsDeterministic()
-    {
-        var eventId = Guid.NewGuid();
-        Assert.Equal(ConversationDeterministicIds.Continuation(eventId), ConversationDeterministicIds.Continuation(eventId));
+        var toolRequestId = Guid.NewGuid();
+        Assert.Equal(ConversationDeterministicIds.MissionHandsContinuation(toolRequestId),
+            ConversationDeterministicIds.MissionHandsContinuation(toolRequestId));
     }
 
     [Fact]
@@ -66,9 +56,9 @@ public class ConversationDeterministicIdsTests
     public void ClientToolResult_IsDistinctFromOtherDeterministicIdMethods()
     {
         var id = Guid.NewGuid();
-        Assert.NotEqual(ConversationDeterministicIds.ClientToolResult(id), ConversationDeterministicIds.Continuation(id));
-        Assert.NotEqual(ConversationDeterministicIds.ClientToolResult(id), ConversationDeterministicIds.Conversation(id));
-        Assert.NotEqual(ConversationDeterministicIds.ClientToolResult(id), ConversationDeterministicIds.ToolRequest(id, 0));
+        Assert.NotEqual(ConversationDeterministicIds.ClientToolResult(id), ConversationDeterministicIds.MissionHandsContinuation(id));
+        Assert.NotEqual(ConversationDeterministicIds.ClientToolResult(id), ConversationDeterministicIds.MissionConversation(id));
+        Assert.NotEqual(ConversationDeterministicIds.ClientToolResult(id), ConversationDeterministicIds.MissionHandsRequest(id, id, 0));
     }
 
     [Fact]
@@ -83,14 +73,6 @@ public class ConversationDeterministicIdsTests
     {
         var commandId = Guid.NewGuid();
         Assert.NotEqual(ConversationDeterministicIds.Progress(commandId, 0), ConversationDeterministicIds.Progress(commandId, 1));
-    }
-
-    [Fact]
-    public void ToolRequest_IsDeterministic_AndDistinctFromProgress()
-    {
-        var commandId = Guid.NewGuid();
-        Assert.Equal(ConversationDeterministicIds.ToolRequest(commandId, 0), ConversationDeterministicIds.ToolRequest(commandId, 0));
-        Assert.NotEqual(ConversationDeterministicIds.ToolRequest(commandId, 0), ConversationDeterministicIds.Progress(commandId, 0));
     }
 
     [Fact]
@@ -113,7 +95,7 @@ public class ConversationDeterministicIdsTests
     public void EveryGeneratedId_CarriesVersion5AndRfc4122VariantBits(string seed)
     {
         var source = Guid.Parse($"{seed.GetHashCode():x8}-0000-0000-0000-000000000000");
-        var id = ConversationDeterministicIds.Continuation(source);
+        var id = ConversationDeterministicIds.MissionHandsContinuation(source);
         var bytes = id.ToByteArray();
 
         Assert.Equal(0x50, bytes[7] & 0xF0); // version nibble = 0101

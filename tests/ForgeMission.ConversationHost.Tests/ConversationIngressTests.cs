@@ -29,39 +29,10 @@ public class ConversationIngressTests(AzuriteFixture fixture)
             return await bus.SendAsync(name, body, type);
         }
 
-        // Legacy conversation: start, a follow-up blocked by the active run, a tool result it awaits.
-        var start = await Send(ConversationMessageNames.StartConversation,
-            new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), Json.StartConversationRequest);
-        Assert.Equal(201, start.Status);
-        var conversation = InMemoryIngress.Body(start, Json.StartConversationResponse);
-        var toolRequestId = await RequestToolAsync(host, conversation.ConversationId, conversation.RunId);
-
-        var toolResult = await Send(ConversationMessageNames.SubmitToolResult,
-            new SubmitToolResultRequest(conversation.ConversationId, Guid.NewGuid(), toolRequestId, "contents", false), Json.SubmitToolResultRequest);
-        Assert.Equal(202, toolResult.Status);
-        Assert.Equal(ConversationRunStatus.WaitingForTool, InMemoryIngress.Body(toolResult, Json.SubmitToolResultResponse).Status);
-
-        var followup = await Send(ConversationMessageNames.SubmitConversationCommand,
-            new SubmitConversationCommandRequest(conversation.ConversationId, Guid.NewGuid(), "more"), Json.SubmitConversationCommandRequest);
-        Assert.Equal(409, followup.Status);
-        Assert.Equal("commandConflict", followup.Error!.Code);
-
-        // Project Mission: container, then one run.
-        var projectId = Guid.NewGuid();
-        var container = await Send(ConversationMessageNames.CreateProjectMissionContainer,
-            new CreateProjectMissionContainerRequest(projectId, ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "goal"),
-            Json.CreateProjectMissionContainerRequest);
-        Assert.Equal(201, container.Status);
-        var containerId = InMemoryIngress.Body(container, Json.CreateProjectMissionContainerResponse).ContainerId;
-        var run = await Send(ConversationMessageNames.StartProjectMissionRun,
-            new StartProjectMissionRunRequest(containerId, Guid.NewGuid(), ProjectMissionNames.Naive, "task"), Json.StartProjectMissionRunRequest);
-        Assert.Equal(202, run.Status);
-        Assert.Equal(containerId, InMemoryIngress.Body(run, Json.StartProjectMissionRunResponse).ContainerId);
-
-        // Mission Conversation with hands: create, attach, a turn, the hands lifecycle, cancel, retry.
+        // Mission Conversation with hands: create, attach, a turn, the hands lifecycle, cancel.
         var launch = TestLaunches.Launch(MissionHandsProfile.ProjectWorkspace);
         var created = await Send(ConversationMessageNames.CreateMissionConversation,
-            new CreateMissionConversationRequest(projectId, Guid.NewGuid(), launch), Json.CreateMissionConversationRequest);
+            new CreateMissionConversationRequest(Guid.NewGuid(), Guid.NewGuid(), launch), Json.CreateMissionConversationRequest);
         Assert.Equal(201, created.Status);
         var missionConversation = InMemoryIngress.Body(created, Json.CreateMissionConversationResponse).ConversationId;
 
@@ -76,6 +47,10 @@ public class ConversationIngressTests(AzuriteFixture fixture)
             new SubmitMissionTurnRequest(missionConversation, Guid.NewGuid(), "hello"), Json.SubmitMissionTurnRequest);
         Assert.Equal(202, turn.Status);
         var accepted = InMemoryIngress.Body(turn, Json.SubmitMissionTurnResponse);
+        var blocked = await Send(ConversationMessageNames.SubmitMissionTurn,
+            new SubmitMissionTurnRequest(missionConversation, Guid.NewGuid(), "more"), Json.SubmitMissionTurnRequest);
+        Assert.Equal(409, blocked.Status);
+        Assert.Equal("runAlreadyActive", blocked.Error!.Code);
 
         var claimed = await Send(ConversationMessageNames.ClaimMissionHandsWork,
             new ClaimMissionHandsWorkRequest(missionConversation, attachment, session), Json.ClaimMissionHandsWorkRequest);
@@ -83,8 +58,6 @@ public class ConversationIngressTests(AzuriteFixture fixture)
         Assert.Null(InMemoryIngress.Body(claimed, Json.MissionHandsWorkItem).Request); // Nothing outstanding yet.
 
         var unknownTool = Guid.NewGuid();
-        await AssertHandsConflictAsync(await Send(ConversationMessageNames.BeginMissionHandsConfirmation,
-            new BeginMissionHandsConfirmationRequest(missionConversation, attachment, unknownTool), Json.BeginMissionHandsConfirmationRequest));
         await AssertHandsConflictAsync(await Send(ConversationMessageNames.SubmitMissionHandsResult,
             new SubmitMissionToolResultRequest(missionConversation, attachment, accepted.TurnAttemptId, Guid.NewGuid(), unknownTool,
                 MissionToolOutcome.Succeeded, "x", null), Json.SubmitMissionToolResultRequest));
@@ -103,20 +76,6 @@ public class ConversationIngressTests(AzuriteFixture fixture)
         Assert.Equal(202, cancelled.Status);
         Assert.Equal(accepted.TurnId, InMemoryIngress.Body(cancelled, Json.CancelMissionTurnResponse).TurnId);
 
-        var retried = await Send(ConversationMessageNames.RetryMissionTurn,
-            new RetryMissionTurnRequest(missionConversation, accepted.TurnId, Guid.NewGuid()), Json.RetryMissionTurnRequest);
-        Assert.Equal(202, retried.Status);
-        Assert.Equal(accepted.TurnId, InMemoryIngress.Body(retried, Json.SubmitMissionTurnResponse).TurnId);
-
-        // Hidden evaluation.
-        var evaluation = TestLaunches.Evaluation(projectId);
-        var evaluated = await Send(ConversationMessageNames.StartEvaluation, evaluation, Json.StartEvaluationRequest);
-        Assert.Equal(202, evaluated.Status);
-        // B13: the reply carries ids and status only; the projection is a query.
-        var evaluationReply = InMemoryIngress.Body(evaluated, Json.StartEvaluationResponse);
-        Assert.Equal(evaluation.EvaluationResultId, evaluationReply.EvaluationResultId);
-        Assert.Equal(ConversationDeterministicIds.EvaluationConversation(evaluation.EvaluationResultId), evaluationReply.ConversationId);
-
         // Raw AMQP content staging is exercised by MissionInputAdmissionTests, not this JSON DTO path.
         Assert.Equal(ConversationMessageNames.All.Where(name => name != ConversationMessageNames.StageMissionContentChunk)
             .OrderBy(n => n), seen.Distinct().OrderBy(n => n));
@@ -129,13 +88,14 @@ public class ConversationIngressTests(AzuriteFixture fixture)
     {
         await using var host = await fixture.StartHostAsync();
         var bus = new InMemoryIngress(host);
-        var request = new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []);
+        var request = new SubmitMissionTurnRequest(await host.CreateMissionConversationAsync(), Guid.NewGuid(), "goal");
 
-        var first = await bus.SendAsync(ConversationMessageNames.StartConversation, request, Json.StartConversationRequest);
-        var redelivered = await bus.SendAsync(ConversationMessageNames.StartConversation, request, Json.StartConversationRequest);
+        var first = await bus.SendAsync(ConversationMessageNames.SubmitMissionTurn, request, Json.SubmitMissionTurnRequest);
+        var redelivered = await bus.SendAsync(ConversationMessageNames.SubmitMissionTurn, request, Json.SubmitMissionTurnRequest);
 
+        Assert.Equal(202, first.Status);
         Assert.Equal(first, redelivered);
-        Assert.Single(host.Dispatcher.Sent);
+        Assert.Equal(request.CommandId, Assert.Single(host.Dispatcher.Sent).Command.CommandId);
     }
 
     [Fact]
@@ -144,17 +104,17 @@ public class ConversationIngressTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var bus = new InMemoryIngress(host);
         var valid = BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(
-            new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), Json.StartConversationRequest));
+            new CancelMissionTurnRequest(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()), Json.CancelMissionTurnRequest));
 
-        await AssertPoisonAsync(bus, InMemoryIngress.Message(valid, ConversationMessageNames.StartConversation, member: null), "missingMember", "memberRequired");
-        await AssertPoisonAsync(bus, InMemoryIngress.Message(valid, ConversationMessageNames.StartConversation, Guid.Empty), "missingMember", "memberRequired");
+        await AssertPoisonAsync(bus, InMemoryIngress.Message(valid, ConversationMessageNames.CancelMissionTurn, member: null), "missingMember", "memberRequired");
+        await AssertPoisonAsync(bus, InMemoryIngress.Message(valid, ConversationMessageNames.CancelMissionTurn, Guid.Empty), "missingMember", "memberRequired");
         await AssertPoisonAsync(bus, InMemoryIngress.Message(valid, "DropDatabase", TestMembers.Owner), "unknownMessage", "unknownMessage");
         await AssertPoisonAsync(bus, InMemoryIngress.Message(valid, messageName: null, TestMembers.Owner), "unknownMessage", "unknownMessage");
-        await AssertPoisonAsync(bus, InMemoryIngress.Message(BinaryData.FromString("not json"), ConversationMessageNames.StartConversation, TestMembers.Owner),
+        await AssertPoisonAsync(bus, InMemoryIngress.Message(BinaryData.FromString("not json"), ConversationMessageNames.CancelMissionTurn, TestMembers.Owner),
             "invalidBody", "invalidRequest");
 
         var (noSession, reply) = await bus.SendRawAsync(
-            InMemoryIngress.Message(valid, ConversationMessageNames.StartConversation, TestMembers.Owner, replySession: null));
+            InMemoryIngress.Message(valid, ConversationMessageNames.CancelMissionTurn, TestMembers.Owner, replySession: null));
         Assert.Equal(new ConversationIngressResult(ConversationIngressOutcome.DeadLettered, "missingReplySession"), noSession);
         Assert.Null(reply);
 
@@ -167,31 +127,30 @@ public class ConversationIngressTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var bus = new InMemoryIngress(host);
 
-        // A legacy start and its tool-result resume (two segments of one run).
-        var start = InMemoryIngress.Body(await bus.SendAsync(ConversationMessageNames.StartConversation,
-            new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), Json.StartConversationRequest), Json.StartConversationResponse);
-        var toolRequestId = await RequestToolAsync(host, start.ConversationId, start.RunId);
-        Assert.Equal(202, (await bus.SendAsync(ConversationMessageNames.SubmitToolResult,
-            new SubmitToolResultRequest(start.ConversationId, Guid.NewGuid(), toolRequestId, "contents", false), Json.SubmitToolResultRequest)).Status);
+        // A Mission Conversation turn and its hands-result resume (two segments of one run).
+        var launch = TestLaunches.Launch(MissionHandsProfile.ProjectWorkspace);
+        var conversationId = await host.CreateMissionConversationAsync(launch: launch);
+        var address = TestMembers.Address(conversationId);
+        var attachment = new AttachMissionHandsRequest(conversationId, Guid.NewGuid(), Guid.NewGuid(), launch);
+        Assert.Equal(200, (await bus.SendAsync(ConversationMessageNames.AttachMissionHands, attachment, Json.AttachMissionHandsRequest)).Status);
+        var commandId = Guid.NewGuid();
+        var turn = await host.SubmitTurnAsync(conversationId, commandId: commandId);
+        var request = new MissionToolRequest(ConversationDeterministicIds.MissionHandsRequest(conversationId, commandId, 0),
+            conversationId, commandId, "Durable", "Researcher", "call", "Read", JsonDocument.Parse("{}").RootElement.Clone());
+        Assert.Equal(ConversationProgressOutcome.Appended, (await host.GetConversationGrain(address).RecordProgressAsync(
+            new ConversationProgressInput(JsonSerializer.Serialize(await fixture.PauseAsync(address, request, turn.TurnAttemptId, "saved"),
+                Json.ConversationProgress)))).Outcome);
+        Assert.Equal(200, (await bus.SendAsync(ConversationMessageNames.ClaimMissionHandsWork,
+            new ClaimMissionHandsWorkRequest(conversationId, attachment.AttachmentId, attachment.ApplicationSessionId), Json.ClaimMissionHandsWorkRequest)).Status);
+        Assert.Equal(200, (await bus.SendAsync(ConversationMessageNames.SubmitMissionHandsResult,
+            new SubmitMissionToolResultRequest(conversationId, attachment.AttachmentId, commandId, Guid.NewGuid(), request.ToolRequestId,
+                MissionToolOutcome.Succeeded, "contents", null), Json.SubmitMissionToolResultRequest)).Status);
 
-        // A Project run, a Mission Conversation turn, and an evaluation.
-        var projectId = Guid.NewGuid();
-        var container = InMemoryIngress.Body(await bus.SendAsync(ConversationMessageNames.CreateProjectMissionContainer,
-            new CreateProjectMissionContainerRequest(projectId, ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "goal"),
-            Json.CreateProjectMissionContainerRequest), Json.CreateProjectMissionContainerResponse);
-        Assert.Equal(202, (await bus.SendAsync(ConversationMessageNames.StartProjectMissionRun,
-            new StartProjectMissionRunRequest(container.ContainerId, Guid.NewGuid(), ProjectMissionNames.Janus, "task"),
-            Json.StartProjectMissionRunRequest)).Status);
-        var missionConversation = InMemoryIngress.Body(await bus.SendAsync(ConversationMessageNames.CreateMissionConversation,
-            new CreateMissionConversationRequest(projectId, Guid.NewGuid(), TestLaunches.Launch(MissionHandsProfile.NoHands)),
-            Json.CreateMissionConversationRequest), Json.CreateMissionConversationResponse);
-        Assert.Equal(202, (await bus.SendAsync(ConversationMessageNames.SubmitMissionTurn,
-            new SubmitMissionTurnRequest(missionConversation.ConversationId, Guid.NewGuid(), "hello"), Json.SubmitMissionTurnRequest)).Status);
-        Assert.Equal(202, (await bus.SendAsync(ConversationMessageNames.StartEvaluation,
-            TestLaunches.Evaluation(projectId), Json.StartEvaluationRequest)).Status);
+        // A turn of a second Mission Conversation.
+        await host.StartRunAsync();
 
         var sent = host.Dispatcher.Sent;
-        Assert.Equal(5, sent.Count); // start, its tool-result resume, the Project run, the turn, the evaluation.
+        Assert.Equal(3, sent.Count); // the turn, its hands-result resume, the second conversation's turn.
         Assert.Contains(sent, s => s.Command.Kind == ConversationCommandKind.ContinueAfterTool);
         Assert.All(sent, s =>
         {
@@ -214,21 +173,5 @@ public class ConversationIngressTests(AzuriteFixture fixture)
         Assert.Equal(409, reply.Status);
         Assert.Equal("missionHandsConflict", reply.Error!.Code);
         return Task.CompletedTask;
-    }
-
-    /// <summary>Records a runner tool request on the owner's conversation, as the progress queue would.</summary>
-    internal static async Task<Guid> RequestToolAsync(ConversationHostInstance host, Guid conversationId, Guid runId)
-    {
-        var toolRequestId = Guid.NewGuid();
-        var eventId = Guid.NewGuid();
-        var arguments = await host.PutAsync(TestMembers.Address(conversationId), eventId, ConversationBodyFields.Arguments,
-            """{"path":"mission/notes.md"}""");
-        var requested = new ConversationProgress(
-            eventId, conversationId, runId, ConversationEventKind.ToolRequested,
-            ConversationParticipant.Implementer, 1, null, null, null,
-            new ConversationToolRequestWire(toolRequestId, "read_file", arguments), null, null, null, DateTimeOffset.UtcNow);
-        await host.GetConversationGrain(TestMembers.Address(conversationId))
-            .RecordProgressAsync(new ConversationProgressInput(JsonSerializer.Serialize(requested, Json.ConversationProgress)));
-        return toolRequestId;
     }
 }

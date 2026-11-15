@@ -6,7 +6,7 @@
     <IsAotCompatible>true</IsAotCompatible>
     <IsPackable>true</IsPackable>
     <PackageId>Katasec.Forge.Conversations.Contracts</PackageId>
-    <Version>0.14.0</Version>
+    <Version>0.15.0</Version>
     <Authors>Katasec</Authors>
     <Description>Versioned, transport-neutral contracts for durable Forge conversations.</Description>
     <PackageTags>forge;conversations;durable;contracts;aot</PackageTags>

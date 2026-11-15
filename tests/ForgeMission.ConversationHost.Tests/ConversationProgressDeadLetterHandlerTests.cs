@@ -99,8 +99,7 @@ public class ConversationProgressDeadLetterHandlerTests(AzuriteFixture fixture)
         var handler = new ConversationProgressDeadLetterHandler(host.GrainFactory);
 
         var address = new ConversationAddress("dev", Guid.NewGuid());
-        var runId = Guid.NewGuid();
-        await AcceptStartCommandAsync(host, address, runId);
+        var runId = await StartRunAsync(host, address);
 
         var eventId = Guid.NewGuid();
         var progress = ValidProgress(address.ConversationId, runId, eventId);
@@ -130,8 +129,7 @@ public class ConversationProgressDeadLetterHandlerTests(AzuriteFixture fixture)
         var handler = new ConversationProgressDeadLetterHandler(host.GrainFactory);
 
         var address = new ConversationAddress("dev", Guid.NewGuid());
-        var actualRunId = Guid.NewGuid();
-        await AcceptStartCommandAsync(host, address, actualRunId);
+        var actualRunId = await StartRunAsync(host, address);
 
         // A different RunId than the conversation's actual active run — the grain's own
         // "Progress does not match this conversation's active run" rejection, exercised for real.
@@ -150,14 +148,7 @@ public class ConversationProgressDeadLetterHandlerTests(AzuriteFixture fixture)
         Assert.NotNull(result.FailedFactRejectionReason);
     }
 
-    private async Task AcceptStartCommandAsync(ConversationHostInstance host, ConversationAddress address, Guid runId)
-    {
-        var grain = host.GetConversationGrain(address);
-        var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus",
-            await fixture.BodyAsync(address, "goal"), [], null);
-        var json = System.Text.Json.JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand);
-        var result = await grain.AcceptCommandAsync(new ConversationCommandInput(json));
-        Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);
-    }
+    /// <summary>Starts a Mission Conversation run at <paramref name="address"/>; returns its run id.</summary>
+    private async Task<Guid> StartRunAsync(ConversationHostInstance host, ConversationAddress address) =>
+        (await fixture.StartRunAsync(host, address)).RunId!.Value;
 }

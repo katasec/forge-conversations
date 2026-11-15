@@ -114,29 +114,28 @@ public class MissionProducedFilesIntegrationTests(AzuriteFixture fixture)
 
     private async Task<Setup> StartAsync(ConversationHostInstance host)
     {
-        var address = new ConversationAddress("dev", Guid.NewGuid());
+        // The progress messages below carry tenant "dev", so the Mission Conversation lives there.
+        var address = new ConversationAddress("dev", ConversationDeterministicIds.MissionConversation(Guid.NewGuid()));
         var launch = TestLaunches.Launch(MissionHandsProfile.ProjectWorkspace);
-        var command = new ConversationCommand(Guid.NewGuid(), address.ConversationId, RunId, ConversationCommandKind.StartMission,
-            "Durable", await fixture.BodyAsync(address, "goal"), [], null, Launch: launch);
         var grain = host.GetConversationGrain(address);
-        Assert.Equal(ConversationCommandOutcome.Accepted, (await grain.AcceptCommandAsync(new(JsonSerializer.Serialize(command,
-            ConversationContractsJsonContext.Default.ConversationCommand)))).Outcome);
+        var runId = (await fixture.StartRunAsync(grain, address, launch: launch)).RunId!.Value;
+        var command = Assert.Single(host.Dispatcher.Sent).Command;
         var attachment = new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), launch);
         Assert.True((await grain.AttachMissionHandsAsync(Input(JsonSerializer.Serialize(attachment,
             ConversationContractsJsonContext.Default.AttachMissionHandsRequest)))).Accepted);
-        var file = File();
+        var file = File(runId: runId);
         file = file with { Content = file.Content with { ByteLength = 3, Sha256 = ConversationBodies.Sha256Hex(new byte[] { 0, 255, 128 }) } };
-        return new(address, command, attachment, file);
+        return new(address, runId, command, attachment, file);
     }
 
     private static async Task OutputAsync(ConversationHostInstance host, Setup setup, int attempt = 1)
     {
         var slot = MissionProducedFiles.OutputPathSlot(setup.File.RelativePath)!;
-        var chunk = new MissionContentChunkEnvelope(setup.Address.ConversationId, RunId, slot, setup.File.Content, 0, 1, new byte[] { 0, 255, 128 });
+        var chunk = new MissionContentChunkEnvelope(setup.Address.ConversationId, setup.RunId, slot, setup.File.Content, 0, 1, new byte[] { 0, 255, 128 });
         var handler = Handler(host);
         Assert.Equal(ConversationProgressHandlingOutcome.Applied, (await handler.HandleAsync(
             ConversationProgressMessageClassifierTests.ContentMessage(chunk), default)).Outcome);
-        var progress = new ConversationProgress(Guid.NewGuid(), setup.Address.ConversationId, RunId, ConversationEventKind.Artifact,
+        var progress = new ConversationProgress(Guid.NewGuid(), setup.Address.ConversationId, setup.RunId, ConversationEventKind.Artifact,
             ConversationParticipant.Forge, attempt, null, null, null, null, null,
             new(setup.File.Content.ContentId.ToString("N"), setup.File.Content.ContentType, null, setup.File.Content, setup.File.RelativePath), null, DateTimeOffset.UtcNow);
         Assert.Equal(ConversationProgressHandlingOutcome.Applied, (await handler.HandleAsync(Message(progress), default)).Outcome);
@@ -147,7 +146,7 @@ public class MissionProducedFilesIntegrationTests(AzuriteFixture fixture)
         var id = ConversationDeterministicIds.MissionHandsRequest(setup.Address.ConversationId, setup.Command.CommandId, 0);
         var request = new MissionToolRequest(id, setup.Address.ConversationId, setup.Command.CommandId, "Durable", "Researcher",
             "call", "Read", JsonSerializer.Deserialize("{}", ConversationContractsJsonContext.Default.JsonElement));
-        var pause = await fixture.PauseAsync(setup.Address, request, RunId, "opaque");
+        var pause = await fixture.PauseAsync(setup.Address, request, setup.RunId, "opaque");
         if (manifest is null) return pause;
         var body = ConversationBodies.Create(id, ConversationBodyFields.MissionProducedFiles, manifest);
         if (stage) await TestBodies.StageAsync(host.Bodies, setup.Address, body);
@@ -162,5 +161,5 @@ public class MissionProducedFilesIntegrationTests(AzuriteFixture fixture)
         body: BinaryData.FromString(JsonSerializer.Serialize(progress, ConversationContractsJsonContext.Default.ConversationProgress)),
         messageId: progress.EventId.ToString("N"), sessionId: progress.ConversationId.ToString("N"),
         properties: new Dictionary<string, object> { ["tenant_id"] = "dev" });
-    private sealed record Setup(ConversationAddress Address, ConversationCommand Command, AttachMissionHandsRequest Attachment, MissionProducedFile File);
+    private sealed record Setup(ConversationAddress Address, Guid RunId, ConversationCommand Command, AttachMissionHandsRequest Attachment, MissionProducedFile File);
 }

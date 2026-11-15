@@ -27,17 +27,13 @@ public class OwnerScopingTests(AzuriteFixture fixture)
         // Queries: the owner reads each one; the second member gets 404 on each.
         string[] queries =
         [
-            $"/conversations/{owned.Conversation}",
-            $"/conversations/{owned.Conversation}/events",
-            $"/evaluations/{owned.EvaluationResultId}",
-            $"/conversations/{owned.Container}/runs",
-            $"/conversations/{owned.Container}/runs/{owned.Run}",
-            $"/conversations/{owned.Container}/runs/{owned.Run}/events",
-            $"/conversations/{owned.Container}/project-commands/{owned.RunCommand}",
+            $"/conversations/{owned.MissionConversation}",
+            $"/conversations/{owned.MissionConversation}/events",
         ];
         foreach (var query in queries)
         {
-            if (!query.EndsWith("/events", StringComparison.Ordinal) || query.Contains("/runs/", StringComparison.Ordinal))
+            // The events route is a live stream, so only the snapshot is read to completion by the owner.
+            if (!query.EndsWith("/events", StringComparison.Ordinal))
                 Assert.Equal(HttpStatusCode.OK, (await owner.GetAsync(query)).StatusCode);
             Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync(query)).StatusCode);
         }
@@ -53,16 +49,8 @@ public class OwnerScopingTests(AzuriteFixture fixture)
         // Commands on an existing id, over the bus as the second member: every one is not found.
         var bus = new InMemoryIngress(host);
         var tool = Guid.NewGuid();
-        await AssertNotFoundAsync(bus, ConversationMessageNames.SubmitConversationCommand,
-            new SubmitConversationCommandRequest(owned.Conversation, Guid.NewGuid(), "hi"), Json.SubmitConversationCommandRequest);
-        await AssertNotFoundAsync(bus, ConversationMessageNames.SubmitToolResult,
-            new SubmitToolResultRequest(owned.Conversation, Guid.NewGuid(), owned.ToolRequest, "x", false), Json.SubmitToolResultRequest);
-        await AssertNotFoundAsync(bus, ConversationMessageNames.StartProjectMissionRun,
-            new StartProjectMissionRunRequest(owned.Container, Guid.NewGuid(), ProjectMissionNames.Naive, "task"), Json.StartProjectMissionRunRequest);
         await AssertNotFoundAsync(bus, ConversationMessageNames.SubmitMissionTurn,
             new SubmitMissionTurnRequest(owned.MissionConversation, Guid.NewGuid(), "hi"), Json.SubmitMissionTurnRequest);
-        await AssertNotFoundAsync(bus, ConversationMessageNames.RetryMissionTurn,
-            new RetryMissionTurnRequest(owned.MissionConversation, owned.Turn, Guid.NewGuid()), Json.RetryMissionTurnRequest);
         await AssertNotFoundAsync(bus, ConversationMessageNames.CancelMissionTurn,
             new CancelMissionTurnRequest(owned.MissionConversation, owned.Turn, owned.TurnAttempt, Guid.NewGuid()), Json.CancelMissionTurnRequest);
         await AssertNotFoundAsync(bus, ConversationMessageNames.AttachMissionHands,
@@ -74,8 +62,6 @@ public class OwnerScopingTests(AzuriteFixture fixture)
                 MissionToolOutcome.Succeeded, "x", null), Json.SubmitMissionToolResultRequest);
         await AssertNotFoundAsync(bus, ConversationMessageNames.ClaimMissionHandsWork,
             new ClaimMissionHandsWorkRequest(owned.MissionConversation, owned.Attachment, owned.Session), Json.ClaimMissionHandsWorkRequest);
-        await AssertNotFoundAsync(bus, ConversationMessageNames.BeginMissionHandsConfirmation,
-            new BeginMissionHandsConfirmationRequest(owned.MissionConversation, owned.Attachment, tool), Json.BeginMissionHandsConfirmationRequest);
         await AssertNotFoundAsync(bus, ConversationMessageNames.CancelMissionHandsAttempt,
             new CancelMissionHandsAttemptRequest(owned.MissionConversation, owned.Attachment, owned.TurnAttempt, tool, "stop"),
             Json.CancelMissionHandsAttemptRequest);
@@ -91,23 +77,26 @@ public class OwnerScopingTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var bus = new InMemoryIngress(host);
         var projectId = Guid.NewGuid();
-        var create = new CreateProjectMissionContainerRequest(projectId, ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "goal");
-        var ownerContainer = InMemoryIngress.Body(await bus.SendAsync(ConversationMessageNames.CreateProjectMissionContainer, create,
-            Json.CreateProjectMissionContainerRequest), Json.CreateProjectMissionContainerResponse).ContainerId;
-        Assert.Equal(202, (await bus.SendAsync(ConversationMessageNames.StartProjectMissionRun,
-            new StartProjectMissionRunRequest(ownerContainer, Guid.NewGuid(), ProjectMissionNames.Naive, "task"), Json.StartProjectMissionRunRequest)).Status);
-        var ownerEvents = (await host.GetConversationGrain(TestMembers.Address(ownerContainer)).ReadAfterAsync(0)).EventJson.Length;
+        var create = new CreateMissionConversationRequest(projectId, Guid.NewGuid(), TestLaunches.Launch(MissionHandsProfile.NoHands));
+        var ownerConversation = InMemoryIngress.Body(await bus.SendAsync(ConversationMessageNames.CreateMissionConversation, create,
+            Json.CreateMissionConversationRequest), Json.CreateMissionConversationResponse).ConversationId;
+        await host.SubmitTurnAsync(ownerConversation);
+        var ownerEvents = (await host.GetConversationGrain(TestMembers.Address(ownerConversation)).ReadAfterAsync(0)).EventJson.Length;
 
-        var otherCreate = await bus.SendAsync(ConversationMessageNames.CreateProjectMissionContainer, create,
-            Json.CreateProjectMissionContainerRequest, TestMembers.Other);
+        var otherCreate = await bus.SendAsync(ConversationMessageNames.CreateMissionConversation, create,
+            Json.CreateMissionConversationRequest, TestMembers.Other);
         Assert.Equal(201, otherCreate.Status);
-        Assert.Equal(0, InMemoryIngress.Body(otherCreate, Json.CreateProjectMissionContainerResponse).AcceptedSequence); // A fresh container.
+        var otherConversation = InMemoryIngress.Body(otherCreate, Json.CreateMissionConversationResponse);
+        Assert.Equal(ownerConversation, otherConversation.ConversationId); // The same id, in the second member's own space.
+        Assert.Equal(0, otherConversation.AcceptedSequence); // A fresh conversation.
 
-        Assert.Equal(ownerEvents, (await host.GetConversationGrain(TestMembers.Address(ownerContainer)).ReadAfterAsync(0)).EventJson.Length);
+        Assert.Equal(ownerEvents, (await host.GetConversationGrain(TestMembers.Address(ownerConversation)).ReadAfterAsync(0)).EventJson.Length);
         using var owner = TestMembers.Client(host);
         using var other = TestMembers.Client(host, TestMembers.Other);
-        Assert.Single((await owner.GetFromJsonAsync($"/conversations/{ownerContainer}/runs", Json.ProjectRunPage))!.Runs);
-        Assert.Empty((await other.GetFromJsonAsync($"/conversations/{ownerContainer}/runs", Json.ProjectRunPage))!.Runs);
+        Assert.Equal(ownerEvents, (await owner.GetFromJsonAsync($"/conversations/{ownerConversation}", Json.GetConversationResponse))!.Snapshot.LastSequence);
+        Assert.Equal(0, (await other.GetFromJsonAsync($"/conversations/{ownerConversation}", Json.GetConversationResponse))!.Snapshot.LastSequence);
+        Assert.Single((await owner.GetFromJsonAsync($"/mission-conversations/{projectId}", Json.ListMissionConversationsResponse))!.Conversations);
+        Assert.Single((await other.GetFromJsonAsync($"/mission-conversations/{projectId}", Json.ListMissionConversationsResponse))!.Conversations);
     }
 
     [Fact]
@@ -140,42 +129,23 @@ public class OwnerScopingTests(AzuriteFixture fixture)
     }
 
     private sealed record OwnedState(
-        Guid Conversation, Guid ToolRequest, Guid ProjectId, Guid Container, Guid Run, Guid RunCommand,
-        Guid MissionConversation, DurableMissionLaunch Launch, Guid Attachment, Guid Session, Guid Turn, Guid TurnAttempt,
-        Guid EvaluationResultId, int DispatchedBefore);
+        Guid ProjectId, Guid MissionConversation, DurableMissionLaunch Launch, Guid Attachment, Guid Session, Guid Turn, Guid TurnAttempt,
+        int DispatchedBefore);
 
-    /// <summary>One of each kind of conversation, all owned by <see cref="TestMembers.Owner"/>.</summary>
+    /// <summary>A Mission Conversation with hands attached and a turn running, owned by <see cref="TestMembers.Owner"/>.</summary>
     private static async Task<OwnedState> OwnedStateAsync(ConversationHostInstance host)
     {
         var bus = new InMemoryIngress(host);
-        var start = InMemoryIngress.Body(await bus.SendAsync(ConversationMessageNames.StartConversation,
-            new StartConversationRequest(Guid.NewGuid(), "Janus", "goal", []), Json.StartConversationRequest), Json.StartConversationResponse);
-        var toolRequest = await ConversationIngressTests.RequestToolAsync(host, start.ConversationId, start.RunId);
-
         var projectId = Guid.NewGuid();
-        var container = InMemoryIngress.Body(await bus.SendAsync(ConversationMessageNames.CreateProjectMissionContainer,
-            new CreateProjectMissionContainerRequest(projectId, ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), "goal"),
-            Json.CreateProjectMissionContainerRequest), Json.CreateProjectMissionContainerResponse).ContainerId;
-        var runCommand = Guid.NewGuid();
-        var run = InMemoryIngress.Body(await bus.SendAsync(ConversationMessageNames.StartProjectMissionRun,
-            new StartProjectMissionRunRequest(container, runCommand, ProjectMissionNames.Naive, "task"), Json.StartProjectMissionRunRequest),
-            Json.StartProjectMissionRunResponse).RunId;
-
         var launch = TestLaunches.Launch(MissionHandsProfile.ProjectWorkspace);
-        var missionConversation = InMemoryIngress.Body(await bus.SendAsync(ConversationMessageNames.CreateMissionConversation,
-            new CreateMissionConversationRequest(projectId, Guid.NewGuid(), launch), Json.CreateMissionConversationRequest),
-            Json.CreateMissionConversationResponse).ConversationId;
+        var missionConversation = await host.CreateMissionConversationAsync(launch: launch, projectId: projectId);
         var attachment = Guid.NewGuid();
         var session = Guid.NewGuid();
         Assert.Equal(200, (await bus.SendAsync(ConversationMessageNames.AttachMissionHands,
             new AttachMissionHandsRequest(missionConversation, attachment, session, launch), Json.AttachMissionHandsRequest)).Status);
-        var turn = InMemoryIngress.Body(await bus.SendAsync(ConversationMessageNames.SubmitMissionTurn,
-            new SubmitMissionTurnRequest(missionConversation, Guid.NewGuid(), "hello"), Json.SubmitMissionTurnRequest), Json.SubmitMissionTurnResponse);
+        var turn = await host.SubmitTurnAsync(missionConversation, "hello");
 
-        var evaluation = TestLaunches.Evaluation(projectId);
-        Assert.Equal(202, (await bus.SendAsync(ConversationMessageNames.StartEvaluation, evaluation, Json.StartEvaluationRequest)).Status);
-
-        return new OwnedState(start.ConversationId, toolRequest, projectId, container, run, runCommand, missionConversation, launch,
-            attachment, session, turn.TurnId, turn.TurnAttemptId, evaluation.EvaluationResultId, host.Dispatcher.Sent.Count);
+        return new OwnedState(projectId, missionConversation, launch, attachment, session, turn.TurnId, turn.TurnAttemptId,
+            host.Dispatcher.Sent.Count);
     }
 }

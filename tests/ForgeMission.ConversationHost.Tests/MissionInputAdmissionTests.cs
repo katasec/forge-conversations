@@ -272,7 +272,7 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
     }
 
     [Fact]
-    public async Task RetryAndLostDispatch_PreserveOriginalArtifactOwnershipAndCommand()
+    public async Task LostDispatch_PreservesOriginalArtifactOwnershipAndCommand()
     {
         await using var host = await fixture.StartHostAsync();
         var conversation = await CreateAsync(host);
@@ -286,20 +286,11 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
         Assert.Single((await host.EventStore.ReadStateAsync(address, default)).State.OwedDispatches);
         var accepted = Accepted(await SubmitAsync(host, request));
         var original = Assert.Single(host.Dispatcher.Sent).Command;
-        var grain = host.GetConversationGrain(address);
-        var completed = new ConversationProgress(Guid.NewGuid(), conversation, accepted.TurnAttemptId,
-            ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, null, null, null, null, null,
-            ConversationRunStatus.Failed, DateTimeOffset.UtcNow);
-        await grain.RecordProgressAsync(new(JsonSerializer.Serialize(completed, Json.ConversationProgress)));
-        // A new retry id cannot own the original deterministic artifact identity.
-        var retry = await host.Commands.RetryMissionTurnAsync(TestMembers.Owner, new(conversation, accepted.TurnId, Guid.NewGuid()));
-        Assert.Equal(202, retry.Status);
-        var retried = host.Dispatcher.Sent[^1].Command;
-        Assert.Equal(original.Goal, retried.Goal);
-        Assert.Equal(original.NamedInputs, retried.NamedInputs);
-        Assert.Equal(original.Workspace, retried.Workspace);
-        Assert.NotEqual(original.CommandId, retried.CommandId);
-        Assert.Equal(reference, JsonSerializer.Deserialize(await host.Bodies.ReadAsync(address, retried.NamedInputs!, default),
+        // The redelivered turn is the duplicate: it resends the original command, which still owns
+        // the original deterministic artifact identity.
+        Assert.Equal(ConversationDeterministicIds.MissionTurnAttempt(command), accepted.TurnAttemptId);
+        Assert.Equal(command, original.CommandId);
+        Assert.Equal(reference, JsonSerializer.Deserialize(await host.Bodies.ReadAsync(address, original.NamedInputs!, default),
             Json.MissionNamedInputs)!.Artifacts["task"]);
         Assert.Empty((await host.EventStore.ReadStateAsync(address, default)).State.OwedDispatches);
     }

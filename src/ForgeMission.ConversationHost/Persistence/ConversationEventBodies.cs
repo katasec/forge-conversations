@@ -12,18 +12,13 @@ namespace ForgeMission.ConversationHost.Persistence;
 public sealed record ConversationEventBodies(
     ConversationBodyReference? Text = null,
     ConversationBodyReference? Reason = null,
-    ConversationBodyReference? ToolArguments = null,
-    ConversationBodyReference? ToolContent = null,
     ConversationBodyReference? HandsArguments = null)
 {
-    public bool IsEmpty => Text is null && Reason is null && ToolArguments is null && ToolContent is null && HandsArguments is null;
+    public bool IsEmpty => Text is null && Reason is null && HandsArguments is null;
 }
 
 /// <summary>One stored event with its body slots, as the store reads it and the grain publishes it.</summary>
 public sealed record ConversationEventRow(ConversationEvent Event, ConversationEventBodies? Bodies);
-
-/// <summary>The body slots of a snapshot: the hidden evaluation's terminal summary and reason.</summary>
-public sealed record ConversationSnapshotBodies(ConversationBodyReference? EvaluationSummary, ConversationBodyReference? EvaluationReason);
 
 /// <summary>The one JSON encoding of body slots and references inside the Host (rows, state,
 /// grain inputs).</summary>
@@ -34,12 +29,6 @@ public static class ConversationBodyJson
 
     public static ConversationEventBodies? DeserializeEvent(string? json) =>
         string.IsNullOrEmpty(json) ? null : JsonSerializer.Deserialize(json, ConversationStateJsonContext.Default.ConversationEventBodies);
-
-    public static string Serialize(ConversationSnapshotBodies bodies) =>
-        JsonSerializer.Serialize(bodies, ConversationStateJsonContext.Default.ConversationSnapshotBodies);
-
-    public static ConversationSnapshotBodies? DeserializeSnapshot(string? json) =>
-        string.IsNullOrEmpty(json) ? null : JsonSerializer.Deserialize(json, ConversationStateJsonContext.Default.ConversationSnapshotBodies);
 
     public static string? Serialize(ConversationBodyReference? reference) =>
         reference is null ? null : JsonSerializer.Serialize(reference, ConversationContractsJsonContext.Default.ConversationBodyReference);

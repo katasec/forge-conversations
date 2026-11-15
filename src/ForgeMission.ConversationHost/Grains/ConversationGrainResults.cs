@@ -27,28 +27,7 @@ public sealed record ConversationProgressInput(
 /// <summary>Grain-interface wrapper for a <see cref="ConversationSnapshot"/>; the caller
 /// deserializes it with <see cref="ConversationContractsJsonContext"/>.</summary>
 [GenerateSerializer]
-public sealed record ConversationSnapshotResult(
-    [property: Id(0)] string SnapshotJson,
-    [property: Id(1)] string? BodiesJson = null);
-
-/// <summary>Grain-interface wrapper for a follow-up submission on an existing conversation's
-/// pinned mission (Task 6). The grain — never the caller — reconstructs the full
-/// <see cref="ConversationCommand"/> from <see cref="ConversationState.MissionRef"/> and
-/// <see cref="ConversationState.PinnedCapabilitiesJson"/>, so a follow-up can never select a
-/// different mission or replace capabilities.</summary>
-[GenerateSerializer]
-public sealed record ConversationFollowupCommandInput(
-    [property: Id(0)] Guid CommandId,
-    [property: Id(1)] string TextBodyJson);
-
-/// <summary>Grain-interface wrapper for a client-submitted tool result (Task 6). The grain
-/// constructs the matching <see cref="ConversationProgress"/> itself from its active run.</summary>
-[GenerateSerializer]
-public sealed record ConversationToolResultInput(
-    [property: Id(0)] Guid CommandId,
-    [property: Id(1)] Guid ToolRequestId,
-    [property: Id(2)] string ContentBodyJson,
-    [property: Id(3)] bool IsError);
+public sealed record ConversationSnapshotResult([property: Id(0)] string SnapshotJson);
 
 /// <summary>Source-generated generic hands input retained at the canonical Conversation grain boundary.</summary>
 [GenerateSerializer]
@@ -70,31 +49,6 @@ public sealed record MissionHandsGrainResult(
     [property: Id(1)] bool Accepted,
     [property: Id(2)] string? ArgumentsBodyJson = null);
 
-/// <summary>Grain-interface wrapper for creating a Project's Mission container (43.21 task 1).
-/// It compares the pinned Project identity and goal on an exact retry and omits any mission or
-/// capability member because a container pins neither.</summary>
-[GenerateSerializer]
-public sealed record ConversationProjectMissionCreateInput(
-    [property: Id(0)] Guid CommandId,
-    [property: Id(1)] Guid ProjectId,
-    [property: Id(2)] string ProjectGoalBodyJson);
-
-/// <summary>Grain-interface wrapper for starting one child Mission Run under a Project's Mission
-/// container (43.21 task 1). Unlike <see cref="ConversationFollowupCommandInput"/>, the mission
-/// travels WITH the command rather than being reconstructed from the container — that is precisely
-/// what lets one Project alternate between Janus and Naive. It is allow-listed before it reaches
-/// here and again by the Worker's closed catalog.
-///
-/// There is no capability member, by the same reasoning as the wire request: a Project Mission Run
-/// grants no local tool authority, and the grain declares zero capabilities for every run on this
-/// route. There is likewise no member able to carry a project goal, path, provider, or run id.</summary>
-[GenerateSerializer]
-public sealed record ConversationProjectMissionRunInput(
-    [property: Id(0)] Guid CommandId,
-    [property: Id(1)] string Mission,
-    [property: Id(2)] string InputBodyJson,
-    [property: Id(3)] string? LaunchJson = null);
-
 [GenerateSerializer]
 public sealed record MissionConversationCreateInput(
     [property: Id(0)] Guid CommandId,
@@ -104,17 +58,12 @@ public sealed record MissionConversationCreateInput(
 [GenerateSerializer]
 public sealed record MissionConversationTurnInput(
     [property: Id(0)] Guid CommandId,
-    [property: Id(1)] Guid? TurnId,
-    [property: Id(2)] bool Retry,
     [property: Id(3)] string? TextBodyJson,
     [property: Id(4)] string? InputsBodyJson = null,
     [property: Id(5)] string? WorkspaceBodyJson = null);
 
 [GenerateSerializer]
 public sealed record MissionConversationCancelInput([property: Id(0)] Guid CommandId, [property: Id(1)] Guid TurnId, [property: Id(2)] Guid TurnAttemptId);
-
-[GenerateSerializer]
-public sealed record EvaluationCreateInput([property: Id(0)] string RequestJson);
 
 /// <summary>Grain-interface wrapper for an ordered <see cref="ConversationEvent"/> range; each
 /// element is deserialized individually by the caller with <see cref="ConversationContractsJsonContext"/>.</summary>
@@ -123,17 +72,9 @@ public sealed record ConversationEventBatch(
     [property: Id(0)] string[] EventJson,
     [property: Id(1)] string?[] BodiesJson);
 
-/// <summary>Task-2 read outcome across the Orleans boundary. JSON remains Host-contract JSON so
-/// Contracts stays free of Orleans annotations and the adapter owns response decoding.</summary>
-[GenerateSerializer]
-public sealed record ConversationProjectReadResult(
-    [property: Id(0)] string? PayloadJson,
-    [property: Id(1)] string? ErrorCode,
-    [property: Id(2)] string? ErrorMessage);
-
-/// <summary>Result of <c>ConversationGrain.AcceptCommandAsync</c> — names the second (
-/// <c>RunStatus(Queued)</c>) planned event's sequence. <see cref="RunId"/> is null for a
-/// Project-control acceptance, which starts no run (43.20 task 2).</summary>
+/// <summary>An accepted Mission Conversation create or turn. For a turn it names the
+/// <c>RunStatus(Queued)</c> event's sequence. <see cref="RunId"/> is null for a
+/// conversation create, which starts no run.</summary>
 [GenerateSerializer]
 public sealed record ConversationCommandAcceptance(
     [property: Id(0)] Guid ConversationId,
@@ -143,7 +84,7 @@ public sealed record ConversationCommandAcceptance(
     [property: Id(4)] Guid? TurnId = null);
 
 /// <summary>Distinguishes a newly appended progress fact from an already-recorded equal one from a
-/// rejection (unknown/mismatched/already-completed tool result). <see cref="Published"/> is a live-only
+/// rejection (wrong run, reused event id with different content, invalid fact). <see cref="Published"/> is a live-only
 /// delta sent to subscribers and never stored (Phase 53.8).</summary>
 public enum ConversationProgressOutcome
 {
@@ -161,9 +102,9 @@ public sealed record ConversationProgressAcceptance(
     [property: Id(1)] long? Sequence,
     [property: Id(2)] string? RejectionReason);
 
-/// <summary>Distinguishes an accepted start/follow-up/tool-result command from an expected,
-/// non-exceptional outcome: <see cref="Conflict"/> (an active run already exists, a tool request is
-/// unknown/mismatched/already completed, or a reused command/event ID carries different content),
+/// <summary>Distinguishes an accepted command from an expected, non-exceptional outcome:
+/// <see cref="Conflict"/> (the conversation is pinned differently, or a reused command/event ID
+/// carries different content),
 /// <see cref="Invalid"/> (malformed/missing required fields, or a payload exceeding a fixed size
 /// bound), or <see cref="NotFound"/> (the message names a conversation that does not exist). None of
 /// these is ever thrown as an exception — the message handlers below classify every expected
@@ -176,16 +117,15 @@ public enum ConversationCommandOutcome
     Invalid,
     NotFound,
 
-    /// <summary>A Project already has a Mission Run that is queued, running, or awaiting a tool
-    /// (43.21 task 1). Distinct from <see cref="Conflict"/> because it is an ordinary, expected
+    /// <summary>The Mission Conversation already has a turn that is queued, running, or waiting
+    /// for Hands. Distinct from <see cref="Conflict"/> because it is an ordinary, expected
     /// product state a surface should explain — "one run at a time" — rather than a malformed or
     /// contradictory request. It appends no event and creates no run.</summary>
     RunAlreadyActive,
 }
 
-/// <summary>Result of <c>ConversationGrain.AcceptCommandAsync</c>,
-/// <c>AcceptFollowupCommandAsync</c>, and <c>AcceptToolResultAsync</c>, and of the transport-neutral
-/// message handlers that call them. <see cref="Acceptance"/> is non-null only when
+/// <summary>Result of the grain's Mission Conversation create, turn and cancel calls, and of the
+/// transport-neutral message handlers that call them. <see cref="Acceptance"/> is non-null only when
 /// <see cref="Outcome"/> is <see cref="ConversationCommandOutcome.Accepted"/>; <see cref="Reason"/>
 /// is non-null for every other outcome.</summary>
 [GenerateSerializer]

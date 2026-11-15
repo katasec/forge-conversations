@@ -58,8 +58,6 @@ public static class ConversationBodyFields
     public const string Text = "text";
     public const string Reason = "reason";
     public const string Goal = "goal";
-    public const string Input = "input";
-    public const string ProjectGoal = "projectGoal";
     public const string Content = "content";
     public const string Arguments = "arguments";
     public const string Continuation = "continuation";

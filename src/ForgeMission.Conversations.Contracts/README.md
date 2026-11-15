@@ -74,6 +74,8 @@ Azure or provider dependency.
 
 ## Versions
 
+- 0.16.0 (Phase 79): deleted the unused `ConversationBodyFields.Input` and `ProjectGoal`; comments
+  and docs now name each member's writer. Breaking.
 - 0.15.0 (Phase 79): deleted the generic StartConversation/SubmitConversationCommand/SubmitToolResult
   path, the Project Mission and Evaluation families, RetryMissionTurn, BeginMissionHandsConfirmation,
   the approval/tool event kinds and payloads, and the unused purposes. Breaking.

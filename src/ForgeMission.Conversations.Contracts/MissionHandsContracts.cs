@@ -120,11 +120,27 @@ public static class DurableMissionLaunchComparison
 /// number 2 (awaiting tool confirmation) is never reused.</summary>
 public enum MissionHandsStatus
 {
+    /// <summary>A client is attached and the request, if any, is ready for it; reported by the
+    /// Host from <c>AttachMissionHands</c>, <c>DetachMissionHands</c> (promoting a pending
+    /// attachment), forge-runner's Hands request when a client is attached, and the Hands work
+    /// reads.</summary>
     [JsonStringEnumMemberName("attached")] Attached = 0,
+    /// <summary>A request is waiting because no client is attached, or the Host refused the
+    /// Hands command with a reason; reported by the Host.</summary>
     [JsonStringEnumMemberName("awaitingHands")] AwaitingHands = 1,
+    /// <summary>A client claimed the request and is running it; reported by the Host from
+    /// <c>ClaimMissionHandsWork</c>, <c>AttachMissionHands</c> while the work is in flight, and the
+    /// Hands work reads.</summary>
     [JsonStringEnumMemberName("inFlight")] InFlight = 3,
+    /// <summary>The client's result is recorded, or no request is outstanding; reported by the
+    /// Host from <c>SubmitMissionHandsResult</c>, <c>DetachMissionHands</c> when nothing is
+    /// outstanding, and the Hands work reads.</summary>
     [JsonStringEnumMemberName("completed")] Completed = 4,
+    /// <summary>The client cancelled the request; reported by the Host from
+    /// <c>CancelMissionHandsAttempt</c> and the Hands work reads.</summary>
     [JsonStringEnumMemberName("cancelled")] Cancelled = 5,
+    /// <summary>A reconnected client could not prove the earlier work stopped; reported by the
+    /// Host from <c>RecoverMissionHandsInFlight</c> and the Hands work reads.</summary>
     [JsonStringEnumMemberName("interrupted")] Interrupted = 6,
 }
 
@@ -175,8 +191,9 @@ public sealed record DetachMissionHandsRequest(Guid ConversationId, Guid Attachm
 public sealed record SubmitMissionToolResultRequest(
     Guid ConversationId, Guid AttachmentId, Guid TurnAttemptId, Guid CommandId, Guid ToolRequestId,
     MissionToolOutcome Outcome, string? Content, string? Reason);
-/// <summary>Application can read work only when this exact fresh attachment/session pair is
-/// live. The request never travels through Presentation or Application transport.</summary>
+/// <summary>forge-client's Hands service reads work only while this exact fresh
+/// attachment/session pair is live. Hands work never travels through
+/// <c>Katasec.Forge.Client.Contracts</c>.</summary>
 public sealed record GetMissionHandsWorkRequest(
     Guid ConversationId, Guid AttachmentId, Guid ApplicationSessionId);
 public sealed record ClaimMissionHandsWorkRequest(

@@ -26,7 +26,7 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
         SubmitMissionTurnResponse accepted;
         await using (var host = await fixture.StartHostAsync())
         {
-            conversation = await CreateAsync(host);
+            conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
             await StageAllAsync(host, conversation, commandId, "task", reference, bytes);
             using var client = TestMembers.Client(host);
             var route = $"/conversations/{conversation:D}/contents/{reference.ContentId:D}";
@@ -84,10 +84,10 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
     public async Task StringOnlyEmptyValue_IsAdmittedAndTextRetainsItsOriginalGoal()
     {
         await using var host = await fixture.StartHostAsync();
-        var namedConversation = await CreateAsync(host);
+        var namedConversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
         Assert.Equal(202, (await SubmitAsync(host, Turn(namedConversation, Guid.NewGuid(),
             new(new() { ["task"] = "" }, [])))).Status);
-        var textConversation = await CreateAsync(host);
+        var textConversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
         Assert.Equal(202, (await SubmitAsync(host, new(textConversation, Guid.NewGuid(), "ordinary text"))).Status);
         var text = host.Dispatcher.Sent.Single(item => item.Address.ConversationId == textConversation).Command;
         Assert.False(ConversationBodies.Same(text.NamedInputs, text.Goal));
@@ -101,7 +101,7 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
     public async Task ForeignOrUnknownConversation_StagesNoBytes()
     {
         await using var host = await fixture.StartHostAsync();
-        var conversation = await CreateAsync(host);
+        var conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
         var command = Guid.NewGuid();
         var reference = Content(command, "task", [255]);
         var foreign = await StageAsync(host, conversation, command, "input/task", reference, 0, 1, new byte[] { 255 }, Guid.NewGuid());
@@ -124,7 +124,7 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
     public async Task InvalidStage_IsRejectedBeforeAdmission(string fault, int status)
     {
         await using var host = await fixture.StartHostAsync();
-        var conversation = await CreateAsync(host);
+        var conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
         var command = Guid.NewGuid();
         var reference = Content(command, "task", [255]);
         reference = fault switch
@@ -147,7 +147,7 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
     public async Task ChangedStageBytesOrDescriptor_ConflictAndLeaveOriginalContent()
     {
         await using var host = await fixture.StartHostAsync();
-        var conversation = await CreateAsync(host);
+        var conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
         var command = Guid.NewGuid();
         var reference = Content(command, "task", [255]);
         await StageAllAsync(host, conversation, command, "task", reference, [255]);
@@ -175,7 +175,7 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
     public async Task InvalidNamedInputs_CreateNoReceiptOrDispatch(string fault)
     {
         await using var host = await fixture.StartHostAsync();
-        var conversation = await CreateAsync(host);
+        var conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
         var command = Guid.NewGuid();
         var reference = Content(command, "task", [255]);
         var inputs = new MissionNamedInputs(new() { ["task"] = "work" }, []);
@@ -220,7 +220,7 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
     public async Task InvalidStoredJson_CreateNoReceiptOrDispatch(string json)
     {
         await using var host = await fixture.StartHostAsync();
-        var conversation = await CreateAsync(host);
+        var conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
         var command = Guid.NewGuid();
         var body = ConversationBodies.Create(command, ConversationBodyFields.MissionInputs, json);
         await StageBodyAsync(host, conversation, body);
@@ -235,7 +235,7 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
     public async Task BothNeitherWorkspaceOrActiveTurn_CannotDispatchAnotherCommand()
     {
         await using var host = await fixture.StartHostAsync();
-        var conversation = await CreateAsync(host);
+        var conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
         var command = Guid.NewGuid();
         var text = ConversationBodies.Create(command, ConversationBodyFields.Text, "work");
         foreach (var ingress in new SubmitMissionTurnIngress[]
@@ -254,11 +254,11 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
     public async Task ChangedDuplicateAndCompetingCanonicalBody_ConflictBeforeTransition()
     {
         await using var host = await fixture.StartHostAsync();
-        var conversation = await CreateAsync(host);
+        var conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
         var command = Guid.NewGuid();
         Assert.Equal(202, (await SubmitAsync(host, new(conversation, command, "original"))).Status);
         Assert.Equal(409, (await SubmitAsync(host, new(conversation, command, "changed"))).Status);
-        var other = await CreateAsync(host);
+        var other = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
         var competingId = Guid.NewGuid();
         var competing = ConversationBodies.Create(competingId, ConversationBodyFields.MissionInputs,
             JsonSerializer.Serialize(new MissionNamedInputs(new() { ["task"] = "different" }, []), Json.MissionNamedInputs));
@@ -275,7 +275,7 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
     public async Task LostDispatch_PreservesOriginalArtifactOwnershipAndCommand()
     {
         await using var host = await fixture.StartHostAsync();
-        var conversation = await CreateAsync(host);
+        var conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
         var command = Guid.NewGuid();
         var reference = Content(command, "task", [255]);
         await StageAllAsync(host, conversation, command, "task", reference, [255]);
@@ -295,7 +295,8 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
         Assert.Empty((await host.EventStore.ReadStateAsync(address, default)).State.OwedDispatches);
     }
 
-    private static async Task<Guid> CreateAsync(ConversationHostInstance host)
+    /// <summary>A no-hands test launch whose expert also declares the inputs source_file and alternate.</summary>
+    private static DurableMissionLaunch NamedInputsLaunch()
     {
         var launch = TestLaunches.Launch(MissionHandsProfile.NoHands);
         var expert = launch.Package!.ResolvedExperts.Single();
@@ -304,10 +305,7 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
         var package = launch.Package with { ResolvedExperts = [resolved] };
         var core = new DurableMissionPackageInput(package.FormatVersion, "", package.MissionSource, package.RootMissionName,
             package.RootInputName, [new(resolved.Name, resolved.LockSource, resolved.LockPath, resolved.LockHash, resolved.ExpertMarkdown)]);
-        launch = launch with { Package = package with { PackageHash = DurableMissionPackageValidator.ComputeHash(core) } };
-        var reply = await host.Commands.CreateMissionConversationAsync(TestMembers.Owner, new(Guid.NewGuid(), Guid.NewGuid(), launch));
-        Assert.Equal(201, reply.Status);
-        return InMemoryIngress.Body(reply, Json.CreateMissionConversationResponse).ConversationId;
+        return launch with { Package = package with { PackageHash = DurableMissionPackageValidator.ComputeHash(core) } };
     }
 
     private static SubmitMissionTurnRequest Turn(Guid conversation, Guid command, MissionNamedInputs inputs) =>

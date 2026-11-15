@@ -85,7 +85,7 @@ public sealed class ConversationGrain(
         string? reason = null;
         if (input.CommandId == Guid.Empty || input.ProjectId == Guid.Empty || !DurableMissionPackageAdmission.TryValidate(launch, out reason))
             return CommandOutcome(ConversationCommandOutcome.Invalid, reason ?? "A Mission Conversation requires a valid immutable launch.");
-        if (State.Purpose == ConversationPurpose.MissionConversation)
+        if (Exists)
         {
             var pinned = DeserializeMissionHands(State.MissionConversationLaunchJson,
                 ConversationContractsJsonContext.Default.DurableMissionLaunch);
@@ -94,8 +94,6 @@ public sealed class ConversationGrain(
                     new ConversationCommandAcceptance(Address.ConversationId, null, State.LastSequence, State.Status), null))
                 : CommandOutcome(ConversationCommandOutcome.Conflict, "This Mission Conversation is already pinned differently.");
         }
-        if (Exists)
-            return CommandOutcome(ConversationCommandOutcome.Conflict, "This conversation is already pinned to another purpose.");
 
         var created = new MissionConversationCreated(Address.TenantId, Address.ConversationId, input.ProjectId,
             JsonSerializer.Serialize(launch, ConversationContractsJsonContext.Default.DurableMissionLaunch));
@@ -110,7 +108,7 @@ public sealed class ConversationGrain(
     private async Task<Decision<ConversationCommandOutcomeResult>> DecideMissionConversationTurnAsync(MissionConversationTurnInput input)
     {
         var ct = CancellationToken.None;
-        if (State.Purpose != ConversationPurpose.MissionConversation || State.ProjectId is null)
+        if (!Exists)
             return CommandOutcome(ConversationCommandOutcome.Conflict, "This conversation is not a Mission Conversation.");
         var text = ConversationBodyJson.Reference(input.TextBodyJson);
         var named = ConversationBodyJson.Reference(input.InputsBodyJson);
@@ -279,7 +277,7 @@ public sealed class ConversationGrain(
     private async Task<Decision<ConversationCommandOutcomeResult>> DecideCancelMissionConversationTurnAsync(MissionConversationCancelInput input)
     {
         var ct = CancellationToken.None;
-        if (State.Purpose != ConversationPurpose.MissionConversation || input.CommandId == Guid.Empty || input.TurnId == Guid.Empty || input.TurnAttemptId == Guid.Empty)
+        if (!Exists || input.CommandId == Guid.Empty || input.TurnId == Guid.Empty || input.TurnAttemptId == Guid.Empty)
             return CommandOutcome(ConversationCommandOutcome.Invalid, "The cancellation request is invalid.");
         var existing = await eventStore.FindByEventIdAsync(Address, input.CommandId, ct);
         if (existing is not null)

@@ -27,8 +27,8 @@ Azure or provider dependency.
 - Hands messages: attach, detach, claim, work poll, result, cancel and in-flight recovery, with
   `MissionHandsStatus` and `MissionToolOutcome`.
 - The event log: `ConversationEvent`, `ConversationEventKind` (each member names the feature that
-  writes it), `ConversationSnapshot`, `ConversationPurpose` (stored as a number by the Host; each
-  member's number is fixed) and `ReadConversationEventsRequest`.
+  writes it), `ConversationSnapshot`, `ConversationPurpose` and `ConversationRunStatus` (stored as
+  numbers by the Host; each member's number is fixed) and `ReadConversationEventsRequest`.
 - The immutable mission package and launch (`DurableMissionLaunch`, `DurableMissionPackage`,
   declared assets), with no provider or credential fields.
 - The Host ↔ runner queue bodies: `ConversationCommand` (`StartMission`, `ContinueAfterTool`),
@@ -62,7 +62,10 @@ Azure or provider dependency.
 ## Important constraints
 
 - Event sequence numbers are assigned by the Host, never by forge-runner.
-- Never renumber `ConversationPurpose`: the Host's `s-state` row stores it as a number.
+- Never renumber `ConversationPurpose` or `ConversationRunStatus`: the Host's `s-state` row stores
+  them as numbers. `ConversationEventKind` is stored by name in the event rows and
+  `MissionHandsStatus` travels by name in Hands replies; both keep fixed numbers too, because
+  consumers built on an older Contracts have those numbers compiled in.
 - `ConversationEvent` and `ConversationSnapshot` keep their inline text shape; the Host hydrates
   bodies before serving them. Command replies never carry bodies.
 - `ConversationCommand` (`Capabilities`, `ProjectGoal`) and `ConversationProgress` (`Approval`,
@@ -71,6 +74,8 @@ Azure or provider dependency.
 
 ## Versions
 
+- 0.16.0 (Phase 79): deleted the unused `ConversationBodyFields.Input` and `ProjectGoal`; comments
+  and docs now name each member's writer. Breaking.
 - 0.15.0 (Phase 79): deleted the generic StartConversation/SubmitConversationCommand/SubmitToolResult
   path, the Project Mission and Evaluation families, RetryMissionTurn, BeginMissionHandsConfirmation,
   the approval/tool event kinds and payloads, and the unused purposes. Breaking.

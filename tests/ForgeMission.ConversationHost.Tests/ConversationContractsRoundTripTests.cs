@@ -9,7 +9,7 @@ namespace ForgeMission.ConversationHost.Tests;
 /// <see cref="ConversationContractsJsonContext"/> only — the actual wire format Host and (from
 /// Task 7) Client Runtime share. A round trip is proved by re-serializing the deserialized value
 /// and comparing JSON text rather than record equality, because <see cref="JsonElement"/> fields
-/// (<see cref="ConversationToolRequest.Arguments"/>, <see cref="ConversationCapabilityDeclaration.InputSchema"/>)
+/// (<see cref="MissionToolRequest.Arguments"/>, <see cref="ConversationCapabilityDeclaration.InputSchema"/>)
 /// have reference-based default equality even when their content is identical.</summary>
 public class ConversationContractsRoundTripTests
 {
@@ -123,82 +123,61 @@ public class ConversationContractsRoundTripTests
         {
             ConversationEventKind.UserMessage => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 1, kind, ConversationParticipant.User,
-                null, "please refactor the parser", null, null, null, null, null, null, occurredAt),
+                null, "please refactor the parser", null, null, null, occurredAt),
 
             ConversationEventKind.ParticipantStarted => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 2, kind, ConversationParticipant.Proposer,
-                null, null, null, null, null, null, null, null, occurredAt),
+                null, null, null, null, null, occurredAt),
 
             ConversationEventKind.ParticipantMessage => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 3, kind, ConversationParticipant.Proposer,
-                1, "here is my proposal", null, null, null, null, null, null, occurredAt),
-
-            ConversationEventKind.Approval => new ConversationEvent(
-                Guid.NewGuid(), 1, conversationId, runId, 4, kind, ConversationParticipant.Approver,
-                1, null, null, new ConversationApproval(ConversationApprovalOutcome.Approved, "looks good"),
-                null, null, null, null, occurredAt),
-
-            ConversationEventKind.ToolRequested => new ConversationEvent(
-                Guid.NewGuid(), 1, conversationId, runId, 5, kind, ConversationParticipant.Implementer,
-                1, null, null, null,
-                new ConversationToolRequest(Guid.NewGuid(), "read_file", SampleJson("""{"path":"mission/notes.md"}""")),
-                null, null, null, occurredAt),
-
-            ConversationEventKind.ToolResult => new ConversationEvent(
-                Guid.NewGuid(), 1, conversationId, runId, 6, kind, ConversationParticipant.Forge,
-                1, null, null, null, null,
-                new ConversationToolResult(Guid.NewGuid(), "file contents here", false),
-                null, null, occurredAt),
+                1, "here is my proposal", null, null, null, occurredAt),
 
             ConversationEventKind.RunStatus => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 7, kind, ConversationParticipant.Forge,
-                null, null, null, null, null, null, null, ConversationRunStatus.Completed, occurredAt),
+                null, null, null, null, ConversationRunStatus.Completed, occurredAt),
 
             ConversationEventKind.Artifact => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 8, kind, ConversationParticipant.Implementer,
-                1, null, null, null, null, null,
+                1, null, null,
                 new ConversationArtifactReference("art-1", "text/plain", "output.txt"), null, occurredAt),
 
             ConversationEventKind.Error => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 9, kind, ConversationParticipant.Forge,
-                null, null, "provider request failed", null, null, null, null, null, occurredAt),
+                null, null, "provider request failed", null, null, occurredAt),
 
             ConversationEventKind.MissionHandsRequested => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 10, kind, ConversationParticipant.Forge,
-                null, null, null, null, null, null, null, null, occurredAt,
+                null, null, null, null, null, occurredAt,
                 new MissionToolRequest(Guid.NewGuid(), conversationId, Guid.NewGuid(), "root", "agent", "call", "read",
                     SampleJson("{}"))),
 
             ConversationEventKind.MissionHandsAwaiting => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 11, kind, ConversationParticipant.Forge,
-                null, null, "Awaiting hands", null, null, null, null, null, occurredAt),
+                null, null, "Awaiting hands", null, null, occurredAt),
 
             ConversationEventKind.MissionHandsResult => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 12, kind, ConversationParticipant.Forge,
-                null, "done", null, null, null, null, null, null, occurredAt,
+                null, "done", null, null, null, occurredAt,
                 MissionHandsOutcome: MissionToolOutcome.Succeeded),
-
-            ConversationEventKind.MissionHandsAwaitingToolConfirmation => new ConversationEvent(
-                Guid.NewGuid(), 1, conversationId, runId, 13, kind, ConversationParticipant.Forge,
-                null, "Awaiting local confirmation", null, null, null, null, null, null, occurredAt),
 
             ConversationEventKind.MissionHandsCancelled => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 14, kind, ConversationParticipant.Forge,
-                null, null, "operator cancelled", null, null, null, null, null, occurredAt,
+                null, null, "operator cancelled", null, null, occurredAt,
                 MissionHandsOutcome: MissionToolOutcome.Cancelled),
 
             ConversationEventKind.MissionHandsInFlight => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 15, kind, ConversationParticipant.Forge,
-                null, "Mission hands request claimed", null, null, null, null, null, null, occurredAt),
+                null, "Mission hands request claimed", null, null, null, occurredAt),
 
             ConversationEventKind.MissionHandsInterrupted => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 16, kind, ConversationParticipant.Forge,
-                null, null, "old Bob could not be proven stopped", null, null, null, null, null, occurredAt,
+                null, null, "old Bob could not be proven stopped", null, null, occurredAt,
                 MissionHandsOutcome: MissionToolOutcome.Interrupted),
 
             ConversationEventKind.ParticipantDelta => new ConversationEvent(
                 Guid.NewGuid(), 1, conversationId, runId, 16, kind, ConversationParticipant.Forge,
-                1, "Hello, wor", null, null, null, null, null, null, occurredAt),
+                1, "Hello, wor", null, null, null, occurredAt),
 
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "unhandled ConversationEventKind"),
         };
@@ -221,7 +200,7 @@ public class ConversationContractsRoundTripTests
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
 
-        foreach (var omitted in new[] { "attempt", "text", "reason", "approval", "toolRequest", "toolResult", "artifact", "runStatus" })
+        foreach (var omitted in new[] { "attempt", "text", "reason", "artifact", "runStatus", "missionHandsRequest", "missionHandsOutcome" })
         {
             Assert.False(root.TryGetProperty(omitted, out _), $"expected '{omitted}' to be omitted from {json}");
         }
@@ -240,7 +219,7 @@ public class ConversationContractsRoundTripTests
         var root = doc.RootElement;
 
         Assert.True(root.TryGetProperty("text", out _));
-        foreach (var omitted in new[] { "attempt", "reason", "approval", "toolRequest", "toolResult", "artifact", "runStatus" })
+        foreach (var omitted in new[] { "attempt", "reason", "artifact", "runStatus", "missionHandsRequest", "missionHandsOutcome" })
         {
             Assert.False(root.TryGetProperty(omitted, out _), $"expected '{omitted}' to be omitted from {json}");
         }
@@ -249,16 +228,16 @@ public class ConversationContractsRoundTripTests
     [Fact]
     public void ConversationSnapshot_RoundTrips()
         => AssertRoundTrips(new ConversationSnapshot(
-            Guid.NewGuid(), "Janus", Guid.NewGuid(), 12,
-            ConversationRunStatus.WaitingForTool, Guid.NewGuid(), DateTimeOffset.UtcNow));
+            Guid.NewGuid(), Guid.NewGuid(), 12, ConversationRunStatus.WaitingForTool, DateTimeOffset.UtcNow,
+            ConversationPurpose.MissionConversation, Guid.NewGuid(), TestLaunches.Launch(MissionHandsProfile.NoHands)));
 
     [Fact]
     public void ConversationCommand_StartMission_RoundTrips()
         => AssertRoundTrips(new ConversationCommand(
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.StartMission,
-            "Janus", Ref("Refactor the parser"),
+            "Durable", Ref("Refactor the parser"),
             [new ConversationCapabilityDeclaration("read_file", "Read a mission-relative file", SampleJson("""{"type":"object"}"""))],
-            null));
+            null, Launch: TestLaunches.Launch(MissionHandsProfile.NoHands), TurnId: Guid.NewGuid()));
 
     [Fact]
     public void ConversationCommand_MemberId_RoundTripsAndIsOmittedWhenAbsent()
@@ -330,17 +309,17 @@ public class ConversationContractsRoundTripTests
     }
 
     [Fact]
-    public void ConversationMessageNames_ListsEighteenDistinctCommands()
+    public void ConversationMessageNames_ListsTenDistinctCommands()
     {
-        Assert.Equal(18, ConversationMessageNames.All.Count);
-        Assert.Equal(18, ConversationMessageNames.All.Distinct().Count());
+        Assert.Equal(10, ConversationMessageNames.All.Count);
+        Assert.Equal(10, ConversationMessageNames.All.Distinct().Count());
     }
 
     [Fact]
     public void ConversationCommand_ContinueAfterTool_RoundTrips()
         => AssertRoundTrips(new ConversationCommand(
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.ContinueAfterTool,
-            "Janus", Ref("Refactor the parser"), [],
+            "Durable", Ref("Refactor the parser"), [],
             new ConversationToolResultWire(Guid.NewGuid(), Ref("done"), false)));
 
     [Fact]
@@ -349,20 +328,6 @@ public class ConversationContractsRoundTripTests
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationEventKind.ParticipantMessage,
             ConversationParticipant.Proposer, 1, Ref("proposal text"), null, null, null, null, null, null,
             DateTimeOffset.UtcNow));
-
-    [Fact]
-    public void ConversationApproval_RoundTrips()
-        => AssertRoundTrips(new ConversationApproval(ConversationApprovalOutcome.RevisionRequested, "needs tests"));
-
-    [Fact]
-    public void ConversationToolRequest_RoundTrips()
-        => AssertRoundTrips(new ConversationToolRequest(Guid.NewGuid(), "write_file", SampleJson("""{"path":"a.txt","content":"hi"}""")));
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void ConversationToolResult_RoundTrips(bool isError)
-        => AssertRoundTrips(new ConversationToolResult(Guid.NewGuid(), "result content", isError));
 
     [Fact]
     public void ConversationArtifactReference_RoundTrips()
@@ -396,70 +361,23 @@ public class ConversationContractsRoundTripTests
     }
 
     [Fact]
-    public void StartConversationRequest_RoundTrips()
-        => AssertRoundTrips(new StartConversationRequest(
-            Guid.NewGuid(), "Janus", "Refactor the parser",
-            [new ConversationCapabilityDeclaration("read_file", "Read a mission-relative file", SampleJson("""{"type":"object"}"""))]));
-
-    [Fact]
-    public void StartConversationResponse_RoundTrips()
-        => AssertRoundTrips(new StartConversationResponse(Guid.NewGuid(), Guid.NewGuid(), 1, ConversationRunStatus.Queued));
-
-    [Fact]
-    public void SubmitConversationCommandRequest_RoundTrips()
-        => AssertRoundTrips(new SubmitConversationCommandRequest(Guid.NewGuid(), Guid.NewGuid(), "one more thing"));
-
-    [Fact]
-    public void SubmitConversationCommandResponse_RoundTrips()
-        => AssertRoundTrips(new SubmitConversationCommandResponse(Guid.NewGuid(), Guid.NewGuid(), 2, ConversationRunStatus.Running));
-
-    [Fact]
-    public void SubmitToolResultRequest_RoundTrips()
-        => AssertRoundTrips(new SubmitToolResultRequest(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "tool output", false));
-
-    [Fact]
-    public void SubmitToolResultResponse_RoundTrips()
-        => AssertRoundTrips(new SubmitToolResultResponse(Guid.NewGuid(), Guid.NewGuid(), 3, ConversationRunStatus.Running));
-
-    [Fact]
     public void GetConversationRequest_RoundTrips()
         => AssertRoundTrips(new GetConversationRequest(Guid.NewGuid()));
 
     [Fact]
     public void GetConversationResponse_RoundTrips()
         => AssertRoundTrips(new GetConversationResponse(new ConversationSnapshot(
-            Guid.NewGuid(), "Janus", Guid.NewGuid(), 12, ConversationRunStatus.WaitingForTool, Guid.NewGuid(), DateTimeOffset.UtcNow)));
+            Guid.NewGuid(), Guid.NewGuid(), 12, ConversationRunStatus.WaitingForTool, DateTimeOffset.UtcNow,
+            ConversationPurpose.MissionConversation, Guid.NewGuid(), TestLaunches.Launch(MissionHandsProfile.NoHands))));
 
     [Fact]
     public void ReadConversationEventsRequest_RoundTrips()
         => AssertRoundTrips(new ReadConversationEventsRequest(Guid.NewGuid(), 42));
 
     [Fact]
-    public void ListProjectRunsRequest_RoundTrips()
-    {
-        AssertRoundTrips(new ListProjectRunsRequest(Guid.NewGuid(), 40, 12));
-        AssertRoundTrips(new ListProjectRunsRequest(Guid.NewGuid(), null, null));
-    }
-
-    [Fact]
-    public void GetProjectRunRequest_RoundTrips()
-        => AssertRoundTrips(new GetProjectRunRequest(Guid.NewGuid(), Guid.NewGuid()));
-
-    [Fact]
-    public void ListProjectRunEventsRequest_RoundTrips()
-    {
-        AssertRoundTrips(new ListProjectRunEventsRequest(Guid.NewGuid(), Guid.NewGuid(), 3, 9));
-        AssertRoundTrips(new ListProjectRunEventsRequest(Guid.NewGuid(), Guid.NewGuid(), 0, null));
-    }
-
-    [Fact]
-    public void GetProjectCommandRequest_RoundTrips()
-        => AssertRoundTrips(new GetProjectCommandRequest(Guid.NewGuid(), Guid.NewGuid()));
-
-    [Fact]
     public void Query_names_are_distinct_from_command_names()
     {
-        Assert.Equal(10, ConversationQueryNames.All.Count);
+        Assert.Equal(5, ConversationQueryNames.All.Count);
         Assert.Contains(ConversationQueryNames.GetMissionContent, ConversationQueryNames.All);
         Assert.Equal(ConversationQueryNames.All.Count, ConversationQueryNames.All.Distinct().Count());
         Assert.Empty(ConversationQueryNames.All.Intersect(ConversationMessageNames.All));
@@ -481,14 +399,6 @@ public class ConversationContractsRoundTripTests
     public void ConversationRunStatus_RoundTripsForEveryValue(ConversationRunStatus value)
         => AssertRoundTrips(value);
 
-    public static IEnumerable<object[]> AllApprovalOutcomes()
-        => Enum.GetValues<ConversationApprovalOutcome>().Select(v => new object[] { v });
-
-    [Theory]
-    [MemberData(nameof(AllApprovalOutcomes))]
-    public void ConversationApprovalOutcome_RoundTripsForEveryValue(ConversationApprovalOutcome value)
-        => AssertRoundTrips(value);
-
     public static IEnumerable<object[]> AllCommandKinds()
         => Enum.GetValues<ConversationCommandKind>().Select(v => new object[] { v });
 
@@ -502,7 +412,6 @@ public class ConversationContractsRoundTripTests
     {
         Assert.Equal("\"userMessage\"", JsonSerializer.Serialize(ConversationEventKind.UserMessage, typeof(ConversationEventKind), ConversationContractsJsonContext.Default));
         Assert.Equal("\"waitingForTool\"", JsonSerializer.Serialize(ConversationRunStatus.WaitingForTool, typeof(ConversationRunStatus), ConversationContractsJsonContext.Default));
-        Assert.Equal("\"revisionRequested\"", JsonSerializer.Serialize(ConversationApprovalOutcome.RevisionRequested, typeof(ConversationApprovalOutcome), ConversationContractsJsonContext.Default));
         Assert.Equal("\"continueAfterTool\"", JsonSerializer.Serialize(ConversationCommandKind.ContinueAfterTool, typeof(ConversationCommandKind), ConversationContractsJsonContext.Default));
         Assert.Equal("\"implementer\"", JsonSerializer.Serialize(ConversationParticipant.Implementer, typeof(ConversationParticipant), ConversationContractsJsonContext.Default));
     }
@@ -511,63 +420,20 @@ public class ConversationContractsRoundTripTests
     public void JsonElement_RoundTripsThroughContext()
         => AssertRoundTrips(SampleJson("""{"path":"mission/notes.md","recursive":true}"""));
 
-    // --- 43.20 task 2 -------------------------------------------------------------------------
-
+    // The grain state row stores ConversationPurpose as a number: each kept member's number is
+    // fixed, MissionRun stays the default of an empty state, and the dead ProjectGoal defaults to null.
     [Fact]
-    public void AProjectControlSnapshotAndNullRunFacts_RoundTrip()
-    {
-        var conversationId = Guid.NewGuid();
-
-        AssertRoundTrips(new ConversationSnapshot(
-            conversationId, "MissionControl", null, 2, ConversationRunStatus.Queued, null,
-            DateTimeOffset.UtcNow, ConversationPurpose.ProjectControl));
-
-        AssertRoundTrips(new ConversationCommand(
-            Guid.NewGuid(), conversationId, null, ConversationCommandKind.StartMission,
-            "MissionControl", Ref("narrow the scope"), [], null, Ref("Ship a todos API")));
-
-        AssertRoundTrips(new ConversationProgress(
-            Guid.NewGuid(), conversationId, null, ConversationEventKind.ParticipantMessage,
-            ConversationParticipant.MissionControl, null, Ref("What would done look like?"), null,
-            null, null, null, null, null, DateTimeOffset.UtcNow));
-    }
-
-    // The defaults are the backward-compatibility hinge: MissionRun must be ordinal 0 so a
-    // checkpoint persisted before the field existed keeps meaning "Janus run", and ProjectGoal must
-    // default to null so every existing Janus construction site stays correct without being edited.
-    [Fact]
-    public void TheAdditiveDefaults_AreMissionRunAndANullProjectGoal()
+    public void PurposeNumbersAreFixed_AndProjectGoalDefaultsToNull()
     {
         Assert.Equal(ConversationPurpose.MissionRun, default(ConversationPurpose));
         Assert.Equal(0, (int)ConversationPurpose.MissionRun);
+        Assert.Equal(3, (int)ConversationPurpose.MissionConversation);
+        Assert.Equal([ConversationPurpose.MissionRun, ConversationPurpose.MissionConversation], Enum.GetValues<ConversationPurpose>());
 
-        var janusCommand = new ConversationCommand(
+        var command = new ConversationCommand(
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.StartMission,
-            "Janus", Ref("do the work"), [], null);
-        Assert.Null(janusCommand.ProjectGoal);
-    }
-
-    // The two purposes serialize as exact complements, and the Janus shape is unchanged: it still
-    // carries runId and simply omits the new optional projectGoal under WhenWritingNull.
-    [Fact]
-    public void MissionRunJsonKeepsRunIdAndOmitsProjectGoal_WhileProjectControlJsonIsTheComplement()
-    {
-        var missionRun = JsonSerializer.Serialize(
-            new ConversationCommand(
-                Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ConversationCommandKind.StartMission,
-                "Janus", Ref("do the work"), [], null),
-            ConversationContractsJsonContext.Default.ConversationCommand);
-
-        var projectControl = JsonSerializer.Serialize(
-            new ConversationCommand(
-                Guid.NewGuid(), Guid.NewGuid(), null, ConversationCommandKind.StartMission,
-                "MissionControl", Ref("narrow the scope"), [], null, Ref("Ship a todos API")),
-            ConversationContractsJsonContext.Default.ConversationCommand);
-
-        Assert.Contains("\"runId\"", missionRun);
-        Assert.DoesNotContain("projectGoal", missionRun);
-
-        Assert.DoesNotContain("\"runId\"", projectControl);
-        Assert.Contains("\"projectGoal\"", projectControl);
+            "Durable", Ref("do the work"), [], null);
+        Assert.Null(command.ProjectGoal);
+        Assert.DoesNotContain("projectGoal", JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand));
     }
 }

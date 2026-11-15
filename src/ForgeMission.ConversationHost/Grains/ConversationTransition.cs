@@ -30,39 +30,12 @@ public sealed record ConversationTransitionEvent(
 [GenerateSerializer]
 public abstract record ConversationFact;
 
-/// <summary>A mission-run conversation's first accepted start pins its mission and capabilities.</summary>
-[GenerateSerializer]
-public sealed record MissionPinned(
-    [property: Id(0)] string TenantId,
-    [property: Id(1)] Guid ConversationId,
-    [property: Id(2)] string MissionRef,
-    [property: Id(3)] string CapabilitiesJson) : ConversationFact;
-
-[GenerateSerializer]
-public sealed record ProjectMissionContainerCreated(
-    [property: Id(0)] string TenantId,
-    [property: Id(1)] Guid ConversationId,
-    [property: Id(2)] Guid ProjectId,
-    [property: Id(3)] string ProjectGoalBodyJson) : ConversationFact;
-
 [GenerateSerializer]
 public sealed record MissionConversationCreated(
     [property: Id(0)] string TenantId,
     [property: Id(1)] Guid ConversationId,
     [property: Id(2)] Guid ProjectId,
     [property: Id(3)] string LaunchJson) : ConversationFact;
-
-[GenerateSerializer]
-public sealed record EvaluationCreated(
-    [property: Id(0)] string TenantId,
-    [property: Id(1)] Guid ConversationId,
-    [property: Id(2)] Guid ProjectId,
-    [property: Id(3)] Guid EvaluationResultId,
-    [property: Id(4)] Guid EvaluationCaseId,
-    [property: Id(5)] Guid EvaluationTurnId,
-    [property: Id(6)] Guid EvaluationTurnAttemptId,
-    [property: Id(7)] MissionHandsProfile DeclaredProfile,
-    [property: Id(8)] string ExecutionLaunchJson) : ConversationFact;
 
 /// <summary>A new run began: its start command is retained until the run is terminal.</summary>
 [GenerateSerializer]
@@ -103,9 +76,6 @@ public sealed record HandsRequested(
 
 [GenerateSerializer]
 public sealed record HandsClaimed : ConversationFact;
-
-[GenerateSerializer]
-public sealed record HandsConfirmationBegun : ConversationFact;
 
 [GenerateSerializer]
 public sealed record HandsResultAccepted(

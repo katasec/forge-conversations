@@ -8,33 +8,23 @@ namespace ForgeMission.Conversations.Contracts;
 /// </summary>
 public static class ConversationMessageNames
 {
-    public const string StartConversation = nameof(StartConversation);
-    public const string SubmitConversationCommand = nameof(SubmitConversationCommand);
-    public const string SubmitToolResult = nameof(SubmitToolResult);
-    public const string CreateProjectMissionContainer = nameof(CreateProjectMissionContainer);
-    public const string StartProjectMissionRun = nameof(StartProjectMissionRun);
     public const string CreateMissionConversation = nameof(CreateMissionConversation);
     public const string SubmitMissionTurn = nameof(SubmitMissionTurn);
     public const string StageMissionContentChunk = nameof(StageMissionContentChunk);
-    public const string RetryMissionTurn = nameof(RetryMissionTurn);
     public const string CancelMissionTurn = nameof(CancelMissionTurn);
-    public const string StartEvaluation = nameof(StartEvaluation);
     public const string AttachMissionHands = nameof(AttachMissionHands);
     public const string DetachMissionHands = nameof(DetachMissionHands);
     public const string SubmitMissionHandsResult = nameof(SubmitMissionHandsResult);
     public const string ClaimMissionHandsWork = nameof(ClaimMissionHandsWork);
-    public const string BeginMissionHandsConfirmation = nameof(BeginMissionHandsConfirmation);
     public const string CancelMissionHandsAttempt = nameof(CancelMissionHandsAttempt);
     public const string RecoverMissionHandsInFlight = nameof(RecoverMissionHandsInFlight);
 
     /// <summary>Every command message name, in declaration order.</summary>
     public static IReadOnlyList<string> All { get; } =
     [
-        StartConversation, SubmitConversationCommand, SubmitToolResult, CreateProjectMissionContainer,
-        StartProjectMissionRun, CreateMissionConversation, SubmitMissionTurn, RetryMissionTurn,
-        CancelMissionTurn, StartEvaluation, AttachMissionHands, DetachMissionHands,
-        SubmitMissionHandsResult, ClaimMissionHandsWork, BeginMissionHandsConfirmation,
-        CancelMissionHandsAttempt, RecoverMissionHandsInFlight, StageMissionContentChunk,
+        CreateMissionConversation, SubmitMissionTurn, CancelMissionTurn, AttachMissionHands,
+        DetachMissionHands, SubmitMissionHandsResult, ClaimMissionHandsWork, CancelMissionHandsAttempt,
+        RecoverMissionHandsInFlight, StageMissionContentChunk,
     ];
 }
 
@@ -48,20 +38,15 @@ public static class ConversationQueryNames
 {
     public const string GetConversation = nameof(GetConversation);
     public const string ListMissionConversations = nameof(ListMissionConversations);
-    public const string GetEvaluation = nameof(GetEvaluation);
     public const string GetMissionHandsWork = nameof(GetMissionHandsWork);
     public const string GetMissionContent = nameof(GetMissionContent);
-    public const string ListProjectRuns = nameof(ListProjectRuns);
-    public const string GetProjectRun = nameof(GetProjectRun);
-    public const string ListProjectRunEvents = nameof(ListProjectRunEvents);
-    public const string GetProjectCommand = nameof(GetProjectCommand);
     public const string StreamConversationEvents = nameof(StreamConversationEvents);
 
     /// <summary>Every query message name, in declaration order.</summary>
     public static IReadOnlyList<string> All { get; } =
     [
-        GetConversation, ListMissionConversations, GetEvaluation, GetMissionHandsWork, ListProjectRuns,
-        GetProjectRun, ListProjectRunEvents, GetProjectCommand, StreamConversationEvents, GetMissionContent,
+        GetConversation, ListMissionConversations, GetMissionHandsWork, StreamConversationEvents,
+        GetMissionContent,
     ];
 }
 

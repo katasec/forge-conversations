@@ -184,13 +184,7 @@ public static class EdgeConversion
 
     public static Converted? TryConvert(object request) => request switch
     {
-        StartConversationRequest r => Of(ConversationIngressBodies.StartConversation(r)!, Json.StartConversationIngress),
-        SubmitConversationCommandRequest r => Of(ConversationIngressBodies.SubmitConversationCommand(r)!, Json.SubmitConversationCommandIngress),
-        SubmitToolResultRequest r => Of(ConversationIngressBodies.SubmitToolResult(r)!, Json.SubmitToolResultIngress),
-        CreateProjectMissionContainerRequest r => Of(ConversationIngressBodies.CreateProjectMissionContainer(r)!, Json.CreateProjectMissionContainerIngress),
-        StartProjectMissionRunRequest r => Of(ConversationIngressBodies.StartProjectMissionRun(r)!, Json.StartProjectMissionRunIngress),
         SubmitMissionTurnRequest r => Of(ConversationIngressBodies.SubmitMissionTurn(r)!, Json.SubmitMissionTurnIngress),
-        StartEvaluationRequest r => Of(ConversationIngressBodies.StartEvaluation(r)!, Json.StartEvaluationIngress),
         SubmitMissionToolResultRequest r => Of(ConversationIngressBodies.SubmitMissionHandsResult(r), Json.SubmitMissionToolResultIngress),
         CancelMissionHandsAttemptRequest r => Of(ConversationIngressBodies.CancelMissionHandsAttempt(r)!, Json.CancelMissionHandsAttemptIngress),
         _ => null,

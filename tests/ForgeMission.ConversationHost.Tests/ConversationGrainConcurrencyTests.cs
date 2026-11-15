@@ -25,7 +25,6 @@ public class ConversationGrainConcurrencyTests(AzuriteFixture fixture)
         nameof(IConversationGrain.GetSnapshotAsync),
         nameof(IConversationGrain.ReadAfterAsync),
         nameof(IConversationGrain.ReadContentReferenceAsync),
-        nameof(IConversationGrain.ReadProjectCommandAsync),
     ];
 
     // Phase 54 F1/F3: synchronous, confirmed-state or in-memory only, so they may interleave a commit.
@@ -58,9 +57,9 @@ public class ConversationGrainConcurrencyTests(AzuriteFixture fixture)
     {
         GatedReadEventStore? gate = null;
         await using var host = await fixture.StartHostAsync(store => gate = new GatedReadEventStore(store));
-        var address = new ConversationAddress("dev", Guid.NewGuid());
+        var address = TestRuns.NewAddress();
         var grain = host.GetConversationGrain(address);
-        await AcceptStartCommandAsync(grain, address);
+        await fixture.StartRunAsync(grain, address);
 
         gate!.ArmNextRead();
         var held = grain.ReadAfterAsync(0);
@@ -68,27 +67,18 @@ public class ConversationGrainConcurrencyTests(AzuriteFixture fixture)
 
         // Two ReadOnly calls finish while the first ReadOnly read is still inside the store.
         await grain.GetSnapshotAsync().WaitAsync(OverlapBound);
-        var command = await grain.ReadProjectCommandAsync(Guid.NewGuid()).WaitAsync(OverlapBound);
-        Assert.Equal("wrongPurpose", command.ErrorCode);
+        Assert.Null(await grain.ReadContentReferenceAsync(Guid.NewGuid()).WaitAsync(OverlapBound));
 
         // Non-vacuity: an exclusive call (E2) on the same activation queues behind the held read.
-        var exclusive = grain.ReadProjectRunsAsync(null, null);
+        var exclusive = grain.DetachMissionHandsAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
+            new DetachMissionHandsRequest(address.ConversationId, Guid.NewGuid()), ConversationContractsJsonContext.Default.DetachMissionHandsRequest)));
         await Task.Delay(SerializedProbe);
         Assert.False(exclusive.IsCompleted);
         Assert.False(held.IsCompleted);
 
         gate.Release();
         Assert.Equal(2, (await held.WaitAsync(OverlapBound)).EventJson.Length);
-        Assert.Equal("wrongPurpose", (await exclusive.WaitAsync(OverlapBound)).ErrorCode);
-    }
-
-    private async Task AcceptStartCommandAsync(IConversationGrain grain, ConversationAddress address)
-    {
-        var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
-        var result = await grain.AcceptCommandAsync(new ConversationCommandInput(
-            JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand)));
-        Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);
+        Assert.False((await exclusive.WaitAsync(OverlapBound)).Accepted); // a stale attachment: refused, nothing committed
     }
 
     /// <summary>Real store whose next <see cref="ReadAfterAsync"/>, once armed, signals that it has

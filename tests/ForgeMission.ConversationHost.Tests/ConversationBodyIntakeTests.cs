@@ -308,7 +308,7 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
         // What 0.6.0 stored inline: the same event with the body text in place.
         var message = served[0];
         var expected = new ConversationEvent(eventId, 1, address.ConversationId, runId, message.Sequence,
-            ConversationEventKind.ParticipantMessage, ConversationParticipant.Naive, 1, text, null, null, null, null, null, null,
+            ConversationEventKind.ParticipantMessage, ConversationParticipant.Naive, 1, text, null, null, null,
             message.OccurredAtUtc);
         Assert.Equal(Serialize(expected), Serialize(message));
         Assert.Equal(Serialize(expected), sse[0]);
@@ -343,21 +343,19 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
     public async Task HandsClaim_RepliesStatusOnly_AndTheWorkQueryServesTheHydratedArguments()
     {
         await using var host = await fixture.StartHostAsync();
-        var address = TestMembers.Address(Guid.NewGuid());
+        var address = TestRuns.NewAddress();
         var grain = host.GetConversationGrain(address);
         var launch = TestLaunches.Launch(MissionHandsProfile.ProjectWorkspace);
-        var command = new ConversationCommand(Guid.NewGuid(), address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission,
-            "Durable", await fixture.BodyAsync(address, "goal"), [], null, Launch: launch);
-        Assert.Equal(ConversationCommandOutcome.Accepted, (await grain.AcceptCommandAsync(new ConversationCommandInput(
-            JsonSerializer.Serialize(command, Json.ConversationCommand)))).Outcome);
+        var commandId = Guid.NewGuid();
+        var runId = (await fixture.StartRunAsync(grain, address, launch: launch, commandId: commandId)).RunId;
         var attachment = new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), launch);
         var bus = new InMemoryIngress(host);
         Assert.Equal(200, (await bus.SendAsync(ConversationMessageNames.AttachMissionHands, attachment, Json.AttachMissionHandsRequest)).Status);
         var arguments = """{"file_path":"notes.md","content":"large"}""";
-        var request = new MissionToolRequest(ConversationDeterministicIds.MissionHandsRequest(address.ConversationId, command.CommandId, 0),
-            address.ConversationId, command.CommandId, "Durable", "Researcher", "call", "Write", JsonDocument.Parse(arguments).RootElement.Clone());
+        var request = new MissionToolRequest(ConversationDeterministicIds.MissionHandsRequest(address.ConversationId, commandId, 0),
+            address.ConversationId, commandId, "Durable", "Researcher", "call", "Write", JsonDocument.Parse(arguments).RootElement.Clone());
         Assert.Equal(ConversationProgressOutcome.Appended, (await grain.RecordProgressAsync(new ConversationProgressInput(
-            Serialize(await fixture.PauseAsync(address, request, command.RunId, "saved"))))).Outcome);
+            Serialize(await fixture.PauseAsync(address, request, runId, "saved"))))).Outcome);
 
         var claimed = await bus.SendAsync(ConversationMessageNames.ClaimMissionHandsWork,
             new ClaimMissionHandsWorkRequest(address.ConversationId, attachment.AttachmentId, attachment.ApplicationSessionId), Json.ClaimMissionHandsWorkRequest);
@@ -379,13 +377,8 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
 
     private async Task<(ConversationAddress Address, Guid RunId)> StartRunAsync(ConversationHostInstance host)
     {
-        var address = TestMembers.Address(Guid.NewGuid());
-        var runId = Guid.NewGuid();
-        var command = new ConversationCommand(Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission,
-            "Janus", await fixture.BodyAsync(address, "goal"), [], null);
-        Assert.Equal(ConversationCommandOutcome.Accepted, (await host.GetConversationGrain(address).AcceptCommandAsync(
-            new ConversationCommandInput(JsonSerializer.Serialize(command, Json.ConversationCommand)))).Outcome);
-        return (address, runId);
+        var address = TestRuns.NewAddress();
+        return (address, (await fixture.StartRunAsync(host, address)).RunId!.Value);
     }
 
     private static async Task<Guid> CreateMissionConversationAsync(ConversationHostInstance host)

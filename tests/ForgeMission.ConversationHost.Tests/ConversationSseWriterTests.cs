@@ -134,7 +134,7 @@ public class ConversationSseWriterTests
 
     private static ConversationEvent Event(long sequence) => new(
         Guid.NewGuid(), 1, Address.ConversationId, null, sequence, ConversationEventKind.ParticipantMessage,
-        ConversationParticipant.Forge, null, $"event {sequence}", null, null, null, null, null, null, DateTimeOffset.UnixEpoch);
+        ConversationParticipant.Forge, null, $"event {sequence}", null, null, null, DateTimeOffset.UnixEpoch);
 
     private static ConversationEventRow Row(ConversationEvent @event) => new(@event, null);
 

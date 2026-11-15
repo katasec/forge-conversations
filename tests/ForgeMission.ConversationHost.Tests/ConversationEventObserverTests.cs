@@ -29,7 +29,7 @@ public class ConversationEventObserverTests(AzuriteFixture fixture)
         var cluster = NewClusterId();
         await using var hostA = await fixture.StartHostAsync(clusterId: cluster);
         await using var hostB = await fixture.StartHostAsync(clusterId: cluster);
-        var (address, runId) = await StartConversationOnAsync(hostB, hostB);
+        var (address, runId) = await StartRunOnAsync(hostB, hostB);
         await using var stream = await OpenStreamAsync(hostA, address, deltas: false);
         var grain = hostB.GetConversationGrain(address);
 
@@ -48,7 +48,7 @@ public class ConversationEventObserverTests(AzuriteFixture fixture)
         var cluster = NewClusterId();
         await using var hostA = await fixture.StartHostAsync(clusterId: cluster);
         var hostB = await fixture.StartHostAsync(clusterId: cluster);
-        var (address, runId) = await StartConversationOnAsync(hostB, hostB);
+        var (address, runId) = await StartRunOnAsync(hostB, hostB);
         await using var stream = await OpenStreamAsync(hostA, address, deltas: false);
         await RecordAsync(hostB.GetConversationGrain(address), address, runId, "before");
         Assert.Equal(3, (await stream.NextEventAsync(LiveBound)).Sequence);
@@ -74,7 +74,7 @@ public class ConversationEventObserverTests(AzuriteFixture fixture)
         await using var hostA = await fixture.StartHostAsync(clusterId: cluster);
         await using var hostB = await fixture.StartHostAsync(clusterId: cluster);
         var hostC = await fixture.StartHostAsync(clusterId: cluster);
-        var (address, runId) = await StartConversationOnAsync(hostB, hostB);
+        var (address, runId) = await StartRunOnAsync(hostB, hostB);
         var grain = hostB.GetConversationGrain(address);
 
         // A dead observer: subscribed from silo C, which then stops without unsubscribing.
@@ -103,7 +103,7 @@ public class ConversationEventObserverTests(AzuriteFixture fixture)
         GatedCommitEventStore? gate = null;
         await using var hostA = await fixture.StartHostAsync(clusterId: cluster);
         await using var hostB = await fixture.StartHostAsync(store => gate = new GatedCommitEventStore(store), clusterId: cluster);
-        var (address, runId) = await StartConversationOnAsync(hostB, hostB);
+        var (address, runId) = await StartRunOnAsync(hostB, hostB);
         await using var stream = await OpenStreamAsync(hostA, address, deltas: true);
         var grain = hostB.GetConversationGrain(address);
         await RecordAsync(grain, address, runId, "first");
@@ -131,7 +131,7 @@ public class ConversationEventObserverTests(AzuriteFixture fixture)
         var cluster = NewClusterId();
         await using var hostA = await fixture.StartHostAsync(clusterId: cluster);
         await using var hostB = await fixture.StartHostAsync(clusterId: cluster);
-        var (address, runId) = await StartConversationOnAsync(hostB, hostB);
+        var (address, runId) = await StartRunOnAsync(hostB, hostB);
         await using var stream = await OpenStreamAsync(hostA, address, deltas: true);
         var grain = hostB.GetConversationGrain(address);
         await RecordAsync(grain, address, runId, "first");
@@ -156,22 +156,19 @@ public class ConversationEventObserverTests(AzuriteFixture fixture)
     /// <summary>Starts a conversation (events 1–2) whose grain is activated on <paramref name="target"/>:
     /// the first call carries a placement hint, and the location is then checked; a conversation
     /// that lands elsewhere is abandoned for a fresh one. Fails loudly if none lands.</summary>
-    private async Task<(ConversationAddress Address, Guid RunId)> StartConversationOnAsync(
+    private async Task<(ConversationAddress Address, Guid RunId)> StartRunOnAsync(
         ConversationHostInstance caller, ConversationHostInstance target)
     {
         for (var attempt = 0; attempt < PlacementAttempts; attempt++)
         {
-            var address = TestMembers.Address(Guid.NewGuid());
-            var runId = Guid.NewGuid();
+            var address = TestRuns.NewAddress();
+            Guid runId;
             var grain = caller.GetConversationGrain(address);
             RequestContext.Set(IPlacementDirector.PlacementHintKey, target.SiloAddress);
             try
             {
-                var command = new ConversationCommand(Guid.NewGuid(), address.ConversationId, runId,
-                    ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
-                var result = await grain.AcceptCommandAsync(new ConversationCommandInput(
-                    JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand)));
-                Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);
+                // The create is the activating call, so it carries the placement hint.
+                runId = (await fixture.StartRunAsync(grain, address)).RunId!.Value;
             }
             finally
             {

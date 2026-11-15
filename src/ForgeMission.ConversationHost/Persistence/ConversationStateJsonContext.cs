@@ -7,5 +7,4 @@ namespace ForgeMission.ConversationHost.Persistence;
 /// and the Host-internal body slots (Phase 54 Task 8).</summary>
 [JsonSerializable(typeof(ConversationState))]
 [JsonSerializable(typeof(ConversationEventBodies))]
-[JsonSerializable(typeof(ConversationSnapshotBodies))]
 internal sealed partial class ConversationStateJsonContext : JsonSerializerContext;

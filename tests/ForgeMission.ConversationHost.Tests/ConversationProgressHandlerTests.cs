@@ -15,8 +15,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
     {
         await using var host = await fixture.StartHostAsync();
         var address = new ConversationAddress("dev", Guid.NewGuid());
-        var run = Guid.NewGuid();
-        await AcceptStartCommandAsync(host, address, run);
+        var run = await StartRunAsync(host, address);
         var chunk = ConversationProgressMessageClassifierTests.OutputChunk(address.ConversationId, run, [1]);
         var slot = chunk.Slot.Replace("result.bin", new string('é', 65), StringComparison.Ordinal);
         chunk = chunk with { Slot = slot, Reference = chunk.Reference with {
@@ -31,8 +30,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
     {
         await using var host = await fixture.StartHostAsync();
         var address = new ConversationAddress("dev", Guid.NewGuid());
-        var run = Guid.NewGuid();
-        await AcceptStartCommandAsync(host, address, run);
+        var run = await StartRunAsync(host, address);
         var handler = new ConversationProgressHandler(host.GrainFactory, fixture.BodyStore());
         var foreign = ConversationProgressMessageClassifierTests.OutputChunk(address.ConversationId, Guid.NewGuid(), [1]);
         Assert.Equal(ConversationProgressHandlingOutcome.Rejected, (await handler.HandleAsync(
@@ -62,8 +60,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
     {
         await using var host = await fixture.StartHostAsync();
         var address = new ConversationAddress("dev", Guid.NewGuid());
-        var run = Guid.NewGuid();
-        await AcceptStartCommandAsync(host, address, run);
+        var run = await StartRunAsync(host, address);
         var handler = new ConversationProgressHandler(host.GrainFactory, fixture.BodyStore());
         var chunk = ConversationProgressMessageClassifierTests.OutputChunk(address.ConversationId, run, [0, 255, 128]);
         if (stage)
@@ -152,8 +149,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
         var handler = new ConversationProgressHandler(host.GrainFactory, fixture.BodyStore());
 
         var address = new ConversationAddress("dev", Guid.NewGuid());
-        var runId = Guid.NewGuid();
-        await AcceptStartCommandAsync(host, address, runId);
+        var runId = await StartRunAsync(host, address);
 
         var eventId = Guid.NewGuid();
         var progress = new ConversationProgress(
@@ -192,8 +188,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var handler = new ConversationProgressHandler(host.GrainFactory, fixture.BodyStore());
         var address = new ConversationAddress("dev", Guid.NewGuid());
-        var runId = Guid.NewGuid();
-        await AcceptStartCommandAsync(host, address, runId);
+        var runId = await StartRunAsync(host, address);
         var grain = host.GetConversationGrain(address);
         var before = await SnapshotAsync(grain);
         await using var subscription = await host.EventHub.SubscribeAsync(address, CancellationToken.None);
@@ -223,7 +218,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var handler = new ConversationProgressHandler(host.GrainFactory, fixture.BodyStore());
         var address = new ConversationAddress("dev", Guid.NewGuid());
-        await AcceptStartCommandAsync(host, address, Guid.NewGuid());
+        await StartRunAsync(host, address);
         await using var subscription = await host.EventHub.SubscribeAsync(address, CancellationToken.None);
 
         var result = await handler.HandleAsync(Message(Delta(address.ConversationId, Guid.NewGuid(), "stale")), CancellationToken.None);
@@ -249,8 +244,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
     {
         await using var host = await fixture.StartHostAsync();
         var address = new ConversationAddress("dev", Guid.NewGuid());
-        var runId = Guid.NewGuid();
-        await AcceptStartCommandAsync(host, address, runId);
+        var runId = await StartRunAsync(host, address);
         var grain = host.GetConversationGrain(address);
         var before = await SnapshotAsync(grain);
         var delta = Delta(address.ConversationId, runId, "text");
@@ -296,14 +290,7 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
         eventId, conversationId, Guid.NewGuid(), ConversationEventKind.RunStatus, ConversationParticipant.Forge,
         null, null, null, null, null, null, null, ConversationRunStatus.Completed, DateTimeOffset.UtcNow);
 
-    private async Task AcceptStartCommandAsync(ConversationHostInstance host, ConversationAddress address, Guid runId)
-    {
-        var grain = host.GetConversationGrain(address);
-        var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus",
-            await fixture.BodyAsync(address, "goal"), [], null);
-        var json = System.Text.Json.JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand);
-        var result = await grain.AcceptCommandAsync(new ConversationCommandInput(json));
-        Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);
-    }
+    /// <summary>Starts a Mission Conversation run at <paramref name="address"/>; returns its run id.</summary>
+    private async Task<Guid> StartRunAsync(ConversationHostInstance host, ConversationAddress address) =>
+        (await fixture.StartRunAsync(host, address)).RunId!.Value;
 }

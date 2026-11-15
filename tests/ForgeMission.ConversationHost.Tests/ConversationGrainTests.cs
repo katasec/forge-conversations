@@ -17,10 +17,7 @@ namespace ForgeMission.ConversationHost.Tests;
 [Collection("Azurite")]
 public class ConversationGrainTests(AzuriteFixture fixture)
 {
-    private static ConversationAddress NewAddress() => new("dev", Guid.NewGuid());
-
-    private static string SerializeCommand(ConversationCommand command)
-        => JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand);
+    private static ConversationAddress NewAddress() => TestRuns.NewAddress();
 
     private static string SerializeProgress(ConversationProgress progress)
         => JsonSerializer.Serialize(progress, ConversationContractsJsonContext.Default.ConversationProgress);
@@ -31,19 +28,6 @@ public class ConversationGrainTests(AzuriteFixture fixture)
 
     private static ConversationSnapshot DeserializeSnapshot(ConversationSnapshotResult result)
         => JsonSerializer.Deserialize(result.SnapshotJson, ConversationContractsJsonContext.Default.ConversationSnapshot)!;
-
-    private async Task<ConversationCommandAcceptance> AcceptStartCommandAsync(
-        IConversationGrain grain, ConversationAddress address, Guid runId, string goal = "goal")
-    {
-        var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, goal), [], null);
-        var result = await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(command)));
-        Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);
-        return result.Acceptance!;
-    }
-
-    private async Task<ConversationToolRequestWire> ToolWireAsync(ConversationAddress address, ConversationToolRequest request) =>
-        new(request.RequestId, request.ToolName, await fixture.BodyAsync(address, request.Arguments.GetRawText(), field: ConversationBodyFields.Arguments));
 
     private static DurableMissionLaunch DurableLaunch(MissionHandsProfile profile) =>
         DurableLaunch(profile, Guid.NewGuid(), "experts/Researcher/expert.md");
@@ -80,7 +64,6 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var address = NewAddress();
         var grain = host.GetConversationGrain(address);
-        var runId = Guid.NewGuid();
         var launch = DurableLaunch(MissionHandsProfile.ProjectWorkspace);
         // Same version identity, definition, hash and profile — the only difference is package
         // content, which is exactly what a field-subset comparison would wave through.
@@ -90,10 +73,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         Assert.Equal(launch.Profile, repackaged.Profile);
         Assert.NotEqual(launch.Package!.PackageHash, repackaged.Package!.PackageHash);
 
-        var genericStart = new ConversationCommand(Guid.NewGuid(), address.ConversationId, runId,
-            ConversationCommandKind.StartMission, "Durable", await fixture.BodyAsync(address, "goal"), [], null, Launch: launch);
-        Assert.Equal(ConversationCommandOutcome.Accepted,
-            (await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(genericStart)))).Outcome);
+        await fixture.StartRunAsync(grain, address, launch: launch);
 
         var pinning = new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), launch);
         Assert.True((await grain.AttachMissionHandsAsync(AttachInput(pinning))).Accepted);
@@ -116,20 +96,17 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var address = NewAddress();
         var grain = host.GetConversationGrain(address);
-        var runId = Guid.NewGuid();
         var dispatched = DurableLaunch(MissionHandsProfile.ProjectWorkspace);
         var repackaged = DurableLaunch(MissionHandsProfile.ProjectWorkspace, dispatched.MissionVersionId, "experts/Researcher/other.md");
-        var genericStart = new ConversationCommand(Guid.NewGuid(), address.ConversationId, runId,
-            ConversationCommandKind.StartMission, "Durable", await fixture.BodyAsync(address, "goal"), [], null, Launch: dispatched);
-        Assert.Equal(ConversationCommandOutcome.Accepted,
-            (await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(genericStart)))).Outcome);
+        var commandId = Guid.NewGuid();
+        var runId = (await fixture.StartRunAsync(grain, address, launch: dispatched, commandId: commandId)).RunId;
 
         // Nothing is pinned for hands yet, so this first attachment sets the pinned hands launch
         // to a value that is not the dispatched command's launch.
         var attachment = new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), repackaged);
         Assert.True((await grain.AttachMissionHandsAsync(AttachInput(attachment))).Accepted);
 
-        var turnAttemptId = genericStart.CommandId;
+        var turnAttemptId = commandId;
         var request = new MissionToolRequest(ConversationDeterministicIds.MissionHandsRequest(address.ConversationId, turnAttemptId, 0),
             address.ConversationId, turnAttemptId, "root", "agent", "call", "read", JsonDocument.Parse("{}").RootElement.Clone());
         var pause = await fixture.PauseAsync(address, request, runId, "opaque-continuation");
@@ -144,14 +121,10 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var address = NewAddress();
         var grain = host.GetConversationGrain(address);
-        var runId = Guid.NewGuid();
         var packaged = DurableLaunch(MissionHandsProfile.ProjectWorkspace);
         // Schema-4 shape: attachable for historic read/reconnect, but carries no frozen package.
         var schemaFour = packaged with { Package = null };
-        var genericStart = new ConversationCommand(Guid.NewGuid(), address.ConversationId, runId,
-            ConversationCommandKind.StartMission, "Durable", await fixture.BodyAsync(address, "goal"), [], null, Launch: packaged);
-        Assert.Equal(ConversationCommandOutcome.Accepted,
-            (await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(genericStart)))).Outcome);
+        await fixture.StartRunAsync(grain, address, launch: packaged);
 
         var pinning = new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), schemaFour);
         Assert.True((await grain.AttachMissionHandsAsync(AttachInput(pinning))).Accepted);
@@ -175,17 +148,23 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var address = NewAddress();
         var grain = host.GetConversationGrain(address);
-        var runId = Guid.NewGuid();
         var launch = DurableLaunch(MissionHandsProfile.ProjectWorkspace);
-        var history = withHistory
-            ? await fixture.BodyAsync(address, MissionHistoryJson.Serialize(new MissionHistory(
-                [new(MissionHistoryRole.User, "earlier"), new(MissionHistoryRole.Assistant, "earlier answer")])))
-            : null;
-        var genericStart = new ConversationCommand(Guid.NewGuid(), address.ConversationId, runId,
-            ConversationCommandKind.StartMission, "Durable", await fixture.BodyAsync(address, "goal"), [], null, Launch: launch,
-            MissionInput: history);
-        Assert.Equal(ConversationCommandOutcome.Accepted,
-            (await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(genericStart)))).Outcome);
+        await TestRuns.CreateAsync(grain, launch);
+        if (withHistory)
+        {
+            // An earlier completed turn: the next turn's start command carries it as history.
+            var earlier = await fixture.SubmitTurnAsync(grain, address, Guid.NewGuid(), "earlier");
+            Assert.Equal(ConversationCommandOutcome.Accepted, earlier.Outcome);
+            Assert.Equal(ConversationProgressOutcome.Appended, (await grain.RecordProgressAsync(await RunProgressAsync(
+                address, earlier.Acceptance!.RunId!.Value, ConversationEventKind.RunStatus, ConversationRunStatus.Completed))).Outcome);
+        }
+        var commandId = Guid.NewGuid();
+        var turn = await fixture.SubmitTurnAsync(grain, address, commandId);
+        Assert.Equal(ConversationCommandOutcome.Accepted, turn.Outcome);
+        var runId = turn.Acceptance!.RunId!.Value;
+        var queued = turn.Acceptance.AcceptedSequence;
+        var history = Assert.Single(host.Dispatcher.Sent, sent => sent.Command.CommandId == commandId).Command.MissionInput;
+        Assert.Equal(withHistory, history is not null);
         var invalidLaunch = launch with { DefinitionHash = "sha256:deadbeef" };
         var invalidAttachment = new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), invalidLaunch);
         Assert.False((await grain.AttachMissionHandsAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
@@ -197,7 +176,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
             new DetachMissionHandsRequest(address.ConversationId, firstAttachment.AttachmentId),
             ConversationContractsJsonContext.Default.DetachMissionHandsRequest)))).Accepted);
 
-        var turnAttemptId = genericStart.CommandId;
+        var turnAttemptId = commandId;
         var request = new MissionToolRequest(ConversationDeterministicIds.MissionHandsRequest(address.ConversationId, turnAttemptId, 0),
             address.ConversationId, turnAttemptId, "root", "agent", "call", "read", JsonDocument.Parse("{}").RootElement.Clone());
         var forgedRequest = request with { ToolRequestId = Guid.NewGuid(), TurnAttemptId = Guid.NewGuid() };
@@ -205,11 +184,11 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         Assert.Equal(ConversationProgressOutcome.Rejected,
             (await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(forgedPause)))).Outcome);
         // This is the Worker queue fact, not a direct Host-private request. Host accepts it only
-        // because its attempt ID is the generic start command it dispatched.
+        // because its attempt ID is the turn's start command it dispatched.
         var workerPause = await fixture.PauseAsync(address, request, runId, "opaque-continuation");
         var awaiting = await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(workerPause)));
         Assert.Equal(ConversationProgressOutcome.Appended, awaiting.Outcome);
-        Assert.Equal(4, awaiting.Sequence);
+        Assert.Equal(queued + 2, awaiting.Sequence);
 
         var freshAttachment = firstAttachment with { AttachmentId = Guid.NewGuid(), ApplicationSessionId = Guid.NewGuid() };
         Assert.True((await grain.AttachMissionHandsAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
@@ -228,15 +207,6 @@ public class ConversationGrainTests(AzuriteFixture fixture)
             new GetMissionHandsWorkRequest(address.ConversationId, freshAttachment.AttachmentId, Guid.NewGuid()),
             ConversationContractsJsonContext.Default.GetMissionHandsWorkRequest)));
         Assert.False(forgedWork.Accepted);
-        var confirmation = await grain.BeginMissionHandsConfirmationAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
-            new BeginMissionHandsConfirmationRequest(address.ConversationId, freshAttachment.AttachmentId, request.ToolRequestId),
-            ConversationContractsJsonContext.Default.BeginMissionHandsConfirmationRequest)));
-        Assert.True(confirmation.Accepted);
-        var awaitingConfirmation = await grain.GetMissionHandsWorkAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
-            new GetMissionHandsWorkRequest(address.ConversationId, freshAttachment.AttachmentId, freshAttachment.ApplicationSessionId),
-            ConversationContractsJsonContext.Default.GetMissionHandsWorkRequest)));
-        Assert.Equal(MissionHandsStatus.AwaitingToolConfirmation,
-            JsonSerializer.Deserialize(awaitingConfirmation.ResultJson, ConversationContractsJsonContext.Default.MissionHandsWorkItem)!.Status);
         var claimed = await grain.ClaimMissionHandsWorkAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
             new ClaimMissionHandsWorkRequest(address.ConversationId, freshAttachment.AttachmentId, freshAttachment.ApplicationSessionId),
             ConversationContractsJsonContext.Default.ClaimMissionHandsWorkRequest)));
@@ -258,8 +228,8 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         var replay = await grain.AcceptMissionHandsResultAsync(await fixture.HandsResultInputAsync(address, result));
         Assert.True(accepted.Accepted);
         Assert.True(replay.Accepted);
-        Assert.Equal(7, JsonSerializer.Deserialize(accepted.ResultJson, ConversationContractsJsonContext.Default.MissionHandsResult)!.AcceptedSequence);
-        Assert.Equal(7, JsonSerializer.Deserialize(replay.ResultJson, ConversationContractsJsonContext.Default.MissionHandsResult)!.AcceptedSequence);
+        Assert.Equal(queued + 4, JsonSerializer.Deserialize(accepted.ResultJson, ConversationContractsJsonContext.Default.MissionHandsResult)!.AcceptedSequence);
+        Assert.Equal(queued + 4, JsonSerializer.Deserialize(replay.ResultJson, ConversationContractsJsonContext.Default.MissionHandsResult)!.AcceptedSequence);
         var mismatchedReplay = await grain.AcceptMissionHandsResultAsync(await fixture.HandsResultInputAsync(address, result with { Outcome = MissionToolOutcome.Failed, Reason = "altered" }));
         Assert.False(mismatchedReplay.Accepted);
 
@@ -275,13 +245,14 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         // The continuation carries the start command's history reference, or none when it had none (Phase 58).
         Assert.Equal(history, continuation.MissionInput);
 
-        var events = DeserializeEvents(await grain.ReadAfterAsync(0));
-        Assert.Equal([1L, 2L, 3L, 4L, 5L, 6L, 7L], events.Select(@event => @event.Sequence));
+        var events = DeserializeEvents(await grain.ReadAfterAsync(queued - 2));
+        Assert.Equal(Enumerable.Range(0, 6).Select(offset => queued - 1 + offset), events.Select(@event => @event.Sequence));
+        Assert.Equal(ConversationEventKind.UserMessage, events[0].Kind);
+        Assert.Equal(ConversationEventKind.RunStatus, events[1].Kind);
         Assert.Equal(ConversationEventKind.MissionHandsRequested, events[2].Kind);
         Assert.Equal(ConversationEventKind.MissionHandsAwaiting, events[3].Kind);
-        Assert.Equal(ConversationEventKind.MissionHandsAwaitingToolConfirmation, events[4].Kind);
-        Assert.Equal(ConversationEventKind.MissionHandsInFlight, events[5].Kind);
-        Assert.Equal(ConversationEventKind.MissionHandsResult, events[6].Kind);
+        Assert.Equal(ConversationEventKind.MissionHandsInFlight, events[4].Kind);
+        Assert.Equal(ConversationEventKind.MissionHandsResult, events[5].Kind);
     }
 
     // The Host half of the pause -> result -> continuation chain. The runner half (pause fact
@@ -294,14 +265,10 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         var address = NewAddress();
         var grain = host.GetConversationGrain(address);
         var launch = DurableLaunch(MissionHandsProfile.ProjectWorkspace);
-        var projectId = Guid.NewGuid();
-        Assert.Equal(ConversationCommandOutcome.Accepted, (await grain.AcceptProjectMissionContainerCreateAsync(
-            new ConversationProjectMissionCreateInput(ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), projectId, await fixture.BodyJsonAsync(address, "goal")))).Outcome);
         var commandId = Guid.NewGuid();
-        Assert.Equal(ConversationCommandOutcome.Accepted,
-            (await grain.AcceptProjectMissionRunAsync(new ConversationProjectMissionRunInput(commandId, "Durable", await fixture.BodyJsonAsync(address, "input"),
-                JsonSerializer.Serialize(launch, ConversationContractsJsonContext.Default.DurableMissionLaunch)))).Outcome);
+        await fixture.StartRunAsync(grain, address, "input", launch, commandId);
         var start = Assert.Single(host.Dispatcher.Sent, item => item.Command.Kind == ConversationCommandKind.StartMission).Command;
+        Assert.Equal(commandId, start.CommandId);
         var attachment = new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), launch);
         Assert.True((await grain.AttachMissionHandsAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(attachment,
             ConversationContractsJsonContext.Default.AttachMissionHandsRequest)))).Accepted);
@@ -338,12 +305,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         var address = NewAddress();
         var grain = host.GetConversationGrain(address);
         var launch = DurableLaunch(MissionHandsProfile.ProjectWorkspace);
-        var projectId = Guid.NewGuid();
-        Assert.Equal(ConversationCommandOutcome.Accepted, (await grain.AcceptProjectMissionContainerCreateAsync(
-            new ConversationProjectMissionCreateInput(ConversationDeterministicIds.ProjectMissionContainerCreate(projectId), projectId, await fixture.BodyJsonAsync(address, "goal")))).Outcome);
-        Assert.Equal(ConversationCommandOutcome.Accepted,
-            (await grain.AcceptProjectMissionRunAsync(new ConversationProjectMissionRunInput(Guid.NewGuid(), "Durable", await fixture.BodyJsonAsync(address, "input"),
-                JsonSerializer.Serialize(launch, ConversationContractsJsonContext.Default.DurableMissionLaunch)))).Outcome);
+        await fixture.StartRunAsync(grain, address, "input", launch);
         var start = Assert.Single(host.Dispatcher.Sent, item => item.Command.Kind == ConversationCommandKind.StartMission).Command;
         var attachment = new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), launch);
         Assert.True((await grain.AttachMissionHandsAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(attachment,
@@ -370,10 +332,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         Assert.Contains("\"call\"", work.ResultJson, StringComparison.Ordinal); // the work item really carries the request
         var events = await grain.ReadAfterAsync(0);
         Assert.Contains(DeserializeEvents(events), @event => @event.Kind == ConversationEventKind.MissionHandsRequested);
-        var runEvents = await grain.ReadProjectRunEventsAsync(start.RunId!.Value, 0, null);
-        Assert.Null(runEvents.ErrorCode);
-        Assert.Contains("MissionHandsRequested", runEvents.PayloadJson!, StringComparison.OrdinalIgnoreCase);
-        var clientFacing = new[] { work.ResultJson, claim.ResultJson, (await grain.GetSnapshotAsync()).SnapshotJson, runEvents.PayloadJson! }
+        var clientFacing = new[] { work.ResultJson, claim.ResultJson, (await grain.GetSnapshotAsync()).SnapshotJson }
             .Concat(events.EventJson);
         Assert.All(clientFacing, json => Assert.DoesNotContain(secret, json, StringComparison.Ordinal));
 
@@ -391,7 +350,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var address = NewAddress();
         var grain = host.GetConversationGrain(address);
-        await AcceptStartCommandAsync(grain, address, Guid.NewGuid());
+        await fixture.StartRunAsync(grain, address);
         const string definition = "mission Cancel";
         var launch = new DurableMissionLaunch(Guid.NewGuid(), 1, Hash(definition), definition, MissionHandsProfile.ProjectWorkspace);
         var attachment = new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), launch);
@@ -439,7 +398,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         await using (var firstHost = await fixture.StartHostAsync())
         {
             var grain = firstHost.GetConversationGrain(address);
-            await AcceptStartCommandAsync(grain, address, Guid.NewGuid());
+            await fixture.StartRunAsync(grain, address);
             const string definition = "mission Recovery";
             var launch = new DurableMissionLaunch(Guid.NewGuid(), 1, Hash(definition), definition, MissionHandsProfile.ProjectWorkspace);
             var attachment = new AttachMissionHandsRequest(address.ConversationId, attachmentId, applicationSessionId, launch);
@@ -465,7 +424,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var address = NewAddress();
         var grain = host.GetConversationGrain(address);
-        await AcceptStartCommandAsync(grain, address, Guid.NewGuid());
+        await fixture.StartRunAsync(grain, address);
         const string definition = "mission Claim";
         var launch = new DurableMissionLaunch(Guid.NewGuid(), 1, Hash(definition), definition, MissionHandsProfile.ProjectWorkspace);
         var attachment = new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), launch);
@@ -496,7 +455,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var address = NewAddress();
         var grain = host.GetConversationGrain(address);
-        await AcceptStartCommandAsync(grain, address, Guid.NewGuid());
+        await fixture.StartRunAsync(grain, address);
         const string definition = "mission Handoff";
         var launch = new DurableMissionLaunch(Guid.NewGuid(), 1, Hash(definition), definition, MissionHandsProfile.ProjectWorkspace);
         var oldAttachment = new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), launch);
@@ -551,7 +510,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         await using (var firstHost = await fixture.StartHostAsync())
         {
             var grain = firstHost.GetConversationGrain(address);
-            await AcceptStartCommandAsync(grain, address, Guid.NewGuid());
+            await fixture.StartRunAsync(grain, address);
             Assert.True((await grain.AttachMissionHandsAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
                 oldAttachment, ConversationContractsJsonContext.Default.AttachMissionHandsRequest)))).Accepted);
             Assert.True((await grain.RecordMissionHandsRequestAsync(await fixture.HandsRequestInputAsync(address, request, "continuation"))).Accepted);
@@ -596,7 +555,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         await using (var firstHost = await fixture.StartHostAsync())
         {
             var grain = firstHost.GetConversationGrain(address);
-            await AcceptStartCommandAsync(grain, address, Guid.NewGuid());
+            await fixture.StartRunAsync(grain, address);
             Assert.True((await grain.AttachMissionHandsAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
                 oldAttachment, ConversationContractsJsonContext.Default.AttachMissionHandsRequest)))).Accepted);
             Assert.True((await grain.RecordMissionHandsRequestAsync(await fixture.HandsRequestInputAsync(address, interruptedRequest, "continuation"))).Accepted);
@@ -659,20 +618,11 @@ public class ConversationGrainTests(AzuriteFixture fixture)
     public async Task Command_CreatesOrderedEvents_FreshHostReactivatesAndReplaysInOrder()
     {
         var address = NewAddress();
-        var runId = Guid.NewGuid();
-        Guid commandId;
+        var commandId = Guid.NewGuid();
         ConversationCommandAcceptance acceptance;
 
         await using (var host1 = await fixture.StartHostAsync())
-        {
-            var grain = host1.GetConversationGrain(address);
-            commandId = Guid.NewGuid();
-            var command = new ConversationCommand(
-                commandId, address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal text"), [], null);
-            var result = await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(command)));
-            Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);
-            acceptance = result.Acceptance!;
-        }
+            acceptance = await fixture.StartRunAsync(host1, address, "goal text", commandId: commandId);
 
         Assert.Equal(2, acceptance.AcceptedSequence);
         Assert.Equal(ConversationRunStatus.Queued, acceptance.Status);
@@ -685,6 +635,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         Assert.Equal(commandId, events[0].EventId); // UserMessage's EventId is the CommandId.
         Assert.Equal(1, events[0].Sequence);
         Assert.Equal(ConversationEventKind.UserMessage, events[0].Kind);
+        Assert.Equal(acceptance.RunId, events[0].RunId);
         Assert.Equal(2, events[1].Sequence);
         Assert.Equal(ConversationEventKind.RunStatus, events[1].Kind);
         Assert.Equal(ConversationRunStatus.Queued, events[1].RunStatus);
@@ -696,64 +647,37 @@ public class ConversationGrainTests(AzuriteFixture fixture)
     public async Task RepeatingCommandId_ReturnsPriorAcceptance_NoNewEventOrSequence()
     {
         var address = NewAddress();
-        var runId = Guid.NewGuid();
-        var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
-        var commandJson = SerializeCommand(command);
+        var commandId = Guid.NewGuid();
 
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
+        await TestRuns.CreateAsync(grain);
 
-        var first = await grain.AcceptCommandAsync(new ConversationCommandInput(commandJson));
-        var second = await grain.AcceptCommandAsync(new ConversationCommandInput(commandJson));
+        var first = await fixture.SubmitTurnAsync(grain, address, commandId);
+        var second = await fixture.SubmitTurnAsync(grain, address, commandId);
 
         Assert.Equal(ConversationCommandOutcome.Accepted, first.Outcome);
         Assert.Equal(ConversationCommandOutcome.Accepted, second.Outcome);
         Assert.Equal(first.Acceptance!.AcceptedSequence, second.Acceptance!.AcceptedSequence);
         Assert.Equal(first.Acceptance.Status, second.Acceptance.Status);
+        Assert.Equal(first.Acceptance.RunId, second.Acceptance.RunId);
         Assert.Equal(2, (await grain.ReadAfterAsync(0)).EventJson.Length);
-    }
-
-    [Fact]
-    public async Task RepeatingCommandId_WithChangedMissionRef_IsTypedConflict()
-    {
-        var address = NewAddress();
-        var runId = Guid.NewGuid();
-        var original = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
-
-        await using var host = await fixture.StartHostAsync();
-        var grain = host.GetConversationGrain(address);
-        await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(original)));
-
-        // Same CommandId, but MissionRef differs — not reflected in the UserMessage event's own
-        // fields at all, so this specifically proves the associated-command-JSON comparison, not
-        // just the event-text check.
-        var changed = original with { MissionRef = "DifferentMission" };
-
-        var result = await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(changed)));
-
-        Assert.Equal(ConversationCommandOutcome.Conflict, result.Outcome);
-        Assert.Null(result.Acceptance);
-        Assert.NotNull(result.Reason);
-        Assert.Equal(2, (await grain.ReadAfterAsync(0)).EventJson.Length); // no new event appended
+        Assert.Single(host.Dispatcher.Sent);
     }
 
     [Fact]
     public async Task RepeatingCommandId_WithChangedGoal_IsTypedConflict()
     {
         var address = NewAddress();
-        var runId = Guid.NewGuid();
-        var original = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "original goal"), [], null);
+        var commandId = Guid.NewGuid();
 
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
-        await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(original)));
+        await fixture.StartRunAsync(grain, address, "original goal", commandId: commandId);
 
-        var changed = original with { Goal = await fixture.BodyAsync(address, "different goal") };
-
-        var result = await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(changed)));
+        var changed = await fixture.BodyAsync(address, "different goal");
+        var result = await grain.AcceptMissionConversationTurnAsync(
+            new MissionConversationTurnInput(commandId, ConversationBodyJson.Serialize(changed)));
 
         Assert.Equal(ConversationCommandOutcome.Conflict, result.Outcome);
         Assert.Null(result.Acceptance);
@@ -765,11 +689,10 @@ public class ConversationGrainTests(AzuriteFixture fixture)
     public async Task RepeatingProgressEventId_ReturnsAlreadyRecorded_NoNewEvent()
     {
         var address = NewAddress();
-        var runId = Guid.NewGuid();
 
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
-        await AcceptStartCommandAsync(grain, address, runId);
+        var runId = (await fixture.StartRunAsync(grain, address)).RunId!.Value;
 
         var progress = new ConversationProgress(
             Guid.NewGuid(), address.ConversationId, runId, ConversationEventKind.ParticipantStarted,
@@ -789,11 +712,10 @@ public class ConversationGrainTests(AzuriteFixture fixture)
     public async Task ProgressEventId_SameIdDifferentPayload_FailsLoudlyAsRejected()
     {
         var address = NewAddress();
-        var runId = Guid.NewGuid();
 
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
-        await AcceptStartCommandAsync(grain, address, runId);
+        var runId = (await fixture.StartRunAsync(grain, address)).RunId!.Value;
 
         var eventId = Guid.NewGuid();
         var progress1 = new ConversationProgress(
@@ -820,8 +742,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         var address = NewAddress();
         await using var hostA = await fixture.StartHostAsync();
         var grainA = hostA.GetConversationGrain(address);
-        var firstRun = Guid.NewGuid();
-        await AcceptStartCommandAsync(grainA, address, firstRun);
+        var firstRun = (await fixture.StartRunAsync(grainA, address)).RunId!.Value;
         await grainA.RecordProgressAsync(await RunProgressAsync(address, firstRun, ConversationEventKind.RunStatus, ConversationRunStatus.Completed));
 
         // A second cluster over the same storage: its own activation of the same grain, the shape
@@ -832,12 +753,12 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         var grainB = hostB.GetConversationGrain(address);
         Assert.Null(DeserializeSnapshot(await grainB.GetSnapshotAsync()).ActiveRunId);
 
-        var winner = await grainA.AcceptFollowupCommandAsync(new ConversationFollowupCommandInput(Guid.NewGuid(), await fixture.BodyJsonAsync(address, "winner")));
+        var winner = await fixture.SubmitTurnAsync(grainA, address, Guid.NewGuid(), "winner");
         var loserCommandId = Guid.NewGuid();
-        var loser = await grainB.AcceptFollowupCommandAsync(new ConversationFollowupCommandInput(loserCommandId, await fixture.BodyJsonAsync(address, "loser")));
+        var loser = await fixture.SubmitTurnAsync(grainB, address, loserCommandId, "loser");
 
         Assert.Equal(ConversationCommandOutcome.Accepted, winner.Outcome);
-        Assert.Equal(ConversationCommandOutcome.Conflict, loser.Outcome);
+        Assert.Equal(ConversationCommandOutcome.RunAlreadyActive, loser.Outcome);
         Assert.Equal(1, seamB!.Conflicts); // B's commit lost on the stale ETag; the re-decide saw A's run.
         Assert.Equal(winner.Acceptance!.RunId, DeserializeSnapshot(await grainB.GetSnapshotAsync()).ActiveRunId);
         var events = await fixture.HydrateAsync(address, await grainA.ReadAfterAsync(0));
@@ -851,21 +772,22 @@ public class ConversationGrainTests(AzuriteFixture fixture)
     public async Task AmbiguousCommit_WriteLandsThenCallThrows_YieldsOneEventPairAndOneSend()
     {
         var address = NewAddress();
-        var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
+        var commandId = Guid.NewGuid();
         CommitSeamEventStore? seam = null;
-        await using var host = await fixture.StartHostAsync(store => seam = new CommitSeamEventStore(store, throwAfterCommitNumber: 1));
+        // Commit 1 creates the Mission Conversation; commit 2 is the turn, which lands and then throws.
+        await using var host = await fixture.StartHostAsync(store => seam = new CommitSeamEventStore(store, throwAfterCommitNumber: 2));
         await using var subscription = await host.EventHub.SubscribeAsync(address, CancellationToken.None);
         var grain = host.GetConversationGrain(address);
+        await TestRuns.CreateAsync(grain);
 
-        var result = await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(command)));
+        var result = await fixture.SubmitTurnAsync(grain, address, commandId);
 
         Assert.Equal(1, seam!.ThrownAfterCommit);
         Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);
         Assert.Equal(2, result.Acceptance!.AcceptedSequence);
         var events = DeserializeEvents(await grain.ReadAfterAsync(0));
         Assert.Equal([ConversationEventKind.UserMessage, ConversationEventKind.RunStatus], events.Select(e => e.Kind));
-        Assert.Equal(command.CommandId, Assert.Single(host.Dispatcher.Sent).Command.CommandId);
+        Assert.Equal(commandId, Assert.Single(host.Dispatcher.Sent).Command.CommandId);
         Assert.Empty((await host.EventStore.ReadStateAsync(address, default)).State.OwedDispatches);
         // The ambiguous transition was never confirmed by this call, so it published nothing;
         // a subscriber catches up from the Table.
@@ -876,10 +798,9 @@ public class ConversationGrainTests(AzuriteFixture fixture)
     public async Task ProgressWithABodyOverTheOldInlineLimit_IsStoredAsABody_AndHydratesUnchanged()
     {
         var address = NewAddress();
-        var runId = Guid.NewGuid();
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
-        await AcceptStartCommandAsync(grain, address, runId);
+        var runId = (await fixture.StartRunAsync(grain, address)).RunId!.Value;
         var large = new string('x', 400_000);
 
         var appended = await grain.RecordProgressAsync(
@@ -897,10 +818,8 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         var address = NewAddress();
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
-        var runId = Guid.NewGuid();
-        var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
-        await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(command)));
+        var commandId = Guid.NewGuid();
+        var runId = (await fixture.StartRunAsync(grain, address, commandId: commandId)).RunId!.Value;
         const string definition = "mission Reuse";
         var launch = new DurableMissionLaunch(Guid.NewGuid(), 1, Hash(definition), definition, MissionHandsProfile.ProjectWorkspace);
         Assert.True((await grain.AttachMissionHandsAsync(AttachInput(
@@ -908,7 +827,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
 
         // A hands request whose id is an already-recorded event id: its receipt row exists, so the
         // commit could never succeed. It fails here, loudly, instead of reaching storage.
-        var reused = new MissionToolRequest(command.CommandId, address.ConversationId, runId, "mission", "agent", "call", "Read",
+        var reused = new MissionToolRequest(commandId, address.ConversationId, runId, "mission", "agent", "call", "Read",
             JsonDocument.Parse("""{"file_path":"notes.md"}""").RootElement.Clone());
         var reusedInput = await fixture.HandsRequestInputAsync(address, reused, "continuation");
         await Assert.ThrowsAsync<InvalidOperationException>(() => grain.RecordMissionHandsRequestAsync(reusedInput));
@@ -979,12 +898,12 @@ public class ConversationGrainTests(AzuriteFixture fixture)
     public async Task ExecutingProvider_SiloRestart_NextProgressThroughConversationGrain_Completes()
     {
         var address = NewAddress();
-        var runId = Guid.NewGuid();
+        Guid runId;
 
         await using (var host1 = await fixture.StartHostAsync())
         {
             var grain = host1.GetConversationGrain(address);
-            await AcceptStartCommandAsync(grain, address, runId);
+            runId = (await fixture.StartRunAsync(grain, address)).RunId!.Value;
             var started = await grain.RecordProgressAsync(await RunProgressAsync(address, runId, ConversationEventKind.ParticipantStarted));
             Assert.Equal(ConversationProgressOutcome.Appended, started.Outcome);
         }
@@ -1018,125 +937,16 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         Assert.DoesNotContain(events, e => e.RunStatus == ConversationRunStatus.Interrupted);
     }
 
-    // ── ConversationState snapshot reflects WaitingForTool (review fix) ────
+    // ── 5. Turn command ids that collide with another fact ───────────────────────
 
     [Fact]
-    public async Task ToolRequestedProgress_UpdatesSnapshotStatusToWaitingForTool_AndSurvivesReactivation()
+    public async Task MissionTurn_ReusingEventIdFromDifferentKind_IsTypedConflict()
     {
         var address = NewAddress();
-        var runId = Guid.NewGuid();
-
-        using var argumentsDoc = JsonDocument.Parse("""{"path":"mission/notes.md"}""");
-        var toolRequest = new ConversationToolRequest(Guid.NewGuid(), "read_file", argumentsDoc.RootElement);
-
-        await using (var host1 = await fixture.StartHostAsync())
-        {
-            var grain = host1.GetConversationGrain(address);
-            await AcceptStartCommandAsync(grain, address, runId);
-
-            var progress = new ConversationProgress(
-                Guid.NewGuid(), address.ConversationId, runId, ConversationEventKind.ToolRequested,
-                ConversationParticipant.Implementer, 1, null, null, null, await ToolWireAsync(address, toolRequest), null, null, null,
-                DateTimeOffset.UtcNow);
-            await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(progress)));
-
-            var snapshot = DeserializeSnapshot(await grain.GetSnapshotAsync());
-            Assert.Equal(ConversationRunStatus.WaitingForTool, snapshot.Status);
-            Assert.Equal(toolRequest.RequestId, snapshot.ExpectedToolRequestId);
-        }
-
-        await using var host2 = await fixture.StartHostAsync();
-        var grain2 = host2.GetConversationGrain(address);
-        var snapshot2 = DeserializeSnapshot(await grain2.GetSnapshotAsync());
-
-        Assert.Equal(ConversationRunStatus.WaitingForTool, snapshot2.Status);
-        Assert.Equal(toolRequest.RequestId, snapshot2.ExpectedToolRequestId);
-    }
-
-    // ── 6. Tool-shaped JsonElement across a real grain call ──────────────────────
-
-    [Fact]
-    public async Task ToolShapedJsonElementPayload_CrossesGrainCall_SurvivesReactivation()
-    {
-        var address = NewAddress();
-        var runId = Guid.NewGuid();
-
-        using var argumentsDoc = JsonDocument.Parse("""{"path":"mission/notes.md","recursive":true}""");
-        var toolRequest = new ConversationToolRequest(Guid.NewGuid(), "read_file", argumentsDoc.RootElement);
-
-        await using (var host1 = await fixture.StartHostAsync())
-        {
-            var grain = host1.GetConversationGrain(address);
-            await AcceptStartCommandAsync(grain, address, runId);
-
-            var progress = new ConversationProgress(
-                Guid.NewGuid(), address.ConversationId, runId, ConversationEventKind.ToolRequested,
-                ConversationParticipant.Implementer, 1, null, null, null, await ToolWireAsync(address, toolRequest), null, null, null,
-                DateTimeOffset.UtcNow);
-
-            var acceptance = await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(progress)));
-            Assert.Equal(ConversationProgressOutcome.Appended, acceptance.Outcome);
-        }
-
-        await using var host2 = await fixture.StartHostAsync();
-        var grain2 = host2.GetConversationGrain(address);
-        var events = await fixture.HydrateAsync(address, await grain2.ReadAfterAsync(0));
-
-        var toolRequested = Assert.Single(events, e => e.Kind == ConversationEventKind.ToolRequested);
-        Assert.Equal("mission/notes.md", toolRequested.ToolRequest!.Arguments.GetProperty("path").GetString());
-        Assert.True(toolRequested.ToolRequest.Arguments.GetProperty("recursive").GetBoolean());
-    }
-
-    // ── 7. Follow-up commands (Task 6) ───────────────────────────────────────────
-
-    [Fact]
-    public async Task Followup_UsesPinnedCapabilities_NotClientSupplied()
-    {
-        var address = NewAddress();
-        var runId = Guid.NewGuid();
-
-        using var schemaDoc = JsonDocument.Parse("""{"type":"object"}""");
-        var capabilities = new[] { new ConversationCapabilityDeclaration("read_file", "Reads a file", schemaDoc.RootElement) };
 
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
-
-        var startCommand = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), capabilities, null);
-        var startResult = await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(startCommand)));
-        Assert.Equal(ConversationCommandOutcome.Accepted, startResult.Outcome);
-
-        // Terminate the first run so a follow-up is allowed.
-        var completed = new ConversationProgress(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationEventKind.RunStatus,
-            ConversationParticipant.Forge, null, null, null, null, null, null, null,
-            ConversationRunStatus.Completed, DateTimeOffset.UtcNow);
-        var completeAcceptance = await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(completed)));
-        Assert.Equal(ConversationProgressOutcome.Appended, completeAcceptance.Outcome);
-
-        var followupResult = await grain.AcceptFollowupCommandAsync(
-            new ConversationFollowupCommandInput(Guid.NewGuid(), ConversationBodyJson.Serialize(await fixture.BodyAsync(address, "follow-up text"))!));
-        Assert.Equal(ConversationCommandOutcome.Accepted, followupResult.Outcome);
-        Assert.NotEqual(runId, followupResult.Acceptance!.RunId); // a genuinely new run
-
-        var followupDispatch = Assert.Single(
-            host.Dispatcher.Sent, s => s.Command.Kind == ConversationCommandKind.StartMission && s.Command.RunId != runId);
-        Assert.Equal("follow-up text", await fixture.ReadBodyAsync(address, followupDispatch.Command.Goal));
-
-        Assert.Equal(capabilities.Length, followupDispatch.Command.Capabilities.Length);
-        Assert.Equal(capabilities[0].Name, followupDispatch.Command.Capabilities[0].Name);
-        Assert.Equal(capabilities[0].Description, followupDispatch.Command.Capabilities[0].Description);
-    }
-
-    [Fact]
-    public async Task AcceptCommand_ReusingEventIdFromDifferentKind_IsTypedConflict()
-    {
-        var address = NewAddress();
-        var runId = Guid.NewGuid();
-
-        await using var host = await fixture.StartHostAsync();
-        var grain = host.GetConversationGrain(address);
-        await AcceptStartCommandAsync(grain, address, runId);
+        var runId = (await fixture.StartRunAsync(grain, address)).RunId!.Value;
 
         var collidingId = Guid.NewGuid();
         var participantStarted = new ConversationProgress(
@@ -1145,9 +955,7 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         var progressAcceptance = await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(participantStarted)));
         Assert.Equal(ConversationProgressOutcome.Appended, progressAcceptance.Outcome);
 
-        var reusedIdCommand = new ConversationCommand(
-            collidingId, address.ConversationId, Guid.NewGuid(), ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, "goal"), [], null);
-        var result = await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(reusedIdCommand)));
+        var result = await fixture.SubmitTurnAsync(grain, address, collidingId);
 
         Assert.Equal(ConversationCommandOutcome.Conflict, result.Outcome);
         Assert.Null(result.Acceptance);
@@ -1155,14 +963,13 @@ public class ConversationGrainTests(AzuriteFixture fixture)
     }
 
     [Fact]
-    public async Task AcceptFollowup_ReusingEventIdFromDifferentKind_IsTypedConflict()
+    public async Task MissionTurnAfterCompletion_ReusingEventIdFromDifferentKind_IsTypedConflict()
     {
         var address = NewAddress();
-        var runId = Guid.NewGuid();
 
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
-        await AcceptStartCommandAsync(grain, address, runId);
+        var runId = (await fixture.StartRunAsync(grain, address)).RunId!.Value;
 
         var collidingId = Guid.NewGuid();
         var participantStarted = new ConversationProgress(
@@ -1176,119 +983,28 @@ public class ConversationGrainTests(AzuriteFixture fixture)
             ConversationRunStatus.Completed, DateTimeOffset.UtcNow);
         await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(completed)));
 
-        var result = await grain.AcceptFollowupCommandAsync(new ConversationFollowupCommandInput(collidingId, await fixture.BodyJsonAsync(address, "some text")));
+        var result = await fixture.SubmitTurnAsync(grain, address, collidingId, "some text");
 
         Assert.Equal(ConversationCommandOutcome.Conflict, result.Outcome);
         Assert.Null(result.Acceptance);
         Assert.NotNull(result.Reason);
     }
 
-    // ── 8. Tool results (Task 6) ─────────────────────────────────────────────────
+    // ── 6. Fixed payload bounds (Task 6 correction) ──────────────────────────────
 
     [Fact]
-    public async Task DuplicateToolResult_ReturnsOriginalAcceptance_NoNewEventOrDispatch()
+    public async Task MissionTurn_GoalOverTheOldCommandBound_IsAcceptedAsABody()
     {
         var address = NewAddress();
-        var runId = Guid.NewGuid();
-
-        await using var host = await fixture.StartHostAsync();
-        var grain = host.GetConversationGrain(address);
-        await AcceptStartCommandAsync(grain, address, runId);
-
-        var toolRequestId = Guid.NewGuid();
-        using var argsDoc = JsonDocument.Parse("""{"path":"mission/notes.md"}""");
-        var toolRequestedProgress = new ConversationProgress(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationEventKind.ToolRequested,
-            ConversationParticipant.Implementer, 1, null, null, null,
-            await ToolWireAsync(address, new ConversationToolRequest(toolRequestId, "read_file", argsDoc.RootElement)), null, null, null, DateTimeOffset.UtcNow);
-        await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(toolRequestedProgress)));
-
-        var input = new ConversationToolResultInput(Guid.NewGuid(), toolRequestId,
-            ConversationBodyJson.Serialize(await fixture.BodyAsync(address, "file contents"))!, false);
-
-        var first = await grain.AcceptToolResultAsync(input);
-        var second = await grain.AcceptToolResultAsync(input);
-
-        Assert.Equal(ConversationCommandOutcome.Accepted, first.Outcome);
-        Assert.Equal(ConversationCommandOutcome.Accepted, second.Outcome);
-        Assert.Equal(first.Acceptance!.AcceptedSequence, second.Acceptance!.AcceptedSequence);
-        Assert.Equal(ConversationRunStatus.WaitingForTool, first.Acceptance.Status);
-        Assert.Equal(ConversationRunStatus.WaitingForTool, second.Acceptance.Status);
-
-        var events = DeserializeEvents(await grain.ReadAfterAsync(0));
-        Assert.Single(events, e => e.Kind == ConversationEventKind.ToolResult);
-        Assert.Single(host.Dispatcher.Sent, s => s.Command.Kind == ConversationCommandKind.ContinueAfterTool);
-    }
-
-    // ── 9. Fixed payload bounds (Task 6 correction) ──────────────────────────────
-
-    [Fact]
-    public async Task AcceptCommand_GoalOverTheOldCommandBound_IsAcceptedAsABody()
-    {
-        var address = NewAddress();
-        var runId = Guid.NewGuid();
 
         await using var host = await fixture.StartHostAsync();
         var grain = host.GetConversationGrain(address);
 
         var largeGoal = new string('x', 400_000); // once past the 32 KiB command bound; now a body
-        var command = new ConversationCommand(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationCommandKind.StartMission, "Janus", await fixture.BodyAsync(address, largeGoal), [], null);
-        var result = await grain.AcceptCommandAsync(new ConversationCommandInput(SerializeCommand(command)));
+        await fixture.StartRunAsync(grain, address, largeGoal);
 
-        Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);
         Assert.Equal(largeGoal, (await fixture.HydrateAsync(address, await grain.ReadAfterAsync(0)))[0].Text);
         var sent = Assert.Single(host.Dispatcher.Sent).Command;
         Assert.Equal(largeGoal, await fixture.ReadBodyAsync(address, sent.Goal));
-    }
-
-    [Fact]
-    public async Task AcceptToolResult_ContentOverTheOldInlineLimit_IsAcceptedAsABody()
-    {
-        var address = NewAddress();
-        var runId = Guid.NewGuid();
-
-        await using var host = await fixture.StartHostAsync();
-        var grain = host.GetConversationGrain(address);
-        await AcceptStartCommandAsync(grain, address, runId);
-
-        var toolRequestId = Guid.NewGuid();
-        using var argsDoc = JsonDocument.Parse("""{"path":"mission/notes.md"}""");
-        var toolRequested = new ConversationProgress(
-            Guid.NewGuid(), address.ConversationId, runId, ConversationEventKind.ToolRequested,
-            ConversationParticipant.Implementer, 1, null, null, null,
-            await ToolWireAsync(address, new ConversationToolRequest(toolRequestId, "read_file", argsDoc.RootElement)), null, null, null, DateTimeOffset.UtcNow);
-        await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(toolRequested)));
-
-        var largeContent = new string('y', 60_000); // once past the 30 KiB inline limit; now a body
-        var result = await grain.AcceptToolResultAsync(new ConversationToolResultInput(Guid.NewGuid(), toolRequestId,
-            ConversationBodyJson.Serialize(await fixture.BodyAsync(address, largeContent))!, false));
-
-        Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);
-        var toolResult = (await fixture.HydrateAsync(address, await grain.ReadAfterAsync(0))).Single(e => e.Kind == ConversationEventKind.ToolResult);
-        Assert.Equal(largeContent, toolResult.ToolResult!.Content);
-    }
-
-    [Fact]
-    public async Task AcceptToolResult_ReusingEventIdFromDifferentKind_IsTypedConflict()
-    {
-        var address = NewAddress();
-        var runId = Guid.NewGuid();
-
-        await using var host = await fixture.StartHostAsync();
-        var grain = host.GetConversationGrain(address);
-        await AcceptStartCommandAsync(grain, address, runId);
-
-        var collidingId = Guid.NewGuid();
-        var participantStarted = new ConversationProgress(
-            collidingId, address.ConversationId, runId, ConversationEventKind.ParticipantStarted,
-            ConversationParticipant.Proposer, 1, null, null, null, null, null, null, null, DateTimeOffset.UtcNow);
-        await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(participantStarted)));
-
-        var result = await grain.AcceptToolResultAsync(new ConversationToolResultInput(collidingId, Guid.NewGuid(), await fixture.BodyJsonAsync(address, "content"), false));
-
-        Assert.Equal(ConversationCommandOutcome.Conflict, result.Outcome);
-        Assert.Null(result.Acceptance);
-        Assert.NotNull(result.Reason);
     }
 }

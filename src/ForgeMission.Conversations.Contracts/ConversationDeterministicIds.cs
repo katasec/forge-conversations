@@ -23,21 +23,6 @@ public static class ConversationDeterministicIds
 {
     private static readonly Guid Namespace = Guid.Parse("d6a0c730-a25d-5cbf-a047-8ee9a1c0f171");
 
-    /// <summary>The deterministic conversation ID for a <c>POST /conversations</c> start request —
-    /// derived from the client's own <c>CommandId</c> so an exact retry (lost response, redelivery)
-    /// always lands on the same conversation instead of minting a second one.</summary>
-    public static Guid Conversation(Guid commandId)
-        => Generate($"conversation:{commandId:N}");
-
-    /// <summary>The deterministic first-run ID paired with <see cref="Conversation"/> for the same
-    /// start request.</summary>
-    public static Guid InitialRun(Guid commandId)
-        => Generate($"initial-run:{commandId:N}");
-
-    /// <summary>The ContinueAfterTool command derived from a matching ToolResult.</summary>
-    public static Guid Continuation(Guid toolResultEventId)
-        => Generate($"continuation:{toolResultEventId:N}");
-
     /// <summary>The Client Runtime's own <c>SubmitToolResultRequest.CommandId</c> for one
     /// authorized local tool hand-off — stable across an HTTP retry or Client Runtime reconnect,
     /// so a resend reaches the grain's original accepted response rather than appending a second
@@ -45,27 +30,8 @@ public static class ConversationDeterministicIds
     public static Guid ClientToolResult(Guid toolRequestId)
         => Generate($"client-tool-result:{toolRequestId:N}");
 
-    /// <summary>The <c>CommandId</c> Client Runtime sends to create a Project's Mission container
-    /// (43.21 task 1) — derived from the stable local manifest <c>projectId</c>, so a retry after
-    /// Host acceptance but before the manifest write re-derives the same command ID and lands on
-    /// the same container.</summary>
-    public static Guid ProjectMissionContainerCreate(Guid projectId)
-        => Generate($"project-mission-container-create:{projectId:N}");
-
-    /// <summary>The child Mission Run a Project Mission command starts (43.21 task 1). Derived
-    /// from the submission's own <c>CommandId</c> rather than freshly generated, because the
-    /// duplicate-resolution path compares a RECONSTRUCTED command against the stored one: a fresh
-    /// run id would make every legitimate retry look like a conflicting reuse of the command id.
-    /// Deterministic here means an equal retry returns the original run, which is exactly the
-    /// contract.</summary>
-    public static Guid ProjectMissionRun(Guid commandId)
-        => Generate($"project-mission-run:{commandId:N}");
-
     public static Guid MissionConversation(Guid commandId)
         => Generate($"mission-conversation:{commandId:N}");
-
-    public static Guid EvaluationConversation(Guid evaluationResultId)
-        => Generate($"evaluation-conversation:{evaluationResultId:N}");
 
     public static Guid MissionTurnAttempt(Guid commandId)
         => Generate($"mission-turn-attempt:{commandId:N}");
@@ -75,21 +41,9 @@ public static class ConversationDeterministicIds
     public static Guid MissionTurn(Guid commandId)
         => Generate($"mission-turn:{commandId:N}");
 
-    /// <summary>The hidden evaluation's durable turn identity. It remains distinct from the
-    /// Project-owned pending-result identity used to idempotently admit the evaluation.</summary>
-    public static Guid EvaluationTurn(Guid evaluationResultId)
-        => Generate($"evaluation-turn:{evaluationResultId:N}");
-
     /// <summary>The Nth progress fact the Worker sends while processing one command.</summary>
     public static Guid Progress(Guid commandId, int ordinal)
         => Generate($"progress:{commandId:N}:{ordinal}");
-
-    /// <summary>The one supported tool request's Forge-level correlation ID — matched against a
-    /// later <c>ConversationToolResult.RequestId</c>. Distinct from the provider's own tool-call
-    /// ID, which Worker session state retains separately for reconstructing the continuation
-    /// conversation.</summary>
-    public static Guid ToolRequest(Guid commandId, int ordinal)
-        => Generate($"tool-request:{commandId:N}:{ordinal}");
 
     /// <summary>Stable durable fact identity for a generic mission hands request.</summary>
     public static Guid MissionHandsRequest(Guid conversationId, Guid turnAttemptId, int ordinal)
@@ -101,9 +55,6 @@ public static class ConversationDeterministicIds
 
     public static Guid MissionHandsAwaiting(Guid toolRequestId)
         => Generate($"mission-hands-awaiting:{toolRequestId:N}");
-
-    public static Guid MissionHandsConfirmation(Guid toolRequestId)
-        => Generate($"mission-hands-confirmation:{toolRequestId:N}");
 
     public static Guid MissionHandsCancellation(Guid toolRequestId)
         => Generate($"mission-hands-cancellation:{toolRequestId:N}");

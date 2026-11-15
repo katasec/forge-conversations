@@ -14,7 +14,6 @@ verify_package() {
   local package_id=$1
   local version=$2
   local assembly_name=$3
-  local expected_dependency=${4:-}
   local nupkg="$package_directory/$package_id.$version.nupkg"
   local snupkg="$package_directory/$package_id.$version.snupkg"
   local contents nuspec_path nuspec dependencies
@@ -40,14 +39,7 @@ verify_package() {
   grep -F '<repository ' <<<"$nuspec" | grep -F 'type="git"' | grep -F "url=\"$repository_url\"" | grep -F "commit=\"$repository_commit\"" >/dev/null
 
   dependencies=$(grep '<dependency ' <<<"$nuspec" || true)
-  if [[ -z "$expected_dependency" ]]; then
-    [[ -z "$dependencies" ]] || { echo "$package_id unexpectedly has package dependencies." >&2; exit 1; }
-  else
-    [[ $(wc -l <<<"$dependencies") -eq 1 ]] || { echo "$package_id has unexpected package dependencies." >&2; exit 1; }
-    grep -F "id=\"$expected_dependency\"" <<<"$dependencies" >/dev/null
-    grep -F '10.0.0' <<<"$dependencies" >/dev/null
-  fi
+  [[ -z "$dependencies" ]] || { echo "$package_id unexpectedly has package dependencies." >&2; exit 1; }
 }
 
-verify_package "Katasec.Forge.Conversations.Contracts" "0.14.0" "ForgeMission.Conversations.Contracts"
-verify_package "Katasec.Forge.ConversationPresentation" "0.8.0" "ForgeMission.ConversationPresentation" "Microsoft.AspNetCore.Components.Web"
+verify_package "Katasec.Forge.Conversations.Contracts" "0.15.0" "ForgeMission.Conversations.Contracts"

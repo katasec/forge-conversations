@@ -95,11 +95,11 @@ public class MissionProducedFilesContractsTests
     public void Shared_output_grammar_validates_filenames(string name, bool valid) =>
         Assert.Equal(valid, MissionProducedFiles.OutputPathSlot(File(name).RelativePath) is not null);
 
-    internal static MissionProducedFile File(string name = "result.bin", string step = "Durable/Export", int attempt = 1)
+    internal static MissionProducedFile File(string name = "result.bin", string step = "Durable/Export", int attempt = 1, Guid? runId = null)
     {
         var hash = ConversationBodies.Sha256Hex(Encoding.UTF8.GetBytes(step));
         var slot = $"output/{hash}/{attempt}/{name}";
-        return new("outputs/" + slot["output/".Length..], new(ConversationDeterministicIds.Body(RunId, "mission-content/" + slot),
+        return new("outputs/" + slot["output/".Length..], new(ConversationDeterministicIds.Body(runId ?? RunId, "mission-content/" + slot),
             0, ConversationBodies.Sha256Hex([]), "application/octet-stream", MissionContentKind.Output), step, attempt);
     }
 

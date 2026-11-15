@@ -98,7 +98,6 @@ public sealed class AzuriteFixture : IAsyncLifetime
                 sp.GetRequiredService<TableServiceClient>(), sp.GetRequiredService<ConversationStorageOptions>());
             return decorateEventStore is null ? real : decorateEventStore(real);
         });
-        builder.Services.AddSingleton<IProjectRunIndexStore, AzureTableProjectRunIndexStore>();
         builder.Services.AddSingleton<IProjectMissionConversationDirectoryStore, AzureTableProjectMissionConversationDirectoryStore>();
         builder.Services.AddSingleton<IConversationBodyStore, AzureBlobConversationBodyStore>();
         builder.Services.AddSingleton<ConversationBodyHydrator>();
@@ -164,7 +163,8 @@ public sealed class AzuriteFixture : IAsyncLifetime
 }
 
 /// <summary>A running in-process Host/Silo built by <see cref="AzuriteFixture.StartHostAsync"/>.
-/// Disposing stops the Silo (simulating a Host restart) without touching Azurite itself.</summary>
+/// Disposing stops the Silo (simulating a Host restart) and releases the application, without
+/// touching Azurite itself.</summary>
 /// <param name="app">The started application.</param>
 /// <param name="baseAddress">The real, loopback, Kestrel-bound URI this instance's HTTP/SSE routes
 /// are reachable on — tests use a real <see cref="HttpClient"/> against it rather than invoking
@@ -192,8 +192,6 @@ public sealed class ConversationHostInstance(WebApplication app, Uri baseAddress
     /// <summary>This Host's Silo address — used to place and locate grains in two-silo tests.</summary>
     public SiloAddress SiloAddress => app.Services.GetRequiredService<ILocalSiloDetails>().SiloAddress;
 
-    public IProjectRunIndexStore ProjectRunIndexStore => app.Services.GetRequiredService<IProjectRunIndexStore>();
-
     public IProjectMissionConversationDirectoryStore MissionConversationDirectory =>
         app.Services.GetRequiredService<IProjectMissionConversationDirectoryStore>();
 
@@ -206,7 +204,14 @@ public sealed class ConversationHostInstance(WebApplication app, Uri baseAddress
 
     public FakeConversationCommandDispatcher Dispatcher => app.Services.GetRequiredService<FakeConversationCommandDispatcher>();
 
-    public ValueTask DisposeAsync() => new(app.StopAsync());
+    /// <summary>Stops the Silo, then disposes the application so its configuration file watchers
+    /// (one inotify instance each on Linux, 128 per user on CI runners) are released now rather than
+    /// at garbage collection.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        await app.StopAsync();
+        await app.DisposeAsync();
+    }
 }
 
 [CollectionDefinition("Azurite")]

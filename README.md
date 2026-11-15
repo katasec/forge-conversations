@@ -1,7 +1,38 @@
 # forge-conversations
 
-`forge-conversations` owns durable conversation admission, canonical state, dispatch, the versioned conversation contract, and shared activity presentation.
+`forge-conversations` holds the durable record of every `forge run`. It has two parts:
 
-It deliberately does not own Application or Project state, Desktop supervision, runtime orchestration, Rooms, or ForgeUI. Those products consume its stable packages and deployed Host service. Mission execution for queued conversation commands is owned by [forge-runner](https://github.com/katasec/forge-runner), whose durable queue entry point consumes `private-mission-command` and publishes `private-conversation-progress`.
+- **[Conversation Host](src/ForgeMission.ConversationHost/README.md)**: the hosted service. Each run
+  is one Mission Conversation: the Host accepts its turns, orders every fact into one event log,
+  coordinates Hands (the client that runs tools in the project folder), dispatches mission
+  commands to [forge-runner](https://github.com/katasec/forge-runner) and records its progress. The
+  event log is what the run telemetry viewer reads.
+- **[Contracts](src/ForgeMission.Conversations.Contracts/README.md)** (`Katasec.Forge.Conversations.Contracts`):
+  the versioned messages shared by the Host, ForgeAPI (forge-platform), forge-client and
+  forge-runner.
 
-The [package workflow](.github/workflows/publish-conversations-packages.yml) checks the published Contracts package before building and after publication using [one metadata guard](eng/verify-conversations-package-visibility.sh). Both checks use the existing `NUGET_AUTH_TOKEN` secret for metadata reads and require private visibility, this repository's association, and exactly one matching version. Missing credentials or failed predicates fail verification; immutable-version checks and package pushes continue to use `github.token`.
+Callers reach the Host only through ForgeAPI, which authenticates the platform key and forwards
+commands on the `conversation-ingress` queue and reads as direct HTTP. forge-runner consumes
+`private-mission-command` and publishes `private-conversation-progress`.
+
+## Build and test
+
+```bash
+dotnet build ForgeMission.Conversations.slnx -warnaserror
+dotnet test ForgeMission.Conversations.slnx
+```
+
+The tests start an Azurite container (Testcontainers), so Docker must be running.
+
+## Publish and deploy
+
+The [package workflow](.github/workflows/publish-conversations-packages.yml) builds, tests and packs
+Contracts on every pull request, and publishes it from the release tag. It checks the published
+package before building and after publication using [one metadata guard](eng/verify-conversations-package-visibility.sh).
+Both checks use the `NUGET_AUTH_TOKEN` secret for metadata reads and require private visibility,
+this repository's association, and exactly one matching version. Immutable-version checks and
+package pushes use `github.token`.
+
+The Host image is built from `Dockerfile.conversationhost` and deployed through forge-infra
+(`525-conversation-app`); see the
+[deploy runbook](https://github.com/katasec/mission-control-language/blob/main/docs/design/deploy.md).

@@ -39,6 +39,6 @@ public class MissionProducedFilesAdmissionTests
     }
 
     internal static ConversationEvent Fact(MissionProducedFile file) => new(Guid.NewGuid(), 1, Guid.NewGuid(), RunId, 1,
-        ConversationEventKind.Artifact, ConversationParticipant.Forge, file.ProducingAttempt, null, null, null, null, null,
+        ConversationEventKind.Artifact, ConversationParticipant.Forge, file.ProducingAttempt, null, null,
         new(file.Content.ContentId.ToString("N"), file.Content.ContentType, null, file.Content, file.RelativePath), null, DateTimeOffset.UtcNow);
 }

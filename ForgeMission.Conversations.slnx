@@ -1,6 +1,5 @@
 <Solution>
   <Project Path="src/ForgeMission.Conversations.Contracts/ForgeMission.Conversations.Contracts.csproj" />
-  <Project Path="src/ForgeMission.ConversationPresentation/ForgeMission.ConversationPresentation.csproj" />
   <Project Path="src/ForgeMission.ConversationHost/ForgeMission.ConversationHost.csproj" />
   <Project Path="tests/ForgeMission.ConversationHost.Tests/ForgeMission.ConversationHost.Tests.csproj" />
 </Solution>

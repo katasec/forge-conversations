@@ -14,19 +14,18 @@ namespace ForgeMission.Conversations.Contracts;
 /// RFC 4122 UUID v5 (SHA-1, name-based) IDs deterministic in their inputs — used wherever a
 /// durable fact's identity must be reproducible from data already on hand (a command ID, a tool
 /// result's event ID) rather than freshly generated, so retries and repairs never mint a second
-/// identity for the same logical fact. Dependency-free: only BCL SHA-1, no package. Host and
-/// Worker both depend on this for the mission-command outbox's continuation command, Worker
-/// progress-fact ordinals, Worker tool-request/provider-call correlation, and both sides'
-/// dead-letter-derived facts.
+/// identity for the same logical fact. Dependency-free: only BCL SHA-1, no package. The Host,
+/// forge-runner and forge-client use it for mission conversation, turn and Hands ids, progress-fact
+/// ordinals, body and chunk ids, and dead-letter-derived facts.
 /// </summary>
 public static class ConversationDeterministicIds
 {
     private static readonly Guid Namespace = Guid.Parse("d6a0c730-a25d-5cbf-a047-8ee9a1c0f171");
 
-    /// <summary>The Client Runtime's own <c>SubmitToolResultRequest.CommandId</c> for one
-    /// authorized local tool hand-off — stable across an HTTP retry or Client Runtime reconnect,
-    /// so a resend reaches the grain's original accepted response rather than appending a second
-    /// result/continuation for the same <paramref name="toolRequestId"/>.</summary>
+    /// <summary>forge-client's <c>CommandId</c> on <c>SubmitMissionHandsResult</c> for one Hands
+    /// request — stable across an HTTP retry or client reconnect, so a resend reaches the grain's
+    /// original accepted response rather than appending a second result for the same
+    /// <paramref name="toolRequestId"/>.</summary>
     public static Guid ClientToolResult(Guid toolRequestId)
         => Generate($"client-tool-result:{toolRequestId:N}");
 

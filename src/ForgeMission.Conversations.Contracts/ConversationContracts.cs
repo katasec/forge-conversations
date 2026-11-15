@@ -3,14 +3,14 @@ using System.Text.Json.Serialization;
 
 namespace ForgeMission.Conversations.Contracts;
 
-// Durable conversation wire contracts (Phase 43.16 Task 2). Data and project-seam only: no
+// Durable conversation wire contracts. Data and project-seam only: no
 // endpoint, grain, queue, or MCL-execution behaviour lives here. Shared by ConversationHost (the
 // server/Silo) and client runtimes — so every type here must stay
 // AOT-safe and free of any Host/Orleans/Azure/provider dependency. See
-// docs/design/durable-conversations.md and docs/phases/phase-43.16-janus-desktop-local-poc.md.
+// mission-control-language docs/design/how-conversations-work.md.
 
 /// <summary>Who produced a <see cref="ConversationEvent"/> or <see cref="ConversationProgress"/> fact.
-/// <see cref="MissionControl"/> is appended last so no existing member's ordinal moves.</summary>
+/// New members are appended so no existing member's ordinal moves.</summary>
 public enum ConversationParticipant
 {
     [JsonStringEnumMemberName("user")]           User,
@@ -20,9 +20,7 @@ public enum ConversationParticipant
     [JsonStringEnumMemberName("forge")]          Forge,
     // Old Project Control voice; no live writer.
     [JsonStringEnumMemberName("missionControl")] MissionControl,
-    // The one-expert Naive mission's own voice (43.21 task 1). Appended last so no existing
-    // member's ordinal moves, and deliberately not "forge": a mission's output is labelled as
-    // that mission, never as the product.
+    // Old Naive mission voice; no live writer.
     [JsonStringEnumMemberName("naive")]          Naive,
 }
 
@@ -72,7 +70,8 @@ public enum ConversationEventKind
     /// (<c>RecoverMissionHandsInFlight</c>); the request ends as interrupted.</summary>
     [JsonStringEnumMemberName("missionHandsInterrupted")] MissionHandsInterrupted = 15,
 
-    /// <summary>A live-only piece of a participant's reply as it is generated (Phase 53.8). Never
+    /// <summary>A live-only piece of a participant's reply as it is generated, sent by forge-runner
+    /// and published live by the Host (Phase 53.8). Never
     /// stored or replayed; the step's <see cref="ParticipantMessage"/> stays the durable record. Sent
     /// only to a reader that asked for it (<see cref="ReadConversationEventsRequest.IncludeDeltas"/>);
     /// its <see cref="ConversationEvent.Sequence"/> is the conversation's last durable sequence.</summary>
@@ -86,17 +85,19 @@ public enum ConversationRunStatus
 {
     /// <summary>Accepted by the Host, not yet picked up by forge-runner.</summary>
     [JsonStringEnumMemberName("queued")] Queued = 0,
-    /// <summary>forge-runner is executing the turn.</summary>
+    /// <summary>The turn is executing. No live writer.</summary>
     [JsonStringEnumMemberName("running")] Running = 1,
     /// <summary>Written only by the deleted generic tool path; no live writer.</summary>
     [JsonStringEnumMemberName("waitingForTool")] WaitingForTool = 2,
-    /// <summary>The turn finished normally.</summary>
+    /// <summary>The turn finished normally, reported by forge-runner.</summary>
     [JsonStringEnumMemberName("completed")] Completed = 3,
-    /// <summary>The mission rejected the turn.</summary>
+    /// <summary>The mission rejected the turn. No live writer.</summary>
     [JsonStringEnumMemberName("rejected")] Rejected = 4,
-    /// <summary>The turn was cancelled, or forge-runner could not prove a provider call finished.</summary>
+    /// <summary>The turn was cancelled, recorded by the Host on <c>CancelMissionTurn</c>; or
+    /// forge-runner could not prove a provider call finished, reported by forge-runner.</summary>
     [JsonStringEnumMemberName("interrupted")] Interrupted = 5,
-    /// <summary>The turn failed.</summary>
+    /// <summary>The turn failed, reported by forge-runner or recorded by the Host when a runner
+    /// message fails.</summary>
     [JsonStringEnumMemberName("failed")] Failed = 6,
 }
 

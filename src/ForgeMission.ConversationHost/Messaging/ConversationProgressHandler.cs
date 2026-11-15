@@ -169,8 +169,6 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory, ICon
     [
         new(progress.Text, progress.EventId, ConversationBodyFields.Text, Required: false),
         new(progress.Reason, progress.EventId, ConversationBodyFields.Reason, Required: false),
-        new(progress.ToolRequest?.Arguments, progress.EventId, ConversationBodyFields.Arguments, Required: progress.ToolRequest is not null, IsJson: true),
-        new(progress.ToolResult?.Content, progress.EventId, ConversationBodyFields.Content, Required: false),
         new(progress.MissionHandsRequest?.Arguments, progress.EventId, ConversationBodyFields.Arguments,
             Required: progress.MissionHandsRequest is not null, IsJson: true),
         new(progress.OpaqueContinuation, progress.EventId, ConversationBodyFields.Continuation, Required: false),

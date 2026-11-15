@@ -132,7 +132,7 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
     public async Task IngressChunksWithFreshMessageIds_AreStaged_EvenWhenAClientRetryResendsThem()
     {
         await using var host = await fixture.StartHostAsync();
-        var conversationId = await CreateMissionConversationAsync(host);
+        var conversationId = await host.CreateMissionConversationAsync();
         var bus = new InMemoryIngress(host);
         var extraction = ConversationIngressBodies.SubmitMissionTurn(new SubmitMissionTurnRequest(conversationId, Guid.NewGuid(), new string('q', 250_000)))!;
 
@@ -182,7 +182,7 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
     public async Task IngressChunks_AreEachAcknowledged_ThenTheCommandCarriesReferences()
     {
         await using var host = await fixture.StartHostAsync();
-        var conversationId = await CreateMissionConversationAsync(host);
+        var conversationId = await host.CreateMissionConversationAsync();
         var bus = new InMemoryIngress(host);
         var request = new SubmitMissionTurnRequest(conversationId, Guid.NewGuid(), new string('q', 250_000));
         var extraction = ConversationIngressBodies.SubmitMissionTurn(request)!;
@@ -206,7 +206,7 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
     public async Task IngressCommand_WithAMissingChunk_Is400BodyIncomplete_AndReachesNoGrain()
     {
         await using var host = await fixture.StartHostAsync();
-        var conversationId = await CreateMissionConversationAsync(host);
+        var conversationId = await host.CreateMissionConversationAsync();
         var bus = new InMemoryIngress(host);
         var extraction = ConversationIngressBodies.SubmitMissionTurn(new SubmitMissionTurnRequest(conversationId, Guid.NewGuid(), new string('q', 250_000)))!;
         await bus.SendRawAsync(TestBodies.IngressChunks(extraction.Bodies.Single(), conversationId, TestMembers.Owner).First());
@@ -223,7 +223,7 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
     public async Task IngressCommand_RetriedWithTheSameBody_IsTheSameAcceptance_AndWithADifferentBodyIs409()
     {
         await using var host = await fixture.StartHostAsync();
-        var conversationId = await CreateMissionConversationAsync(host);
+        var conversationId = await host.CreateMissionConversationAsync();
         var bus = new InMemoryIngress(host);
         var commandId = Guid.NewGuid();
         var request = new SubmitMissionTurnRequest(conversationId, commandId, "hello");
@@ -243,7 +243,7 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
     public async Task IngressCommand_WithAForeignOrOversizedOrBlankBody_Is400()
     {
         await using var host = await fixture.StartHostAsync();
-        var conversationId = await CreateMissionConversationAsync(host);
+        var conversationId = await host.CreateMissionConversationAsync();
         var bus = new InMemoryIngress(host);
         var address = TestMembers.Address(conversationId);
 
@@ -379,15 +379,6 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
     {
         var address = TestRuns.NewAddress();
         return (address, (await fixture.StartRunAsync(host, address)).RunId!.Value);
-    }
-
-    private static async Task<Guid> CreateMissionConversationAsync(ConversationHostInstance host)
-    {
-        var request = new CreateMissionConversationRequest(Guid.NewGuid(), Guid.NewGuid(), TestLaunches.Launch(MissionHandsProfile.NoHands));
-        var created = await new InMemoryIngress(host).SendAsync(ConversationMessageNames.CreateMissionConversation, request,
-            Json.CreateMissionConversationRequest);
-        Assert.Equal(201, created.Status);
-        return InMemoryIngress.Body(created, Json.CreateMissionConversationResponse).ConversationId;
     }
 
     private static ConversationProgress Progress(Guid eventId, ConversationAddress address, Guid runId, ConversationEventKind kind,

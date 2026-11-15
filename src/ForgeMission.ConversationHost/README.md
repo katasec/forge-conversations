@@ -96,7 +96,7 @@ flowchart LR
   `s-state` row (ETag-checked), the `0-{seq}` event rows and their `1-{eventId}` receipts in one
   entity-group transaction. A conditional event that loses to another writer is re-decided once
   against fresh state, where the receipt row decides "already accepted". The `s-state` row stores
-  `ConversationPurpose` as a number; see that enum before changing it.
+  `ConversationPurpose` and `ConversationRunStatus` as numbers; see those enums before changing them.
 - Outbox and live publish: an owed mission command is committed in state before it is sent, a
   reminder registered before the commit retries it, and the send (`MessageId` = `CommandId`) is
   recorded after Service Bus accepts it. Only a confirmed transition's events are published to live

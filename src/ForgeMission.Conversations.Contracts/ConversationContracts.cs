@@ -299,8 +299,19 @@ public sealed record ConversationApiError(string Code, string Message);
 
 // --- Phase 45 Mission Conversation contracts -----------------------------------------------
 
-public sealed record CreateMissionConversationRequest(Guid ProjectId, Guid CommandId, DurableMissionLaunch Launch);
+public sealed record CreateMissionConversationRequest(Guid ProjectId, Guid CommandId, DurableMissionLaunch Launch)
+{
+    public string? ProjectName { get; init; }
+}
+
 public sealed record CreateMissionConversationResponse(Guid ConversationId, long AcceptedSequence, DurableMissionLaunch Launch);
+
+/// <summary>Changes the project display name for the authenticated member.</summary>
+public sealed record RenameMissionProjectRequest(Guid ProjectId, Guid CommandId, string Name);
+
+/// <summary>A member's project identity and its optional hosted display name.</summary>
+public sealed record MissionProjectSummary(Guid ProjectId,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Name);
 public sealed record MissionConversationSummary(Guid ConversationId, Guid ProjectId, DurableMissionLaunch Launch,
     ConversationRunStatus Status, long LastSequence, DateTimeOffset UpdatedAtUtc);
 public sealed record ListMissionConversationsRequest(Guid ProjectId);

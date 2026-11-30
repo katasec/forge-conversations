@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using ForgeMission.ConversationHost.Grains;
@@ -31,10 +32,18 @@ public class ConversationIngressTests(AzuriteFixture fixture)
 
         // Mission Conversation with hands: create, attach, a turn, the hands lifecycle, cancel.
         var launch = TestLaunches.Launch(MissionHandsProfile.ProjectWorkspace);
+        var project = Guid.NewGuid();
         var created = await Send(ConversationMessageNames.CreateMissionConversation,
-            new CreateMissionConversationRequest(Guid.NewGuid(), Guid.NewGuid(), launch), Json.CreateMissionConversationRequest);
+            new CreateMissionConversationRequest(project, Guid.NewGuid(), launch) { ProjectName = "  Original name  " }, Json.CreateMissionConversationRequest);
         Assert.Equal(201, created.Status);
         var missionConversation = InMemoryIngress.Body(created, Json.CreateMissionConversationResponse).ConversationId;
+        Assert.Equal(new MissionProjectSummary(project, "Original name"),
+            await host.MissionConversationDirectory.ReadProjectNameAsync(TestMembers.Owner, project, default));
+
+        var renamed = await Send(ConversationMessageNames.RenameMissionProject,
+            new RenameMissionProjectRequest(project, Guid.NewGuid(), "  Renamed project  "), Json.RenameMissionProjectRequest);
+        Assert.Equal(200, renamed.Status);
+        Assert.Equal(new MissionProjectSummary(project, "Renamed project"), InMemoryIngress.Body(renamed, Json.MissionProjectSummary));
 
         var attachment = Guid.NewGuid();
         var session = Guid.NewGuid();
@@ -81,6 +90,64 @@ public class ConversationIngressTests(AzuriteFixture fixture)
             .OrderBy(n => n), seen.Distinct().OrderBy(n => n));
         // Exactly one correlated reply per command; chunk acknowledgements (202, no body) are separate.
         Assert.Equal(seen.Count, bus.Replies.Sent.Count(r => r.Reply.BodyJson is not null || r.Reply.Error is not null));
+    }
+
+    [Fact]
+    public async Task ProjectNames_RejectInvalidCreateBeforeAdmissionAndScopeRenameToItsMember()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var bus = new InMemoryIngress(host);
+        var project = Guid.NewGuid();
+        var request = new CreateMissionConversationRequest(project, Guid.NewGuid(), TestLaunches.Launch(MissionHandsProfile.NoHands));
+
+        var invalid = await bus.SendAsync(ConversationMessageNames.CreateMissionConversation, request with { ProjectName = " " },
+            Json.CreateMissionConversationRequest);
+        Assert.Equal(400, invalid.Status);
+        Assert.Equal(new ConversationApiError("invalidRequest", MissionProjectName.InvalidMessage), invalid.Error);
+        var id = ConversationDeterministicIds.MissionConversation(request.CommandId);
+        using var owner = TestMembers.Client(host, TestMembers.Owner, TestConversationReadAuth.Viewer);
+        using var response = await owner.GetAsync($"/conversations/{id}");
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+
+        var legacy = await bus.SendAsync(ConversationMessageNames.CreateMissionConversation, request, Json.CreateMissionConversationRequest);
+        Assert.Equal(201, legacy.Status);
+        Assert.Null((await host.MissionConversationDirectory.ReadProjectNameAsync(TestMembers.Owner, project, default)).Name);
+        var seeded = await bus.SendAsync(ConversationMessageNames.CreateMissionConversation,
+            request with { CommandId = Guid.NewGuid(), ProjectName = "  Seeded name  " }, Json.CreateMissionConversationRequest);
+        Assert.Equal(201, seeded.Status);
+
+        var rename = new RenameMissionProjectRequest(project, Guid.NewGuid(), "Other member");
+        var foreign = await bus.SendAsync(ConversationMessageNames.RenameMissionProject, rename, Json.RenameMissionProjectRequest, Guid.NewGuid());
+        Assert.Equal(404, foreign.Status);
+        Assert.Equal("notFound", foreign.Error!.Code);
+        var invalidRename = await bus.SendAsync(ConversationMessageNames.RenameMissionProject, rename with { Name = "Line\nbreak" },
+            Json.RenameMissionProjectRequest);
+        Assert.Equal(400, invalidRename.Status);
+        Assert.Equal(new ConversationApiError("invalidRequest", MissionProjectName.InvalidMessage), invalidRename.Error);
+        Assert.Equal(new MissionProjectSummary(project, "Seeded name"),
+            await host.MissionConversationDirectory.ReadProjectNameAsync(TestMembers.Owner, project, default));
+    }
+
+    [Fact]
+    public async Task ProjectRename_ConflictingReplayReturns409AndKeepsTheAcceptedName()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var bus = new InMemoryIngress(host);
+        var project = Guid.NewGuid();
+        await host.CreateMissionConversationAsync(projectId: project);
+        var request = new RenameMissionProjectRequest(project, Guid.NewGuid(), "First");
+
+        var accepted = await bus.SendAsync(ConversationMessageNames.RenameMissionProject, request, Json.RenameMissionProjectRequest);
+        Assert.Equal(200, accepted.Status);
+        var replay = await bus.SendAsync(ConversationMessageNames.RenameMissionProject,
+            request with { Name = " First " }, Json.RenameMissionProjectRequest);
+        Assert.Equal(accepted, replay);
+        var conflict = await bus.SendAsync(ConversationMessageNames.RenameMissionProject,
+            request with { Name = "Second" }, Json.RenameMissionProjectRequest);
+        Assert.Equal(409, conflict.Status);
+        Assert.Equal("commandConflict", conflict.Error!.Code);
+        Assert.Equal(new MissionProjectSummary(project, "First"),
+            await host.MissionConversationDirectory.ReadProjectNameAsync(TestMembers.Owner, project, default));
     }
 
     [Fact]

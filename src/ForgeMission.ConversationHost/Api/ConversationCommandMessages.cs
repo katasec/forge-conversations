@@ -31,6 +31,7 @@ public sealed class ConversationCommandMessages(
     public Task<ConversationReply>? DispatchAsync(string messageName, Guid memberId, BinaryData body) => messageName switch
     {
         ConversationMessageNames.CreateMissionConversation => CreateMissionConversationAsync(memberId, Read(body, Json.CreateMissionConversationRequest)),
+        ConversationMessageNames.RenameMissionProject => RenameMissionProjectAsync(memberId, Read(body, Json.RenameMissionProjectRequest)),
         ConversationMessageNames.SubmitMissionTurn => SubmitMissionTurnAsync(memberId, Read(body, Json.SubmitMissionTurnIngress)),
         ConversationMessageNames.CancelMissionTurn => CancelMissionTurnAsync(memberId, Read(body, Json.CancelMissionTurnRequest)),
         ConversationMessageNames.AttachMissionHands => AttachMissionHandsAsync(memberId, Read(body, Json.AttachMissionHandsRequest)),
@@ -66,6 +67,10 @@ public sealed class ConversationCommandMessages(
 
     public async Task<ConversationReply> CreateMissionConversationAsync(Guid memberId, CreateMissionConversationRequest request)
     {
+        string? projectName = null;
+        if (request.ProjectName is not null && !MissionProjectName.TryNormalize(request.ProjectName, out projectName))
+            return Error(400, "invalidRequest", MissionProjectName.InvalidMessage);
+
         var result = await ConversationApiEndpoints.HandleCreateMissionConversationAsync(memberId, request, grains);
         if (result.Outcome != ConversationCommandOutcome.Accepted)
             return result.Outcome == ConversationCommandOutcome.Invalid
@@ -76,9 +81,29 @@ public sealed class ConversationCommandMessages(
             ?? throw new InvalidOperationException("An accepted Mission Conversation has no snapshot.");
         var summary = new MissionConversationSummary(snapshot.ConversationId, request.ProjectId, snapshot.PinnedLaunch!, snapshot.Status,
             snapshot.LastSequence, snapshot.UpdatedAtUtc);
-        await directory.UpsertAsync(ConversationAddress.MemberTenant(memberId), summary, CancellationToken.None);
+        var tenant = ConversationAddress.MemberTenant(memberId);
+        await directory.UpsertAsync(tenant, summary, CancellationToken.None);
+        if (projectName is not null)
+            await directory.SeedProjectNameAsync(tenant, request.ProjectId, projectName, CancellationToken.None);
         return Body(201, new CreateMissionConversationResponse(summary.ConversationId, summary.LastSequence, summary.Launch),
             Json.CreateMissionConversationResponse);
+    }
+
+    public async Task<ConversationReply> RenameMissionProjectAsync(Guid memberId, RenameMissionProjectRequest request)
+    {
+        if (request.ProjectId == Guid.Empty || request.CommandId == Guid.Empty)
+            return Error(400, "invalidRequest", "A project rename requires Project id and command id.");
+        if (!MissionProjectName.TryNormalize(request.Name, out var name))
+            return Error(400, "invalidRequest", MissionProjectName.InvalidMessage);
+
+        var result = await directory.RenameProjectAsync(ConversationAddress.MemberTenant(memberId), request with { Name = name }, CancellationToken.None);
+        return result.Outcome switch
+        {
+            MissionProjectRenameOutcome.Renamed => Body(200, new MissionProjectSummary(request.ProjectId, result.Name), Json.MissionProjectSummary),
+            MissionProjectRenameOutcome.NotFound => Error(404, "notFound", "Project not found."),
+            MissionProjectRenameOutcome.Conflict => Error(409, "commandConflict", "This rename command id already recorded a different name."),
+            _ => throw new InvalidOperationException("Unknown project rename outcome."),
+        };
     }
 
     public async Task<ConversationReply> SubmitMissionTurnAsync(Guid memberId, SubmitMissionTurnIngress request)

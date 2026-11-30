@@ -68,7 +68,7 @@ flowchart LR
 ## Commands and reads
 
 - Commands arrive only on `conversation-ingress` (`ConversationIngress:FullyQualifiedNamespace`,
-  managed identity): `CreateMissionConversation`, `SubmitMissionTurn`, `StageMissionContentChunk`,
+  managed identity): `CreateMissionConversation`, `RenameMissionProject`, `SubmitMissionTurn`, `StageMissionContentChunk`,
   `CancelMissionTurn`, and the Hands commands `AttachMissionHands`, `DetachMissionHands`,
   `ClaimMissionHandsWork`, `SubmitMissionHandsResult`, `CancelMissionHandsAttempt`,
   `RecoverMissionHandsInFlight`. Each is answered on the session-enabled `conversation-reply` queue
@@ -77,7 +77,9 @@ flowchart LR
   Poison (no member, unknown name, bad body) is dead-lettered after a 400 reply; a storage or
   Orleans failure is abandoned for broker retry, and grain idempotency makes the redelivery repeat
   the same acceptance.
-- Reads are direct HTTP: `GET /mission-projects` (project IDs), `GET /conversations/{id}` (snapshot), `GET /conversations/{id}/events`
+- Reads are direct HTTP: `GET /mission-projects` (project IDs), `GET /mission-project-summaries`
+  (project IDs and names), `GET /mission-projects/{projectId}/name` (one project name),
+  `GET /conversations/{id}` (snapshot), `GET /conversations/{id}/events`
   (SSE), `GET /mission-conversations/{projectId}` (run list), `POST /mission-hands/work` (Hands
   poll), `GET /conversations/{id}/contents/{contentId}` (input and output content) and
   `GET /conversations/{id}/bodies/{bodyId}` (forge-runner reads command bodies here).
@@ -94,6 +96,9 @@ flowchart LR
 - The Host is the only writer of the Conversation store and the only grain caller; other services
   never read its stores directly. Queue delivery is at least once; stable ids and grain acceptance
   make recovery idempotent.
+- Project names are scoped to the directory's member and project partition. A launch can seed the
+  first name. An explicit rename writes the name and its command receipt atomically. Replaying the
+  receipt returns its accepted name.
 - One atomic commit (Phase 54): `ConversationGrain` is a `JournaledGrain` on the CustomStorage
   provider. Each mutating call decides one `ConversationTransition` (events with their sequences and
   ids, plus internal facts) and raises it as a conditional event; the event store commits the

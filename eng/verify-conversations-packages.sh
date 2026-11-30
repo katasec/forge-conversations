@@ -42,4 +42,4 @@ verify_package() {
   [[ -z "$dependencies" ]] || { echo "$package_id unexpectedly has package dependencies." >&2; exit 1; }
 }
 
-verify_package "Katasec.Forge.Conversations.Contracts" "0.16.0" "ForgeMission.Conversations.Contracts"
+verify_package "Katasec.Forge.Conversations.Contracts" "0.17.0" "ForgeMission.Conversations.Contracts"

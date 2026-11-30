@@ -14,6 +14,20 @@ namespace ForgeMission.ConversationHost.Tests;
 public class ConversationContractsRoundTripTests
 {
     [Fact]
+    public void Project_names_trim_whitespace_enforce_the_UTF16_limit_and_reject_controls()
+    {
+        var atLimit = new string('a', 118) + "😀";
+        Assert.True(MissionProjectName.TryNormalize($"  {atLimit}  ", out var trimmed));
+        Assert.Equal(atLimit, trimmed);
+        Assert.False(MissionProjectName.TryNormalize(atLimit + "a", out var tooLong));
+        Assert.Empty(tooLong);
+        Assert.False(MissionProjectName.TryNormalize("Name\t", out var control));
+        Assert.Empty(control);
+        Assert.False(MissionProjectName.TryNormalize(null, out var missing));
+        Assert.Empty(missing);
+    }
+
+    [Fact]
     public void Output_artifact_round_trips_and_retains_three_argument_ABI()
     {
         Assert.NotNull(typeof(ConversationArtifactReference).GetConstructor([typeof(string), typeof(string), typeof(string)]));
@@ -311,8 +325,8 @@ public class ConversationContractsRoundTripTests
     [Fact]
     public void ConversationMessageNames_ListsTenDistinctCommands()
     {
-        Assert.Equal(10, ConversationMessageNames.All.Count);
-        Assert.Equal(10, ConversationMessageNames.All.Distinct().Count());
+        Assert.Equal(11, ConversationMessageNames.All.Count);
+        Assert.Equal(11, ConversationMessageNames.All.Distinct().Count());
     }
 
     [Fact]

@@ -18,13 +18,14 @@ public static class ConversationMessageNames
     public const string ClaimMissionHandsWork = nameof(ClaimMissionHandsWork);
     public const string CancelMissionHandsAttempt = nameof(CancelMissionHandsAttempt);
     public const string RecoverMissionHandsInFlight = nameof(RecoverMissionHandsInFlight);
+    public const string RenameMissionProject = nameof(RenameMissionProject);
 
     /// <summary>Every command message name, in declaration order.</summary>
     public static IReadOnlyList<string> All { get; } =
     [
         CreateMissionConversation, SubmitMissionTurn, CancelMissionTurn, AttachMissionHands,
         DetachMissionHands, SubmitMissionHandsResult, ClaimMissionHandsWork, CancelMissionHandsAttempt,
-        RecoverMissionHandsInFlight, StageMissionContentChunk,
+        RecoverMissionHandsInFlight, StageMissionContentChunk, RenameMissionProject,
     ];
 }
 

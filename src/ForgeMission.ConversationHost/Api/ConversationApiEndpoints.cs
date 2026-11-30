@@ -63,6 +63,11 @@ public static class ConversationApiEndpoints
         viewer.MapGet("/mission-projects", (HttpContext http, IProjectMissionConversationDirectoryStore directory, CancellationToken ct) =>
             ProjectRouteAsync(async () => TypedResults.Json(await directory.ReadProjectIdsAsync(MemberOf(http), ct),
                 ConversationContractsJsonContext.Default.GuidArray)));
+        viewer.MapGet("/mission-project-summaries", (HttpContext http, IProjectMissionConversationDirectoryStore directory, CancellationToken ct) =>
+            ProjectRouteAsync(async () => TypedResults.Json(await directory.ReadProjectSummariesAsync(MemberOf(http), ct),
+                ConversationContractsJsonContext.Default.MissionProjectSummaryArray)));
+        viewer.MapGet("/mission-projects/{projectId}/name", (string projectId, HttpContext http, IProjectMissionConversationDirectoryStore directory, CancellationToken ct) =>
+            ProjectRouteAsync(() => GetMissionProjectNameAsync(MemberOf(http), projectId, directory, ct)));
 
         var viewerOrApi = api.MapGroup("").RequireAuthorization(ConversationReadAuth.ViewerOrApi);
         viewerOrApi.MapGet("/conversations/{conversationId}", (string conversationId, HttpContext http, IGrainFactory grains) =>
@@ -207,6 +212,13 @@ public static class ConversationApiEndpoints
     }
 
     // ═══════════════════════════════════ HTTP query delegates ═══════════════════════════════════
+
+    private static async Task<IResult> GetMissionProjectNameAsync(Guid memberId, string projectId,
+        IProjectMissionConversationDirectoryStore directory, CancellationToken ct)
+    {
+        if (!TryParseRouteId(projectId, out var id)) return ProjectError("invalidRequest", "projectId is required.", 400);
+        return TypedResults.Json(await directory.ReadProjectNameAsync(memberId, id, ct), ConversationContractsJsonContext.Default.MissionProjectSummary);
+    }
 
     private static async Task<IResult> ListMissionConversationsAsync(Guid memberId, string projectId, IGrainFactory grains,
         IProjectMissionConversationDirectoryStore directory)

@@ -112,7 +112,7 @@ public class MissionContentContractsTests
     [Fact]
     public void ContentOperations_PreserveFixedNamesAndBodyBounds()
     {
-        Assert.Equal(10, ConversationMessageNames.All.Count);
+        Assert.Equal(11, ConversationMessageNames.All.Count);
         Assert.Equal(5, ConversationQueryNames.All.Count);
         Assert.Contains(ConversationMessageNames.StageMissionContentChunk, ConversationMessageNames.All);
         Assert.Contains(ConversationQueryNames.GetMissionContent, ConversationQueryNames.All);

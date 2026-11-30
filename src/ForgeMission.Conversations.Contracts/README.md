@@ -21,7 +21,7 @@ Azure or provider dependency.
 
 ## Owns
 
-- Mission Conversation messages: `CreateMissionConversation`, `SubmitMissionTurn` (exactly one
+- Mission Conversation messages: `CreateMissionConversation`, `RenameMissionProject`, `SubmitMissionTurn` (exactly one
   `Text` or `MissionNamedInputs` bag; `Workspace` is typed but rejected), `CancelMissionTurn`, and
   the run list (`ListMissionConversations`).
 - Hands messages: attach, detach, claim, work poll, result, cancel and in-flight recovery, with
@@ -74,6 +74,8 @@ Azure or provider dependency.
 
 ## Versions
 
+- 0.17.0 (Phase 78.1): optional launch project name, project summaries, rename command and shared
+  display name validation.
 - 0.16.0 (Phase 79): deleted the unused `ConversationBodyFields.Input` and `ProjectGoal`; comments
   and docs now name each member's writer. Breaking.
 - 0.15.0 (Phase 79): deleted the generic StartConversation/SubmitConversationCommand/SubmitToolResult

@@ -39,6 +39,8 @@ public sealed class ConversationReadAuthTests(AzuriteFixture fixture)
         string[] reads =
         [
             "/mission-projects",
+            "/mission-project-summaries",
+            $"/mission-projects/{id}/name",
             $"/mission-conversations/{id}",
             $"/conversations/{id}",
             $"/conversations/{id}/events",
@@ -93,6 +95,8 @@ public sealed class ConversationReadAuthTests(AzuriteFixture fixture)
         var id = Guid.NewGuid();
 
         await AssertStatusAsync(HttpStatusCode.Forbidden, api.GetAsync("/mission-projects"));
+        await AssertStatusAsync(HttpStatusCode.Forbidden, api.GetAsync("/mission-project-summaries"));
+        await AssertStatusAsync(HttpStatusCode.Forbidden, runner.GetAsync($"/mission-projects/{id}/name"));
         await AssertStatusAsync(HttpStatusCode.Forbidden, unknown.GetAsync("/mission-projects"));
         await AssertStatusAsync(HttpStatusCode.Forbidden, runner.GetAsync($"/mission-conversations/{id}"));
         await AssertStatusAsync(HttpStatusCode.Forbidden, runner.GetAsync($"/conversations/{id}"));
@@ -119,6 +123,8 @@ public sealed class ConversationReadAuthTests(AzuriteFixture fixture)
         var otherRun = await host.CreateMissionConversationAsync(member: otherMember, projectId: sharedProject);
         await host.CreateMissionConversationAsync(member: member, projectId: ownProject);
         await host.CreateMissionConversationAsync(member: otherMember, projectId: otherProject);
+        await host.MissionConversationDirectory.SeedProjectNameAsync(member.ToString("N"), ownProject, "Owner-only project", default);
+        await host.MissionConversationDirectory.SeedProjectNameAsync(otherMember.ToString("N"), otherProject, "Other project", default);
         await host.SubmitTurnAsync(ownRun, "member-only goal", member);
 
         using var ownViewer = TestMembers.Client(host, member, TestConversationReadAuth.Viewer);
@@ -127,6 +133,17 @@ public sealed class ConversationReadAuthTests(AzuriteFixture fixture)
             (await ownViewer.GetFromJsonAsync("/mission-projects", Json.GuidArray))!);
         Assert.Equal(new[] { sharedProject, otherProject }.Order(),
             (await otherViewer.GetFromJsonAsync("/mission-projects", Json.GuidArray))!);
+        var ownProjects = (await ownViewer.GetFromJsonAsync("/mission-project-summaries", Json.MissionProjectSummaryArray))!;
+        Assert.Equal(new MissionProjectSummary[] { new(sharedProject, null), new(ownProject, "Owner-only project") }.OrderBy(p => p.ProjectId),
+            ownProjects);
+        var otherProjects = (await otherViewer.GetFromJsonAsync("/mission-project-summaries", Json.MissionProjectSummaryArray))!;
+        Assert.Equal(new MissionProjectSummary[] { new(sharedProject, null), new(otherProject, "Other project") }.OrderBy(p => p.ProjectId),
+            otherProjects);
+        Assert.Equal(new MissionProjectSummary(ownProject, "Owner-only project"),
+            await ownViewer.GetFromJsonAsync($"/mission-projects/{ownProject}/name", Json.MissionProjectSummary));
+        Assert.Equal(new MissionProjectSummary(ownProject, null),
+            await otherViewer.GetFromJsonAsync($"/mission-projects/{ownProject}/name", Json.MissionProjectSummary));
+        await AssertStatusAsync(HttpStatusCode.BadRequest, ownViewer.GetAsync("/mission-projects/not-a-guid/name"));
         var route = $"/mission-conversations/{sharedProject}";
         Assert.Equal(ownRun, Assert.Single((await ownViewer.GetFromJsonAsync(route, Json.ListMissionConversationsResponse))!.Conversations).ConversationId);
         Assert.Equal(otherRun, Assert.Single((await otherViewer.GetFromJsonAsync(route, Json.ListMissionConversationsResponse))!.Conversations).ConversationId);

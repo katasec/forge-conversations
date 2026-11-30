@@ -11,8 +11,9 @@
   the versioned messages shared by the Host, ForgeAPI (forge-platform), forge-client and
   forge-runner.
 
-Callers reach the Host only through ForgeAPI, which authenticates the platform key and forwards
-commands on the `conversation-ingress` queue and reads as direct HTTP. forge-runner consumes
+ForgeAPI authenticates CLI platform keys and forwards commands on the `conversation-ingress`
+queue. ForgeAPI and ForgeUI read the Host over its private HTTP endpoint. ForgeAPI, ForgeUI, and
+forge-runner authenticate their HTTP reads with managed identity. forge-runner consumes
 `private-mission-command` and publishes `private-conversation-progress`.
 
 ## Build and test

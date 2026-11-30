@@ -103,11 +103,13 @@ public class OwnerScopingTests(AzuriteFixture fixture)
     public async Task ARequestWithNoMember_IsRejectedBeforeAnyGrainCall()
     {
         await using var host = await fixture.StartHostAsync();
-        using var anonymous = new HttpClient { BaseAddress = host.BaseAddress };
-        using var malformed = new HttpClient { BaseAddress = host.BaseAddress };
+        using var missing = TestMembers.Client(host);
+        missing.DefaultRequestHeaders.Remove(ConversationMemberHeader.Name);
+        using var malformed = TestMembers.Client(host);
+        malformed.DefaultRequestHeaders.Remove(ConversationMemberHeader.Name);
         malformed.DefaultRequestHeaders.Add(ConversationMemberHeader.Name, "not-a-guid");
 
-        foreach (var client in new[] { anonymous, malformed })
+        foreach (var client in new[] { missing, malformed })
         {
             // Commands without a member are covered on the bus (ConversationIngressTests); every
             // remaining HTTP route is a query.
@@ -118,7 +120,7 @@ public class OwnerScopingTests(AzuriteFixture fixture)
 
         Assert.Empty(host.Dispatcher.Sent);
         using var health = new HttpClient { BaseAddress = host.BaseAddress };
-        Assert.NotEqual(HttpStatusCode.BadRequest, (await health.GetAsync("/health")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await health.GetAsync("/health")).StatusCode);
     }
 
     private static async Task AssertNotFoundAsync<T>(InMemoryIngress bus, string name, T request, JsonTypeInfo<T> type)

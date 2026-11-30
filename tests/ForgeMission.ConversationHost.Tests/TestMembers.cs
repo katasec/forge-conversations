@@ -16,12 +16,13 @@ public static class TestMembers
     /// <summary>The owner's address for <paramref name="conversationId"/>.</summary>
     public static ConversationAddress Address(Guid conversationId) => ConversationAddress.ForMember(Owner, conversationId);
 
-    /// <summary>An HTTP client against <paramref name="host"/> that sends the member header the
-    /// trusted edge sets; <paramref name="member"/> defaults to <see cref="Owner"/>.</summary>
-    public static HttpClient Client(ConversationHostInstance host, Guid? member = null)
+    /// <summary>An HTTP client with a test service token and member header. The service defaults
+    /// to ForgeAPI and the member defaults to <see cref="Owner"/>.</summary>
+    public static HttpClient Client(ConversationHostInstance host, Guid? member = null, Guid? caller = null)
     {
         var client = new HttpClient { BaseAddress = host.BaseAddress };
         client.DefaultRequestHeaders.Add(ConversationMemberHeader.Name, (member ?? Owner).ToString());
+        TestConversationReadAuth.Authorize(client, TestConversationReadAuth.Token(caller ?? TestConversationReadAuth.Api));
         return client;
     }
 }

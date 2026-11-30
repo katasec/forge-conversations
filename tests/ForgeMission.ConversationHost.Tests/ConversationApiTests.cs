@@ -323,7 +323,7 @@ public class ConversationApiTests(AzuriteFixture fixture)
     public async Task MissionConversation_LargeMessage_IsAcceptedAsABody_ReachesTheRunnerByReference_AndReplaysHydrated()
     {
         await using var host = await fixture.StartHostAsync();
-        using var client = CreateClient(host);
+        using var client = TestMembers.Client(host, caller: TestConversationReadAuth.Runner);
         var (conversationId, _) = await CreateMissionConversationAsync(host);
         var goal = string.Concat(Enumerable.Repeat("0123456789abcdef", 25_000)) + "END"; // ~400 KB: three chunks
 

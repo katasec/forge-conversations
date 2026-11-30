@@ -46,11 +46,9 @@ public sealed record ReadConversationEventsOutcomeResult(
 
 public static class ConversationApiEndpoints
 {
-    /// <summary>Maps every read route. Each one requires the platform-resolved member in
-    /// <see cref="ConversationMemberHeader.Name"/> (Phase 52.1): the Host has internal ingress only,
-    /// and the trusted edge (ForgeAPI) and forge-runner are the only callers that set it. A missing or
-    /// malformed member is rejected before any grain call. Only queries are HTTP: commands arrive on
-    /// <c>conversation-ingress</c>.</summary>
+    /// <summary>Maps internal read routes. The route policy authorizes the calling service before
+    /// the member filter reads its platform-resolved <see cref="ConversationMemberHeader.Name"/>.
+    /// Only queries use HTTP. Commands arrive on <c>conversation-ingress</c>.</summary>
     public static void MapConversationApi(this WebApplication app)
     {
         var api = app.MapGroup("").AddEndpointFilter(RequireMemberAsync);
@@ -61,20 +59,30 @@ public static class ConversationApiEndpoints
     /// member, so another member's id reads as not found.</summary>
     private static void MapQueryRoutes(RouteGroupBuilder api)
     {
-        api.MapGet("/conversations/{conversationId}", (string conversationId, HttpContext http, IGrainFactory grains) =>
+        var viewer = api.MapGroup("").RequireAuthorization(ConversationReadAuth.Viewer);
+        viewer.MapGet("/mission-projects", (HttpContext http, IProjectMissionConversationDirectoryStore directory, CancellationToken ct) =>
+            ProjectRouteAsync(async () => TypedResults.Json(await directory.ReadProjectIdsAsync(MemberOf(http), ct),
+                ConversationContractsJsonContext.Default.GuidArray)));
+
+        var viewerOrApi = api.MapGroup("").RequireAuthorization(ConversationReadAuth.ViewerOrApi);
+        viewerOrApi.MapGet("/conversations/{conversationId}", (string conversationId, HttpContext http, IGrainFactory grains) =>
             ProjectRouteAsync(() => GetConversationAsync(MemberOf(http), conversationId, grains)));
-        api.MapGet("/conversations/{conversationId}/events", (string conversationId, string? after, bool? deltas, HttpContext http, IGrainFactory grains, ConversationSseWriter sseWriter, CancellationToken ct) =>
+        viewerOrApi.MapGet("/conversations/{conversationId}/events", (string conversationId, string? after, bool? deltas, HttpContext http, IGrainFactory grains, ConversationSseWriter sseWriter, CancellationToken ct) =>
             StreamEventsAsync(MemberOf(http), conversationId, after, deltas == true, grains, sseWriter, http.Response, ct));
-        api.MapGet("/mission-conversations/{projectId}", (string projectId, HttpContext http, IGrainFactory grains, IProjectMissionConversationDirectoryStore directory) =>
+        viewerOrApi.MapGet("/mission-conversations/{projectId}", (string projectId, HttpContext http, IGrainFactory grains, IProjectMissionConversationDirectoryStore directory) =>
             ProjectRouteAsync(() => ListMissionConversationsAsync(MemberOf(http), projectId, grains, directory)));
+
         // A POST because its request carries the attachment lease, but it only reads (it may
         // repair a pending transition, as every grain activation does).
         api.MapPost("/mission-hands/work", (GetMissionHandsWorkRequest request, HttpContext http, IGrainFactory grains, ConversationBodyHydrator hydrator) =>
-            ProjectRouteAsync(() => GetMissionHandsWorkAsync(MemberOf(http), request, grains, hydrator)));
-        api.MapGet("/conversations/{conversationId}/contents/{contentId}", (string conversationId, string contentId, HttpContext http, IGrainFactory grains, IConversationBodyStore bodies, CancellationToken ct) =>
+            ProjectRouteAsync(() => GetMissionHandsWorkAsync(MemberOf(http), request, grains, hydrator)))
+            .RequireAuthorization(ConversationReadAuth.Api);
+
+        var runner = api.MapGroup("").RequireAuthorization(ConversationReadAuth.Runner);
+        runner.MapGet("/conversations/{conversationId}/contents/{contentId}", (string conversationId, string contentId, HttpContext http, IGrainFactory grains, IConversationBodyStore bodies, CancellationToken ct) =>
             ProjectRouteAsync(() => ReadContentAsync(MemberOf(http), conversationId, contentId, http.Response, grains, bodies, ct)));
         // Phase 54 B10: forge-runner reads command bodies as the conversation's member.
-        api.MapGet(ConversationBodies.RouteTemplate, (string conversationId, string bodyId, HttpContext http, IConversationBodyStore bodies, CancellationToken ct) =>
+        runner.MapGet(ConversationBodies.RouteTemplate, (string conversationId, string bodyId, HttpContext http, IConversationBodyStore bodies, CancellationToken ct) =>
             ProjectRouteAsync(() => ReadBodyAsync(MemberOf(http), conversationId, bodyId, bodies, ct)));
     }
 

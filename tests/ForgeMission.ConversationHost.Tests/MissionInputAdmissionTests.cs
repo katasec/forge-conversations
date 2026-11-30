@@ -28,7 +28,7 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
         {
             conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
             await StageAllAsync(host, conversation, commandId, "task", reference, bytes);
-            using var client = TestMembers.Client(host);
+            using var client = TestMembers.Client(host, caller: TestConversationReadAuth.Runner);
             var route = $"/conversations/{conversation:D}/contents/{reference.ContentId:D}";
             Assert.Equal(System.Net.HttpStatusCode.NotFound, (await client.GetAsync(route)).StatusCode);
             Assert.Equal(BodyCommitOutcome.Committed, await host.Bodies.CommitContentAsync(TestMembers.Address(conversation),
@@ -44,10 +44,10 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
             Assert.Equal($"\"sha256:{reference.Sha256}\"", response.Headers.ETag!.Tag);
             Assert.Equal(reference.ContentId.ToString("D"), Assert.Single(response.Headers.GetValues("X-Forge-Content-Id")));
             Assert.Equal(reference.Sha256, Assert.Single(response.Headers.GetValues("X-Forge-Content-Sha256")));
-            using var foreign = TestMembers.Client(host, TestMembers.Other);
+            using var foreign = TestMembers.Client(host, TestMembers.Other, TestConversationReadAuth.Runner);
             Assert.Equal(System.Net.HttpStatusCode.NotFound, (await foreign.GetAsync(route)).StatusCode);
             using var anonymous = new HttpClient { BaseAddress = host.BaseAddress };
-            Assert.Equal(System.Net.HttpStatusCode.BadRequest, (await anonymous.GetAsync(route)).StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.Unauthorized, (await anonymous.GetAsync(route)).StatusCode);
             Assert.Equal(accepted, Accepted(await SubmitAsync(host, request)));
             var sent = Assert.Single(host.Dispatcher.Sent).Command;
             Assert.True(ConversationBodies.Same(sent.Goal, sent.NamedInputs));
@@ -70,7 +70,7 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
         Assert.Equal(accepted, Accepted(await SubmitAsync(fresh,
             Turn(conversation, commandId, new([], new() { ["task"] = reference })))));
         Assert.Empty(fresh.Dispatcher.Sent);
-        using var freshClient = TestMembers.Client(fresh);
+        using var freshClient = TestMembers.Client(fresh, caller: TestConversationReadAuth.Runner);
         Assert.Equal(bytes, await freshClient.GetByteArrayAsync($"/conversations/{conversation:D}/contents/{reference.ContentId:D}"));
         var blob = new Azure.Storage.Blobs.BlobServiceClient(fixture.ConnectionString)
             .GetBlobContainerClient("forgeconversationartifacts")

@@ -18,6 +18,7 @@ var builder = WebApplication.CreateSlimBuilder(args);
 
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.TypeInfoResolverChain.Insert(0, ConversationContractsJsonContext.Default));
+builder.Services.AddConversationReadAuth(builder.Configuration);
 
 var storageOptions = builder.Configuration.GetSection("ConversationStorage").Get<ConversationStorageOptions>()
     ?? new ConversationStorageOptions();
@@ -88,6 +89,8 @@ builder.UseOrleans(siloBuilder =>
 
 var app = builder.Build();
 
+app.UseAuthentication();
+app.UseAuthorization();
 app.MapConversationApi();
 app.MapGet("/health", () => Results.Ok());
 

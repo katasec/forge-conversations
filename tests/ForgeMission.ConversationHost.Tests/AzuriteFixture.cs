@@ -78,6 +78,7 @@ public sealed class AzuriteFixture : IAsyncLifetime
         // below (Kestrel, unlike Orleans' EndpointOptions, accepts ":0" directly) so more than one
         // Host can coexist in this one test process without colliding.
         builder.WebHost.UseUrls("http://127.0.0.1:0");
+        TestConversationReadAuth.Configure(builder);
 
         builder.Services.ConfigureHttpJsonOptions(options =>
             options.SerializerOptions.TypeInfoResolverChain.Insert(0, ConversationContractsJsonContext.Default));
@@ -141,6 +142,8 @@ public sealed class AzuriteFixture : IAsyncLifetime
         });
 
         var app = builder.Build();
+        app.UseAuthentication();
+        app.UseAuthorization();
         app.MapConversationApi();
         app.MapGet("/health", () => Results.Ok());
 

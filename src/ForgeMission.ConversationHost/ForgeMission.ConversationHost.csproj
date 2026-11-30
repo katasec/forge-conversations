@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <PackageReference Include="Katasec.Forge.Mcl.Core" Version="0.2.0" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.9" />
     <PackageReference Include="Microsoft.Orleans.Server" Version="10.0.0" />
     <PackageReference Include="Microsoft.Orleans.Clustering.AzureStorage" Version="10.0.0" />
     <PackageReference Include="Microsoft.Orleans.EventSourcing" Version="10.0.0" />

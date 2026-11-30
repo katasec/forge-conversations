@@ -326,8 +326,8 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
         var staged = ConversationBodies.Create(Guid.NewGuid(), ConversationBodyFields.Goal, "staged only");
         await TestBodies.StageAsync(host.Bodies, address, staged);
 
-        using var owner = TestMembers.Client(host);
-        using var other = TestMembers.Client(host, TestMembers.Other);
+        using var owner = TestMembers.Client(host, caller: TestConversationReadAuth.Runner);
+        using var other = TestMembers.Client(host, TestMembers.Other, TestConversationReadAuth.Runner);
         var read = await owner.GetAsync(ConversationBodies.Route(conversationId, reference.BodyId));
 
         Assert.Equal(HttpStatusCode.OK, read.StatusCode);
@@ -336,7 +336,7 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
         Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync(ConversationBodies.Route(conversationId, Guid.NewGuid()))).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync(ConversationBodies.Route(conversationId, staged.Reference.BodyId))).StatusCode);
         using var anonymous = new HttpClient { BaseAddress = host.BaseAddress };
-        Assert.Equal(HttpStatusCode.BadRequest, (await anonymous.GetAsync(ConversationBodies.Route(conversationId, reference.BodyId))).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync(ConversationBodies.Route(conversationId, reference.BodyId))).StatusCode);
     }
 
     [Fact]

@@ -48,6 +48,7 @@ namespace ForgeMission.Conversations.Contracts;
 [JsonSerializable(typeof(MissionHandsResult))]
 [JsonSerializable(typeof(CreateMissionConversationRequest))]
 [JsonSerializable(typeof(CreateMissionConversationResponse))]
+[JsonSerializable(typeof(Guid[]))]
 [JsonSerializable(typeof(MissionConversationSummary))]
 [JsonSerializable(typeof(MissionConversationSummary[]))]
 [JsonSerializable(typeof(ListMissionConversationsRequest))]

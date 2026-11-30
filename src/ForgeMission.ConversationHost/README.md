@@ -57,11 +57,12 @@ forge-client instead.
 flowchart LR
   Edge[ForgeAPI edge] -->|conversation-ingress commands| Host
   Host -->|conversation-reply| Edge
-  Edge -->|queries + SSE, X-Forge-Member-Id| Host
+  Edge -->|queries + SSE, managed identity and member| Host
+  Viewer[ForgeUI] -->|project and run reads, managed identity and member| Host
   Host -->|ordered events| Store[Conversation Table / Blob]
   Host -->|private-mission-command queue| Runner[forge-runner]
   Runner -->|private-conversation-progress queue| Host
-  Runner -->|bodies + input content, X-Forge-Member-Id| Host
+  Runner -->|bodies + input content, managed identity and member| Host
 ```
 
 ## Commands and reads
@@ -76,14 +77,17 @@ flowchart LR
   Poison (no member, unknown name, bad body) is dead-lettered after a 400 reply; a storage or
   Orleans failure is abandoned for broker retry, and grain idempotency makes the redelivery repeat
   the same acceptance.
-- Reads are direct HTTP: `GET /conversations/{id}` (snapshot), `GET /conversations/{id}/events`
+- Reads are direct HTTP: `GET /mission-projects` (project IDs), `GET /conversations/{id}` (snapshot), `GET /conversations/{id}/events`
   (SSE), `GET /mission-conversations/{projectId}` (run list), `POST /mission-hands/work` (Hands
   poll), `GET /conversations/{id}/contents/{contentId}` (input and output content) and
   `GET /conversations/{id}/bodies/{bodyId}` (forge-runner reads command bodies here).
-- Identity (Phase 52.1): every read requires `X-Forge-Member-Id` and every ingress message
-  `member_id`; only ForgeAPI and forge-runner set them, and the Host has internal ingress only. A
-  missing or malformed member is rejected before any grain call. Another member's id reads as not
-  found, never forbidden.
+- On private HTTP ingress, the Host validates the Entra workload bearer and authorizes its caller
+  policy before reading `X-Forge-Member-Id`. `ConversationReadAuth` requires the workforce
+  `TenantId`, resource `Audience`, and managed identity object IDs `ViewerPrincipalId`,
+  `ApiPrincipalId`, and `RunnerPrincipalId`. ForgeUI may read projects, run lists, snapshots and
+  events. ForgeAPI may read run lists, snapshots, events and Hands work. The runner may read
+  bodies and content. Every lookup is scoped to the relevant member. Ingress messages retain
+  their `member_id` contract.
 
 ## Important flows and constraints
 

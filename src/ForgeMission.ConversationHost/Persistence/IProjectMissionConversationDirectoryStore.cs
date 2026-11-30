@@ -7,6 +7,7 @@ namespace ForgeMission.ConversationHost.Persistence;
 public interface IProjectMissionConversationDirectoryStore
 {
     Task UpsertAsync(string tenantId, MissionConversationSummary summary, CancellationToken ct);
+    Task<Guid[]> ReadProjectIdsAsync(Guid memberId, CancellationToken ct);
     Task<MissionConversationSummary[]> ReadAsync(string tenantId, Guid projectId, CancellationToken ct);
     Task RemoveAsync(string tenantId, Guid projectId, Guid conversationId, CancellationToken ct);
 }

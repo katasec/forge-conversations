@@ -258,8 +258,15 @@ public class ConversationGrainTests(AzuriteFixture fixture)
     // The Host half of the pause -> result -> continuation chain. The runner half (pause fact
     // emitted, continuation resumed to completion) is covered by forge-runner's durable command
     // processing tests; this hand-builds the exact MissionHandsRequested fact the runner publishes.
-    [Fact]
-    public async Task Runner_pause_fact_host_result_dispatches_one_continuation()
+    [Theory]
+    [InlineData(MissionToolOutcome.Succeeded, "ok", null, "ok")]
+    [InlineData(MissionToolOutcome.DeniedByPolicy, null, "Not relevant to the request.", null)]
+    [InlineData(MissionToolOutcome.DeniedOutOfProfile, "Client detail", "Outside the workspace.", null)]
+    [InlineData(MissionToolOutcome.DeniedByOperator, "Client detail", "Operator declined.", null)]
+    [InlineData(MissionToolOutcome.Failed, null, "File unavailable.", "File unavailable.")]
+    [InlineData(MissionToolOutcome.Failed, "Client detail", "File unavailable.", "Client detail")]
+    public async Task Runner_pause_fact_host_result_dispatches_one_continuation(
+        MissionToolOutcome outcome, string? content, string? reason, string? expectedContinuationContent)
     {
         await using var host = await fixture.StartHostAsync();
         var address = NewAddress();
@@ -284,14 +291,33 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         var claim = await grain.ClaimMissionHandsWorkAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
             new ClaimMissionHandsWorkRequest(address.ConversationId, attachment.AttachmentId, attachment.ApplicationSessionId), ConversationContractsJsonContext.Default.ClaimMissionHandsWorkRequest)));
         Assert.True(claim.Accepted);
-        Assert.True((await grain.AcceptMissionHandsResultAsync(await fixture.HandsResultInputAsync(address, new SubmitMissionToolResultRequest(address.ConversationId, attachment.AttachmentId, request.TurnAttemptId, Guid.NewGuid(), request.ToolRequestId, MissionToolOutcome.Succeeded, "ok", null)))).Accepted);
+        var result = new SubmitMissionToolResultRequest(address.ConversationId, attachment.AttachmentId,
+            request.TurnAttemptId, ConversationDeterministicIds.ClientToolResult(request.ToolRequestId), request.ToolRequestId,
+            outcome, content, reason);
+        var input = await fixture.HandsResultInputAsync(address, result);
+        var accepted = await grain.AcceptMissionHandsResultAsync(input);
+        Assert.True(accepted.Accepted);
+        var replay = await grain.AcceptMissionHandsResultAsync(input);
+        Assert.True(replay.Accepted);
+        Assert.Equal(accepted.ResultJson, replay.ResultJson);
+
+        var events = await fixture.HydrateAsync(address, await grain.ReadAfterAsync(0));
+        var recorded = Assert.Single(events, item => item.Kind == ConversationEventKind.MissionHandsResult);
+        Assert.Equal(result.CommandId, recorded.EventId);
+        Assert.Equal(outcome, recorded.MissionHandsOutcome);
+        Assert.Equal(content, recorded.Text);
+        Assert.Equal(reason, recorded.Reason);
 
         var continuation = Assert.Single(host.Dispatcher.Sent, item => item.Command.Kind == ConversationCommandKind.ContinueAfterTool).Command;
+        Assert.Equal(ConversationDeterministicIds.MissionHandsContinuation(request.ToolRequestId), continuation.CommandId);
         Assert.Equal(start.RunId, continuation.RunId);
         Assert.Equal("opaque-continuation", await fixture.ReadBodyAsync(address, continuation.OpaqueContinuation!));
-        Assert.Equal("call", continuation.ProviderToolCallId);
-        Assert.Equal("ok", await fixture.ReadBodyAsync(address, continuation.ToolResult!.Content!));
-        Assert.False(continuation.ToolResult.IsError);
+        Assert.Equal(request.ProviderToolCallId, continuation.ProviderToolCallId);
+        var toolResult = Assert.IsType<ConversationToolResultWire>(continuation.ToolResult);
+        Assert.Equal(request.ToolRequestId, toolResult.RequestId);
+        Assert.Equal(outcome != MissionToolOutcome.Succeeded, toolResult.IsError);
+        var continuationContent = toolResult.Content is { } body ? await fixture.ReadBodyAsync(address, body) : null;
+        Assert.Equal(expectedContinuationContent, continuationContent);
     }
 
     // Phase 52.1 (R2): the runner's saved continuation is Host-only state. It reaches the Host on

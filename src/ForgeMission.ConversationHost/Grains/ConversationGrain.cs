@@ -453,13 +453,16 @@ public sealed class ConversationGrain(
                 ?? throw new InvalidOperationException("No active generic start command for a mission hands result."),
             ConversationContractsJsonContext.Default.ConversationCommand)
             ?? throw new InvalidOperationException("Active generic start command deserialized to null.");
+        var continuationContent = result.Outcome is MissionToolOutcome.DeniedByPolicy
+            or MissionToolOutcome.DeniedOutOfProfile or MissionToolOutcome.DeniedByOperator
+            ? null : result.Content ?? result.Reason;
         // The continuation keeps the start command's MissionInput reference: the same history body,
         // already written at the start send, so a resumed run keeps the chat history (Phase 58).
         var continuation = startCommand with
         {
             CommandId = ConversationDeterministicIds.MissionHandsContinuation(result.ToolRequestId),
             Kind = ConversationCommandKind.ContinueAfterTool,
-            ToolResult = new ConversationToolResultWire(result.ToolRequestId, result.Content ?? result.Reason,
+            ToolResult = new ConversationToolResultWire(result.ToolRequestId, continuationContent,
                 result.Outcome != MissionToolOutcome.Succeeded),
             OpaqueContinuation = ConversationBodyJson.Reference(State.MissionHandsContinuationBodyJson),
             ProducedFiles = ConversationBodyJson.Reference(State.MissionHandsProducedFilesBodyJson),

@@ -21,9 +21,8 @@ public sealed record DurableMissionLaunch(
     DurableMissionPackage? Package = null);
 
 /// <summary>
-/// Immutable value package supplied with a generic durable launch.  It deliberately contains
-/// executable declaration and resolved expert content only: provider selection, credentials,
-/// filesystem roots and capability handles are not representable here.
+/// Immutable value package supplied with a generic durable launch. It carries the executable
+/// declaration, resolved content and an optional provider/model selection.
 /// </summary>
 [method: JsonConstructor]
 public sealed record DurableMissionPackage(
@@ -35,6 +34,8 @@ public sealed record DurableMissionPackage(
     DurableResolvedExpert[] ResolvedExperts,
     DurableMissionAsset[]? Assets = null)
 {
+    public MissionModelSelection? Selection { get; init; }
+
     public DurableMissionPackage(int FormatVersion, string PackageHash, string MissionSource,
         string RootMissionName, string RootInputName, DurableResolvedExpert[] ResolvedExperts)
         : this(FormatVersion, PackageHash, MissionSource, RootMissionName, RootInputName, ResolvedExperts, null) { }
@@ -43,6 +44,14 @@ public sealed record DurableMissionPackage(
         out string rootMissionName, out string rootInputName, out DurableResolvedExpert[] resolvedExperts)
         => (formatVersion, packageHash, missionSource, rootMissionName, rootInputName, resolvedExperts) =
             (FormatVersion, PackageHash, MissionSource, RootMissionName, RootInputName, ResolvedExperts);
+}
+
+/// <summary>The provider and model pinned for hosted execution.</summary>
+public sealed record MissionModelSelection(string Provider, string Model)
+{
+    public bool IsSupported() => this is
+        { Provider: "openai", Model: "gpt-4o" or "gpt-4o-mini" } or
+        { Provider: "anthropic", Model: "claude-haiku-4-5-20251001" or "claude-opus-5-5" };
 }
 
 /// <summary>One declared package file; its path, bytes and hash are validated by Core.</summary>
@@ -96,6 +105,7 @@ public static class DurableMissionLaunchComparison
             string.Equals(left.MissionSource, right.MissionSource, StringComparison.Ordinal) &&
             string.Equals(left.RootMissionName, right.RootMissionName, StringComparison.Ordinal) &&
             string.Equals(left.RootInputName, right.RootInputName, StringComparison.Ordinal) &&
+            left.Selection == right.Selection &&
             left.ResolvedExperts.Length == right.ResolvedExperts.Length &&
             left.ResolvedExperts.Zip(right.ResolvedExperts).All(pair =>
                 string.Equals(pair.First.Name, pair.Second.Name, StringComparison.Ordinal) &&

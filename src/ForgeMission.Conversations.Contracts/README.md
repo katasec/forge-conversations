@@ -30,7 +30,8 @@ Azure or provider dependency.
   writes it), `ConversationSnapshot`, `ConversationPurpose` and `ConversationRunStatus` (stored as
   numbers by the Host; each member's number is fixed) and `ReadConversationEventsRequest`.
 - The immutable mission package and launch (`DurableMissionLaunch`, `DurableMissionPackage`,
-  declared assets), with no provider or credential fields.
+  declared assets and the optional `MissionModelSelection`). The selection carries only provider
+  and model. Hosted services own provider credentials and endpoints.
 - The Host ↔ runner queue bodies: `ConversationCommand` (`StartMission`, `ContinueAfterTool`),
   `ConversationProgress`, `MissionHistory` (turn memory) and the produced-file manifest.
 - Claim-check bodies: `ConversationBodyReference`, `ConversationBodyLimits` (4 MiB per body,
@@ -74,6 +75,7 @@ Azure or provider dependency.
 
 ## Versions
 
+- 0.18.0 adds the optional provider/model selection and the shared supported-pair check.
 - 0.17.0 (Phase 78.1): optional launch project name, project summaries, rename command and shared
   display name validation.
 - 0.16.0 (Phase 79): deleted the unused `ConversationBodyFields.Input` and `ProjectGoal`; comments

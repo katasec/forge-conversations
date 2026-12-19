@@ -113,10 +113,9 @@ flowchart LR
 - Run outcome: the runner owns it. A Host restart mid-turn neither declares an interruption nor can
   deadlock; the runner's Completed/Interrupted/Failed progress is the truth. A run whose runner never
   reports stays active until the turn is cancelled.
-- Package admission: the Host validates a mission's immutable package (with published Core) before
-  queueing it and again at the grain, including declared assets (path, bytes, hash). Invalid content
-  never reaches forge-runner. A temporary check allows at most one provider profile, `default` or
-  `anthropic`, matching the deployed runner.
+- The Host validates the immutable mission package, including asset paths, bytes and hashes, before
+  dispatch. A pinned selection must use a supported provider/model pair and a single reachable LLM
+  profile. Packages without a selection can use the existing `default` or `anthropic` profile.
 - Hands: a forge-runner pause becomes one `MissionHandsRequested` fact (`MissionHandsAwaiting` when
   no client is attached). One client claims it (`MissionHandsInFlight`) and submits the result
   (`MissionHandsResult`); the Host then owes one deterministic `ContinueAfterTool` command. A cancel

@@ -25,16 +25,12 @@ internal static class DurableMissionPackageAdmission
         // bounded value rather than imposing a narrower, incompatible 1 KiB admission rule.
         if (launch.Definition.Length > 4 * 1024 || !string.Equals(launch.DefinitionHash, definitionHash, StringComparison.OrdinalIgnoreCase))
         { reason = "A generic durable launch definition is invalid or exceeds its checkpoint budget."; return false; }
-        if (!DurableMissionPackageValidator.TryValidate(new DurableMissionPackageInput(
-            package.FormatVersion, package.PackageHash, package.MissionSource, package.RootMissionName, package.RootInputName,
-            package.ResolvedExperts.Select(expert => new DurableResolvedExpertInput(expert.Name, expert.LockSource,
-                expert.LockPath, expert.LockHash, expert.ExpertMarkdown)).ToArray(),
-            package.Assets?.Select(asset => asset is null ? null! : new DurableMissionAssetInput(asset.Path, asset.ContentType,
-                asset.Bytes, asset.Sha256)).ToArray()), out validated, out reason))
+        if (package.Selection is { } selection && !selection.IsSupported())
+        { reason = "The selected provider and model are not supported for hosted execution."; return false; }
+        if (!DurableMissionPackageValidator.TryValidate(ToCorePackage(package), out validated, out reason))
             return false;
-        // Retain the deployed Runner's compatibility boundary until its profile support is upgraded.
-        if (validated!.ProviderProfileNames.Count > 1 || validated.ProviderProfileNames.Any(
-                name => name is not (DurableMissionPackageValidator.DefaultProviderProfile or "anthropic")))
+        if (package.Selection is null && (validated!.ProviderProfileNames.Count > 1 || validated.ProviderProfileNames.Any(
+                name => name is not (DurableMissionPackageValidator.DefaultProviderProfile or "anthropic"))))
         {
             validated = null;
             reason = "Current durable execution requires at most one provider profile: default or anthropic.";
@@ -42,4 +38,14 @@ internal static class DurableMissionPackageAdmission
         }
         return true;
     }
+
+    private static DurableMissionPackageInput ToCorePackage(DurableMissionPackage package) => new(
+        package.FormatVersion, package.PackageHash, package.MissionSource, package.RootMissionName, package.RootInputName,
+        package.ResolvedExperts.Select(expert => new DurableResolvedExpertInput(expert.Name, expert.LockSource,
+            expert.LockPath, expert.LockHash, expert.ExpertMarkdown)).ToArray(),
+        package.Assets?.Select(asset => asset is null ? null! : new DurableMissionAssetInput(asset.Path, asset.ContentType,
+            asset.Bytes, asset.Sha256)).ToArray())
+    {
+        Selection = package.Selection is { } selection ? new(selection.Provider, selection.Model) : null,
+    };
 }

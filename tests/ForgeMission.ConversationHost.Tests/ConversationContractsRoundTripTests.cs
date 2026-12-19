@@ -71,6 +71,72 @@ public class ConversationContractsRoundTripTests
         Assert.False(DurableMissionLaunchComparison.SamePackage(withAsset, restored with { Assets = [asset with { Bytes = [1] }] }));
     }
 
+    [Fact]
+    public void Pinned_model_round_trips_and_participates_in_structural_launch_comparison()
+    {
+        var legacy = TestLaunches.Launch(MissionHandsProfile.NoHands);
+        var oldJson = JsonSerializer.Serialize(legacy, ConversationContractsJsonContext.Default.DurableMissionLaunch);
+        Assert.DoesNotContain("\"selection\"", oldJson);
+        var launch = LaunchWithProfiles("Researcher using review", new("anthropic", "claude-opus-5-5"));
+
+        var json = JsonSerializer.Serialize(launch, ConversationContractsJsonContext.Default.DurableMissionLaunch);
+        var restored = JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.DurableMissionLaunch)!;
+
+        Assert.Equal(new MissionModelSelection("anthropic", "claude-opus-5-5"), restored.Package!.Selection);
+        Assert.True(DurableMissionLaunchComparison.SameLaunch(launch, restored));
+        Assert.False(DurableMissionLaunchComparison.SameLaunch(launch, restored with { Package = restored.Package with { Selection = null } }));
+        var changed = restored with { Package = restored.Package with { Selection = new("openai", "gpt-4o") } };
+        Assert.False(DurableMissionLaunchComparison.SameLaunch(launch, changed));
+        Assert.False(DurableMissionPackageAdmission.TryValidate(changed, out var reason));
+        Assert.Contains("hash", reason);
+    }
+
+    [Theory]
+    [InlineData("openai", "gpt-4o", true)]
+    [InlineData("openai", "gpt-4o-mini", true)]
+    [InlineData("anthropic", "claude-haiku-4-5-20251001", true)]
+    [InlineData("anthropic", "claude-opus-5-5", true)]
+    [InlineData("openai", "claude-opus-5-5", false)]
+    [InlineData("OpenAI", "gpt-4o", false)]
+    [InlineData("anthropic", "claude-sonnet-4-6", false)]
+    public void Host_admits_only_supported_pinned_pairs_on_a_single_named_profile(string provider, string model, bool accepted)
+    {
+        var selection = new MissionModelSelection(provider, model);
+        var launch = LaunchWithProfiles("Researcher using review", selection);
+
+        Assert.Equal(accepted, selection.IsSupported());
+        Assert.Equal(accepted, DurableMissionPackageAdmission.TryValidate(launch, out var validated, out var reason));
+        if (accepted) Assert.Equal(new DurableModelSelection(provider, model), validated!.Input.Selection);
+        else Assert.Contains("not supported", reason);
+    }
+
+    [Theory]
+    [InlineData("Researcher", false, true)]
+    [InlineData("Researcher using anthropic", false, true)]
+    [InlineData("Researcher using review", false, false)]
+    [InlineData("Researcher using anthropic -> Researcher", false, false)]
+    [InlineData("Researcher using review -> Researcher", true, false)]
+    public void Host_retains_legacy_profile_restrictions_and_rejects_mixed_selected_profiles(string pipeline, bool pinned, bool accepted)
+    {
+        var launch = LaunchWithProfiles(pipeline, pinned ? new("openai", "gpt-4o") : null);
+
+        Assert.Equal(accepted, DurableMissionPackageAdmission.TryValidate(launch, out _));
+    }
+
+    private static DurableMissionLaunch LaunchWithProfiles(string pipeline, MissionModelSelection? selection)
+    {
+        var launch = TestLaunches.Launch(MissionHandsProfile.NoHands);
+        var package = launch.Package!;
+        var source = "mission Durable(task) = { " + pipeline + " }";
+        var input = new DurableMissionPackageInput(package.FormatVersion, "", source, package.RootMissionName, package.RootInputName,
+            package.ResolvedExperts.Select(expert => new DurableResolvedExpertInput(expert.Name, expert.LockSource,
+                expert.LockPath, expert.LockHash, expert.ExpertMarkdown)).ToArray())
+        {
+            Selection = selection is null ? null : new(selection.Provider, selection.Model),
+        };
+        return launch with { Package = package with { MissionSource = source, Selection = selection, PackageHash = DurableMissionPackageValidator.ComputeHash(input) } };
+    }
+
     [Theory]
     [InlineData("valid", true)]
     [InlineData("traversal", false)]

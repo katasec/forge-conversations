@@ -94,9 +94,11 @@ public class ConversationContractsRoundTripTests
     [Theory]
     [InlineData("openai", "gpt-4o", true)]
     [InlineData("openai", "gpt-4o-mini", true)]
+    [InlineData("openai", "gpt-6-luna", true)]
     [InlineData("anthropic", "claude-haiku-4-5-20251001", true)]
     [InlineData("anthropic", "claude-opus-5-5", true)]
     [InlineData("openai", "claude-opus-5-5", false)]
+    [InlineData("anthropic", "gpt-6-luna", false)]
     [InlineData("OpenAI", "gpt-4o", false)]
     [InlineData("anthropic", "claude-sonnet-4-6", false)]
     public void Host_admits_only_supported_pinned_pairs_on_a_single_named_profile(string provider, string model, bool accepted)

@@ -50,7 +50,7 @@ public sealed record DurableMissionPackage(
 public sealed record MissionModelSelection(string Provider, string Model)
 {
     public bool IsSupported() => this is
-        { Provider: "openai", Model: "gpt-4o" or "gpt-4o-mini" } or
+        { Provider: "openai", Model: "gpt-4o" or "gpt-4o-mini" or "gpt-6-luna" } or
         { Provider: "anthropic", Model: "claude-haiku-4-5-20251001" or "claude-opus-5-5" };
 }
 

@@ -75,6 +75,7 @@ Azure or provider dependency.
 
 ## Versions
 
+- 0.19.0 accepts `gpt-6-luna` with the `openai` provider for hosted missions.
 - 0.18.0 adds the optional provider/model selection and the shared supported-pair check.
 - 0.17.0 (Phase 78.1): optional launch project name, project summaries, rename command and shared
   display name validation.

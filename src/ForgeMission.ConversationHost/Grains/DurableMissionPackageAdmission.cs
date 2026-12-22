@@ -9,6 +9,9 @@ namespace ForgeMission.ConversationHost.Grains;
 /// performs the same validation independently before it can construct a provider request.</summary>
 internal static class DurableMissionPackageAdmission
 {
+    internal static bool UsesClientInference(DurableMissionLaunch? launch) =>
+        DurableModelSelection.IsClientProvider(launch?.Package?.Selection?.Provider);
+
     public static bool TryValidate(DurableMissionLaunch? launch, out string? reason)
         => TryValidate(launch, out _, out reason);
 
@@ -25,7 +28,12 @@ internal static class DurableMissionPackageAdmission
         // bounded value rather than imposing a narrower, incompatible 1 KiB admission rule.
         if (launch.Definition.Length > 4 * 1024 || !string.Equals(launch.DefinitionHash, definitionHash, StringComparison.OrdinalIgnoreCase))
         { reason = "A generic durable launch definition is invalid or exceeds its checkpoint budget."; return false; }
-        if (package.Selection is { } selection && !selection.IsSupported())
+        if (UsesClientInference(launch))
+        {
+            if (launch.Profile != MissionHandsProfile.NoHands)
+            { reason = "Client inference requires the NoHands profile."; return false; }
+        }
+        else if (package.Selection is { } selection && !selection.IsSupported())
         { reason = "The selected provider and model are not supported for hosted execution."; return false; }
         if (!DurableMissionPackageValidator.TryValidate(ToCorePackage(package), out validated, out reason))
             return false;

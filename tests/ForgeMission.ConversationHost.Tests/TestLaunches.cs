@@ -8,14 +8,19 @@ namespace ForgeMission.ConversationHost.Tests;
 /// or a mission-hands attachment.</summary>
 public static class TestLaunches
 {
-    public static DurableMissionLaunch Launch(MissionHandsProfile profile)
+    public static DurableMissionLaunch Launch(MissionHandsProfile profile, MissionModelSelection? selection = null,
+        string pipeline = "Researcher")
     {
-        const string source = "mission Durable(task) = {\n Researcher\n}\n";
+        var source = $"mission Durable(task) = {{\n {pipeline}\n}}\n";
         const string expert = "---\nname: Researcher\nkind: llm\ninput: task\noutput: answer\n---\n{{task}}";
         var resolved = new DurableResolvedExpert("Researcher", "inline", "experts/Researcher/expert.md", Hash(expert), expert);
         var input = new DurableMissionPackageInput(1, "", source, "Durable", "task",
-            [new DurableResolvedExpertInput(resolved.Name, resolved.LockSource, resolved.LockPath, resolved.LockHash, resolved.ExpertMarkdown)]);
-        var package = new DurableMissionPackage(1, DurableMissionPackageValidator.ComputeHash(input), source, "Durable", "task", [resolved]);
+            [new DurableResolvedExpertInput(resolved.Name, resolved.LockSource, resolved.LockPath, resolved.LockHash, resolved.ExpertMarkdown)])
+        {
+            Selection = selection is null ? null : new(selection.Provider, selection.Model),
+        };
+        var package = new DurableMissionPackage(1, DurableMissionPackageValidator.ComputeHash(input), source, "Durable", "task", [resolved])
+            { Selection = selection };
         const string definition = "approved";
         return new DurableMissionLaunch(Guid.NewGuid(), 1, Hash(definition), definition, profile, package);
     }

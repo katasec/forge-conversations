@@ -316,9 +316,7 @@ public sealed class ConversationGrain(
         if (!Exists || attachment is null || attachment.ConversationId != Address.ConversationId || attachment.AttachmentId == Guid.Empty ||
             attachment.ApplicationSessionId == Guid.Empty || !ValidMissionHandsLaunch(attachment.Launch))
             return Done(MissionHandsReject("Invalid mission hands attachment."));
-        var pinned = DeserializeMissionHands(State.MissionHandsLaunchJson,
-            ConversationContractsJsonContext.Default.DurableMissionLaunch);
-        if (pinned is not null && !DurableMissionLaunchComparison.SameLaunch(pinned, attachment.Launch))
+        if (!MatchesPinnedLaunch(attachment.Launch))
             return Done(MissionHandsReject("The attachment launch does not match the pinned approved launch."));
 
         var priorAttachment = DeserializeMissionHands(State.MissionHandsAttachmentJson,
@@ -370,6 +368,17 @@ public sealed class ConversationGrain(
             new ConversationTransition([], [new HandsDetached(promoted)], DateTimeOffset.UtcNow));
     }
 
+    private bool MatchesPinnedLaunch(DurableMissionLaunch launch)
+    {
+        var pinned = DeserializeMissionHands(State.MissionHandsLaunchJson, ConversationContractsJsonContext.Default.DurableMissionLaunch);
+        if (pinned is not null) return DurableMissionLaunchComparison.SameLaunch(pinned, launch);
+
+        // Client inference must match the approved conversation even on the first attachment.
+        var approved = DeserializeMissionHands(State.MissionConversationLaunchJson, ConversationContractsJsonContext.Default.DurableMissionLaunch);
+        return (!DurableMissionPackageAdmission.UsesClientInference(approved) && !DurableMissionPackageAdmission.UsesClientInference(launch))
+            || DurableMissionLaunchComparison.SameLaunch(approved, launch);
+    }
+
     public Task<MissionHandsGrainResult> RecordMissionHandsRequestAsync(MissionHandsRequestInput input) =>
         CommitTransitionAsync(() => Task.FromResult(DecideMissionHandsRequest(input)));
 
@@ -380,6 +389,9 @@ public sealed class ConversationGrain(
             request.TurnAttemptId == Guid.Empty || string.IsNullOrWhiteSpace(request.ToolName) ||
             ConversationBodyJson.Reference(input.ContinuationBodyJson) is not { Utf8Bytes: > 0 } || State.MissionHandsLaunchJson is null)
             return Done(MissionHandsReject("Invalid mission hands request."));
+        var launch = DeserializeMissionHands(State.MissionConversationLaunchJson, ConversationContractsJsonContext.Default.DurableMissionLaunch);
+        if (DurableMissionPackageAdmission.UsesClientInference(launch) != (request.ToolName == PipelineToolCall.ClientInference))
+            return Done(MissionHandsReject("The request type does not match the pinned mission provider."));
         if (ReplayMissionHandsRequest(input, request) is { } replay)
             return Done(replay);
 

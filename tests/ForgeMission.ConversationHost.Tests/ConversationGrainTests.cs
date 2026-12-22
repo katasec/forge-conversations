@@ -255,6 +255,45 @@ public class ConversationGrainTests(AzuriteFixture fixture)
         Assert.Equal(ConversationEventKind.MissionHandsResult, events[5].Kind);
     }
 
+    [Theory]
+    [InlineData(true, "Read")]
+    [InlineData(true, "clientinference")]
+    [InlineData(false, PipelineToolCall.ClientInference)]
+    public async Task Hands_checks_client_pin_on_first_attachment_and_on_both_request_paths(bool useClient, string wrongTool)
+    {
+        await using var host = await fixture.StartHostAsync();
+        var address = NewAddress();
+        var grain = host.GetConversationGrain(address);
+        var client = TestLaunches.Launch(MissionHandsProfile.NoHands, new("codex-cli", "gpt-6.3-astra"));
+        var hosted = TestLaunches.Launch(MissionHandsProfile.ProjectWorkspace, new("openai", "gpt-4o"));
+        var launch = useClient ? client : hosted;
+        var command = Guid.NewGuid();
+        var run = await fixture.StartRunAsync(grain, address, launch: launch, commandId: command);
+        var attachment = new AttachMissionHandsRequest(address.ConversationId, Guid.NewGuid(), Guid.NewGuid(), launch);
+        var mismatched = attachment with { Launch = useClient ? hosted : client };
+        Assert.False((await grain.AttachMissionHandsAsync(AttachInput(mismatched))).Accepted);
+        Assert.True((await grain.AttachMissionHandsAsync(AttachInput(attachment))).Accepted);
+
+        var spoof = new MissionToolRequest(Guid.NewGuid(), address.ConversationId, command, "Durable", "Researcher",
+            "call", wrongTool, JsonElement.Parse("{}"));
+        var direct = await fixture.HandsRequestInputAsync(address, spoof, "continuation");
+        Assert.False((await grain.RecordMissionHandsRequestAsync(direct)).Accepted);
+        var progress = await fixture.PauseAsync(address, spoof with { ToolRequestId = Guid.NewGuid() }, run.RunId, "continuation");
+        Assert.Equal(ConversationProgressOutcome.Rejected,
+            (await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(progress)))).Outcome);
+
+        var valid = spoof with
+        {
+            ToolRequestId = Guid.NewGuid(),
+            ToolName = useClient ? PipelineToolCall.ClientInference : "Read",
+            Arguments = JsonElement.Parse(useClient ? """{"messages":[{"role":"user","text":"goal"}]}""" : """{"file_path":"notes.md"}"""),
+        };
+        var pause = await fixture.PauseAsync(address, valid, run.RunId, "continuation");
+        Assert.Equal(ConversationProgressOutcome.Appended,
+            (await grain.RecordProgressAsync(new ConversationProgressInput(SerializeProgress(pause)))).Outcome);
+        Assert.Single(DeserializeEvents(await grain.ReadAfterAsync(0)), item => item.Kind == ConversationEventKind.MissionHandsRequested);
+    }
+
     // The Host half of the pause -> result -> continuation chain. The runner half (pause fact
     // emitted, continuation resumed to completion) is covered by forge-runner's durable command
     // processing tests; this hand-builds the exact MissionHandsRequested fact the runner publishes.

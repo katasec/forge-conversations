@@ -125,19 +125,26 @@ public class ConversationContractsRoundTripTests
         Assert.Equal(accepted, DurableMissionPackageAdmission.TryValidate(launch, out _));
     }
 
-    private static DurableMissionLaunch LaunchWithProfiles(string pipeline, MissionModelSelection? selection)
+    [Theory]
+    [InlineData("claude-cli", "claude-opus-5-5")]
+    [InlineData("codex-cli", "gpt-6.3-astra")]
+    public void Client_inference_requires_NoHands_and_a_valid_immutable_model_pin(string provider, string model)
     {
-        var launch = TestLaunches.Launch(MissionHandsProfile.NoHands);
-        var package = launch.Package!;
-        var source = "mission Durable(task) = { " + pipeline + " }";
-        var input = new DurableMissionPackageInput(package.FormatVersion, "", source, package.RootMissionName, package.RootInputName,
-            package.ResolvedExperts.Select(expert => new DurableResolvedExpertInput(expert.Name, expert.LockSource,
-                expert.LockPath, expert.LockHash, expert.ExpertMarkdown)).ToArray())
-        {
-            Selection = selection is null ? null : new(selection.Provider, selection.Model),
-        };
-        return launch with { Package = package with { MissionSource = source, Selection = selection, PackageHash = DurableMissionPackageValidator.ComputeHash(input) } };
+        var launch = LaunchWithProfiles("Researcher using review", new(provider, model));
+        Assert.True(DurableMissionPackageAdmission.TryValidate(launch, out var validated, out var reason), reason);
+        Assert.Equal(new DurableModelSelection(provider, model), validated!.Input.Selection);
+        Assert.False(DurableMissionPackageAdmission.TryValidate(launch with { Profile = MissionHandsProfile.ProjectWorkspace }, out _));
+        Assert.False(DurableMissionPackageAdmission.TryValidate(launch with { Profile = MissionHandsProfile.ProjectWorkspaceAndTerminal }, out _));
+        var changed = launch with { Package = launch.Package! with { Selection = new(provider, "changed") } };
+        Assert.False(DurableMissionPackageAdmission.TryValidate(changed, out reason));
+        Assert.Contains("hash", reason);
+        var invalid = LaunchWithProfiles("Researcher", new(provider, "--help"));
+        Assert.False(DurableMissionPackageAdmission.TryValidate(invalid, out reason));
+        Assert.Contains("shape", reason);
     }
+
+    private static DurableMissionLaunch LaunchWithProfiles(string pipeline, MissionModelSelection? selection) =>
+        TestLaunches.Launch(MissionHandsProfile.NoHands, selection, pipeline);
 
     [Theory]
     [InlineData("valid", true)]

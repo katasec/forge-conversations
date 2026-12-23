@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace ForgeMission.ConversationHost.Persistence;
 
 /// <summary>
@@ -12,8 +14,8 @@ internal static class ConversationJsonLimits
     /// 30 KiB always fits with margin (Phase 54, D13).</summary>
     internal const int MaxInlineEventJsonBytes = 30 * 1024;
 
-    /// <summary>A start command's JSON, UTF-8. Kept on the <c>UserMessage</c> receipt row as a Table
-    /// string property, so it must stay within the same 32K UTF-16 code-unit limit.</summary>
+    /// <summary>UTF-8 limit for start command and local run fact receipt JSON. Both live in
+    /// individual Table string properties capped at 32K UTF-16 code units.</summary>
     internal const int MaxStartCommandJsonBytes = 32 * 1024;
 
     /// <summary>A Mission Conversation turn's model input, UTF-8: the goal plus the composed history
@@ -24,4 +26,11 @@ internal static class ConversationJsonLimits
     /// <summary>The serialized <c>ConversationState</c>, UTF-8, stored in binary chunks on the
     /// <c>s-state</c> row. Leaves margin below the 1 MiB Table entity limit.</summary>
     internal const int MaxStateJsonBytes = 960 * 1024;
+
+    internal static void ValidateLocalRunFactReceipt(string? json, Guid eventId)
+    {
+        if (json is not null && Encoding.UTF8.GetByteCount(json) > MaxStartCommandJsonBytes)
+            throw new InvalidOperationException(
+                $"The local run fact receipt for event {eventId} exceeds the {MaxStartCommandJsonBytes}-byte limit.");
+    }
 }

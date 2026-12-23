@@ -18,13 +18,15 @@ public sealed record ConversationTransition(
 
 /// <summary>One public event of a transition. <see cref="AcceptedCommandJson"/> is the full accepted
 /// command, recorded on this event's receipt row only for the <c>UserMessage</c> a command produced.
+/// <see cref="LocalRunFactReceiptJson"/> stays on the local fact's receipt row.
 /// <see cref="BodiesJson"/> is the event's body slots (Phase 54 Task 8), written to both rows'
 /// <c>Bodies</c> column; null when the event has no body.</summary>
 [GenerateSerializer]
 public sealed record ConversationTransitionEvent(
     [property: Id(0)] string EventJson,
     [property: Id(1)] string? AcceptedCommandJson,
-    [property: Id(2)] string? BodiesJson = null);
+    [property: Id(2)] string? BodiesJson = null,
+    [property: Id(3)] string? LocalRunFactReceiptJson = null);
 
 /// <summary>The closed set of internal facts a transition may carry.</summary>
 [GenerateSerializer]

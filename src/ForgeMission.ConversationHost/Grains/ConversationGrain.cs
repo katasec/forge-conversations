@@ -1082,6 +1082,7 @@ public sealed class ConversationGrain(
                 Encoding.UTF8.GetByteCount(commandJson) > ConversationJsonLimits.MaxStartCommandJsonBytes)
                 throw new InvalidOperationException(
                     $"The command accepted with event {@event.EventId} exceeds the {ConversationJsonLimits.MaxStartCommandJsonBytes}-byte limit.");
+            ConversationJsonLimits.ValidateLocalRunFactReceipt(item.LocalRunFactReceiptJson, @event.EventId);
             if (await eventStore.FindByEventIdAsync(Address, @event.EventId, CancellationToken.None) is not null)
                 throw new InvalidOperationException(
                     $"Event {@event.EventId} was already recorded with different content — refusing to " +

@@ -9,7 +9,7 @@ using Orleans.Runtime;
 namespace ForgeMission.ConversationHost.Tests;
 
 [Collection("Azurite")]
-public sealed class ConversationLocalRunTests(AzuriteFixture fixture)
+public sealed partial class ConversationLocalRunTests(AzuriteFixture fixture)
 {
     private const string ReminderName = "local-run-lease";
     private static readonly ConversationContractsJsonContext Json = ConversationContractsJsonContext.Default;
@@ -116,22 +116,10 @@ public sealed class ConversationLocalRunTests(AzuriteFixture fixture)
     [Fact]
     public async Task LocalStartAdmitsNamedInputsWithoutASubscriptionWhenNoLlmIsReachable()
     {
-        const string expert = """
-            ---
-            name: Researcher
-            kind: exec
-            command: echo
-            inputKeys: [{task: string}]
-            outputKeys: [{echoed: string}]
-            input: task
-            output: answer
-            ---
-            Echo the task.
-            """;
         await using var host = await fixture.StartHostAsync();
         var address = TestRuns.NewAddress();
         var grain = host.GetConversationGrain(address);
-        var launch = TestLaunches.Launch(MissionHandsProfile.NoHands, expertMarkdown: expert);
+        var launch = ExecLaunch();
         Assert.True(DurableMissionPackageAdmission.TryValidate(launch, out var reason), reason);
         await TestRuns.CreateAsync(grain, launch);
         var commandId = Guid.NewGuid();

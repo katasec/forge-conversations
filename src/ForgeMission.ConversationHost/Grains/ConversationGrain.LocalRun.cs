@@ -110,7 +110,7 @@ public sealed partial class ConversationGrain
     private async Task ProcessLocalRunReminderAsync()
     {
         await CommitTransitionAsync(() => Task.FromResult(DecideLocalRunExpiry()));
-        await UnregisterInactiveLocalRunReminderAsync();
+        await FinishInactiveLocalRunAsync();
     }
 
     private Decision<bool> DecideLocalRunExpiry()
@@ -123,7 +123,8 @@ public sealed partial class ConversationGrain
 
     private async Task UnregisterInactiveLocalRunReminderAsync()
     {
-        if ((State.LocalRun is null || State.ActiveRunId is null) && await this.GetReminder(LocalRunReminderName) is { } reminder)
+        if ((State.LocalRun is null || State.ActiveRunId is null) && State.LocalRun?.Pending is null &&
+            await this.GetReminder(LocalRunReminderName) is { } reminder)
             await this.UnregisterReminder(reminder);
     }
 

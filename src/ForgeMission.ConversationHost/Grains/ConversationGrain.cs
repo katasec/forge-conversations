@@ -771,16 +771,25 @@ public sealed partial class ConversationGrain(
 
     private async Task<string?> OutputLimitReasonAsync(Guid runId, MissionContentReference candidate)
     {
+        var (_, exceedsLimit) = await ReadOutputUsageAsync(runId, candidate);
+        return exceedsLimit ? ProducedOutputLimitReason : null;
+    }
+
+    private const string ProducedOutputLimitReason = "Produced files exceed the run's 32-file or 100 MiB limit.";
+
+    private async Task<(bool AlreadyPublished, bool ExceedsLimit)> ReadOutputUsageAsync(Guid runId, MissionContentReference candidate)
+    {
         var count = 1;
         var bytes = candidate.ByteLength;
+        var alreadyPublished = false;
         await foreach (var row in eventStore.ReadAfterAsync(Address, 0, CancellationToken.None))
         {
             if (row.Event.RunId != runId || row.Event.Artifact?.Content is not { } content) continue;
             count++;
             bytes += content.ByteLength;
+            alreadyPublished |= content.ContentId == candidate.ContentId;
         }
-        return count > 32 || bytes > MissionContentLimits.MaxContentBytes
-            ? "Produced files exceed the run's 32-file or 100 MiB limit." : null;
+        return (alreadyPublished, count > MissionProducedFiles.MaxFiles || bytes > MissionContentLimits.MaxContentBytes);
     }
 
     // -- Live observers (Phase 54 F1): synchronous, in-memory only, so they may interleave --

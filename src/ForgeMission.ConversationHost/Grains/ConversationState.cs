@@ -87,7 +87,11 @@ public sealed class ConversationState
                 var terminal = IsTerminal(stored.RunStatus.Value);
                 ActiveRunId = terminal ? null : stored.RunId;
                 if (terminal)
+                {
                     ActiveStartCommandJson = null;
+                    if (LocalRun is { } local)
+                        LocalRun = local with { OpenSteps = [] };
+                }
                 break;
         }
     }
@@ -112,6 +116,15 @@ public sealed class ConversationState
             case LocalRunRenewed renewal when LocalRun is { } local:
                 LocalRun = local with { RenewalNumber = renewal.RenewalNumber, ExpiresAtUtc = renewal.ExpiresAtUtc };
                 break;
+            case LocalRunFactStaged staged when LocalRun is { } local:
+                LocalRun = local with { Pending = staged.Pending };
+                break;
+            case LocalRunFactAppended appended when LocalRun is { } local:
+                ApplyLocalRunFact(local, appended);
+                break;
+            case LocalRunPendingCleared when LocalRun is { } local:
+                LocalRun = local with { Pending = null };
+                break;
             case DispatchOwed owed:
                 if (!OwedDispatches.Exists(x => x.CommandId == owed.CommandId))
                     OwedDispatches.Add(new OwedDispatch(owed.CommandId, owed.CommandJson, owed.MissionInputText));
@@ -123,6 +136,18 @@ public sealed class ConversationState
                 ApplyHandsFact(fact);
                 break;
         }
+    }
+
+    private void ApplyLocalRunFact(LocalRunCheckpoint local, LocalRunFactAppended appended)
+    {
+        if (appended.StepOrdinal is { } stepOrdinal)
+        {
+            if (appended.Step is { } step)
+                local.OpenSteps[stepOrdinal] = step;
+            else
+                local.OpenSteps.Remove(stepOrdinal);
+        }
+        LocalRun = local with { LastOrdinal = appended.Ordinal, Pending = null };
     }
 
     private void ApplyHandsFact(ConversationFact fact)
@@ -214,4 +239,19 @@ public sealed record OwedDispatch(
 [GenerateSerializer]
 public sealed record LocalRunCheckpoint([property: Id(0)] Guid StartCommandId,
     [property: Id(1)] DateTimeOffset InitialExpiresAtUtc, [property: Id(2)] DateTimeOffset ExpiresAtUtc,
-    [property: Id(3)] int RenewalNumber);
+    [property: Id(3)] int RenewalNumber)
+{
+    [Id(4)] public int LastOrdinal { get; init; }
+    [Id(5)] public PendingLocalRunFact? Pending { get; init; }
+    [Id(6)] public Dictionary<int, LocalRunStep> OpenSteps { get; init; } = [];
+}
+
+[GenerateSerializer]
+public sealed record PendingLocalRunFact([property: Id(0)] int Ordinal, [property: Id(1)] string HeaderJson);
+
+public enum LocalRunModelProgress { None = 0, Requested = 1, Succeeded = 2, Failed = 3 }
+
+[GenerateSerializer]
+public sealed record LocalRunStep([property: Id(0)] string ExpertName, [property: Id(1)] string StepKey,
+    [property: Id(2)] int Attempt, [property: Id(3)] string ExpertKind,
+    [property: Id(4)] LocalRunModelProgress ModelProgress = LocalRunModelProgress.None);

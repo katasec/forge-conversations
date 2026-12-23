@@ -55,6 +55,9 @@ public static class ConversationIngressBodies
                 StepLocation: new(step.MissionPath, step.ExpertName, step.StepKey), Attempt: step.Attempt);
             return new(new(request.ConversationId, request.RunId, request.Ordinal, header), request.ConversationId, []);
         }
+        if (request.Fact is LocalRunSucceeded run && string.IsNullOrWhiteSpace(run.Text))
+            return new(new(request.ConversationId, request.RunId, request.Ordinal, new(LocalRunFactKind.RunSucceeded)),
+                request.ConversationId, []);
 
         var (kind, stepOrdinal, field, text) = DescribeLocalRunBody(request.Fact);
         if (text is null)

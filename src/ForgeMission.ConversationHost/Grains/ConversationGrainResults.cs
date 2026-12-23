@@ -91,6 +91,17 @@ public sealed record LocalRunRenewalInput([property: Id(0)] Guid RunId, [propert
 public sealed record LocalRunLeaseResult([property: Id(0)] ConversationCommandOutcome Outcome,
     [property: Id(1)] DateTimeOffset? ExpiresAtUtc, [property: Id(2)] string? Reason = null);
 
+[GenerateSerializer]
+public sealed record LocalRunFactChunkInput([property: Id(0)] string IngressJson, [property: Id(1)] int Index,
+    [property: Id(2)] int Count, [property: Id(3)] byte[] Bytes);
+
+public enum LocalRunFactWriteOutcome { Accepted, Invalid, Conflict, NotFound, TooLarge }
+
+/// <summary>An accepted chunk has no receipt until its fact has committed.</summary>
+[GenerateSerializer]
+public sealed record LocalRunFactWriteResult([property: Id(0)] LocalRunFactWriteOutcome Outcome,
+    [property: Id(1)] string? ReceiptJson = null, [property: Id(2)] string? Reason = null);
+
 /// <summary>Distinguishes a newly appended progress fact from an already-recorded equal one from a
 /// rejection (wrong run, reused event id with different content, invalid fact). <see cref="Published"/> is a live-only
 /// delta sent to subscribers and never stored (Phase 53.8).</summary>

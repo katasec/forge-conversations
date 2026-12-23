@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
@@ -78,6 +79,34 @@ public sealed class AzureBlobConversationBodyStore(BlobServiceClient blobs, Conv
     public Task<byte[]?> ReadRawAsync(ConversationAddress address, Guid bodyId, CancellationToken ct) =>
         TryDownloadAsync(Blob(address, bodyId), ct);
 
+    public async Task DiscardLocalBodyAsync(ConversationAddress address, Guid bodyId, CancellationToken ct) =>
+        await Blob(address, bodyId).DeleteIfExistsAsync(cancellationToken: ct);
+
+    public async Task DiscardLocalOutputAsync(ConversationAddress address, MissionContentReference reference, CancellationToken ct)
+    {
+        var expected = ValidateContentReference(reference);
+        var descriptor = ContentBlob(address, reference.ContentId, "descriptor");
+        var stored = await DownloadBoundedAsync(descriptor, expected.Length, ct);
+        if (stored.Bytes is null || !stored.Bytes.AsSpan().SequenceEqual(expected))
+            return;
+        await ContentBlob(address, reference.ContentId, "payload").DeleteIfExistsAsync(cancellationToken: ct);
+        await DeleteLocalOutputReceiptsAsync(address, reference, ct);
+        await descriptor.DeleteIfExistsAsync(cancellationToken: ct);
+    }
+
+    private async Task DeleteLocalOutputReceiptsAsync(ConversationAddress address, MissionContentReference reference, CancellationToken ct)
+    {
+        var prefix = ContentPath(address, reference.ContentId) + "receipts/";
+        var count = ConversationBodyLimits.ChunkCount((int)reference.ByteLength);
+        await foreach (var receipt in _container.GetBlobsAsync(BlobTraits.None, BlobStates.None, prefix, ct))
+        {
+            var suffix = receipt.Name.AsSpan(prefix.Length);
+            if (suffix.Length == 6 && int.TryParse(suffix, NumberStyles.None, CultureInfo.InvariantCulture, out var index) &&
+                index < count)
+                await ContentBlob(address, reference.ContentId, $"receipts/{index:D6}").DeleteIfExistsAsync(cancellationToken: ct);
+        }
+    }
+
     public async Task<BodyCommitOutcome> StageContentAsync(ConversationAddress address, MissionContentReference reference,
         int index, ReadOnlyMemory<byte> bytes, CancellationToken ct)
     {
@@ -140,7 +169,10 @@ public sealed class AzureBlobConversationBodyStore(BlobServiceClient blobs, Conv
         _container.GetBlockBlobClient($"{Uri.EscapeDataString(address.TenantId)}/{address.ConversationId:N}/bodies/{bodyId:N}");
 
     private BlockBlobClient ContentBlob(ConversationAddress address, Guid contentId, string suffix) =>
-        _container.GetBlockBlobClient($"{Uri.EscapeDataString(address.TenantId)}/{address.ConversationId:N}/contents/{contentId:N}/{suffix}");
+        _container.GetBlockBlobClient(ContentPath(address, contentId) + suffix);
+
+    private static string ContentPath(ConversationAddress address, Guid contentId) =>
+        $"{Uri.EscapeDataString(address.TenantId)}/{address.ConversationId:N}/contents/{contentId:N}/";
 
     private static async Task StageBlockAsync(BlockBlobClient blob, int index, ReadOnlyMemory<byte> bytes, CancellationToken ct)
     {

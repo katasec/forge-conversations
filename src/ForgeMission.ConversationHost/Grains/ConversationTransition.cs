@@ -53,6 +53,17 @@ public sealed record LocalRunStarted(
 public sealed record LocalRunRenewed(
     [property: Id(0)] int RenewalNumber, [property: Id(1)] DateTimeOffset ExpiresAtUtc) : ConversationFact;
 
+[GenerateSerializer]
+public sealed record LocalRunFactStaged([property: Id(0)] PendingLocalRunFact Pending) : ConversationFact;
+
+/// <summary>The change to the open step set made by an accepted fact. A null step removes its ordinal.</summary>
+[GenerateSerializer]
+public sealed record LocalRunFactAppended([property: Id(0)] int Ordinal,
+    [property: Id(1)] int? StepOrdinal, [property: Id(2)] LocalRunStep? Step) : ConversationFact;
+
+[GenerateSerializer]
+public sealed record LocalRunPendingCleared : ConversationFact;
+
 /// <summary>The transition owes this mission command to the runner (the outbox, D10).
 /// <see cref="MissionInputText"/> is the Host-composed memory the command references; it is written
 /// to Blob from committed state just before the send (Phase 54 Task 8).</summary>

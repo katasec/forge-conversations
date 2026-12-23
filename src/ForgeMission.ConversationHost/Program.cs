@@ -43,6 +43,7 @@ builder.Services.AddSingleton<IProjectMissionConversationDirectoryStore, AzureTa
 // Phase 54 Task 8: the one Blob seam (claim-check bodies) and the one hydration seam.
 builder.Services.AddSingleton<IConversationBodyStore, AzureBlobConversationBodyStore>();
 builder.Services.AddSingleton<ConversationBodyHydrator>();
+builder.Services.AddSingleton(TimeProvider.System);
 
 var commandSendClient = BuildServiceBusClient(
     serviceBusOptions.MissionCommandSendConnectionString, serviceBusOptions.FullyQualifiedNamespace);

@@ -36,11 +36,12 @@ namespace ForgeMission.ConversationHost.Grains;
 /// notification is one-way, so a dead or slow Host never blocks a commit.
 /// </summary>
 [LogConsistencyProvider(ProviderName = LogConsistencyProviderName)]
-public sealed class ConversationGrain(
+public sealed partial class ConversationGrain(
     IConversationEventStore eventStore,
     IConversationBodyStore bodies,
     IConversationCommandDispatcher dispatcher,
-    ILogger<ConversationGrain> logger)
+    ILogger<ConversationGrain> logger,
+    TimeProvider timeProvider)
     : JournaledGrain<ConversationState, ConversationTransition>, IConversationGrain, IRemindable,
       ICustomStorageInterface<ConversationState, ConversationTransition>
 {
@@ -68,10 +69,10 @@ public sealed class ConversationGrain(
     /// the reminder outlived its commands; it is unregistered here rather than left to fire forever.</summary>
     public async Task ReceiveReminder(string reminderName, TickStatus status)
     {
-        if (reminderName != OutboxReminderName)
-            return;
-
-        await DrainOutboxAsync(unregisterWhenEmpty: true);
+        if (reminderName == LocalRunReminderName)
+            await ProcessLocalRunReminderAsync();
+        else if (reminderName == OutboxReminderName)
+            await DrainOutboxAsync(unregisterWhenEmpty: true);
     }
 
     // -- Mission Conversations: one per forge run --
@@ -110,6 +111,8 @@ public sealed class ConversationGrain(
         var ct = CancellationToken.None;
         if (!Exists)
             return CommandOutcome(ConversationCommandOutcome.Conflict, "This conversation is not a Mission Conversation.");
+        if (State.LocalRun is not null)
+            return CommandOutcome(ConversationCommandOutcome.Conflict, "This conversation already has a local run.");
         var text = ConversationBodyJson.Reference(input.TextBodyJson);
         var named = ConversationBodyJson.Reference(input.InputsBodyJson);
         var workspace = ConversationBodyJson.Reference(input.WorkspaceBodyJson);
@@ -187,11 +190,14 @@ public sealed class ConversationGrain(
     {
         var sameInput = text is not null ? ConversationBodies.Same(accepted.Goal, text)
             : ConversationBodies.Same(accepted.NamedInputs, named);
-        return sameInput && accepted.CommandId == input.CommandId && accepted.ConversationId == Address.ConversationId &&
-            accepted.TurnId == turnId && accepted.RunId == ConversationDeterministicIds.MissionTurnAttempt(input.CommandId) &&
-            accepted.Launch is not null && DurableMissionLaunchComparison.SameLaunch(accepted.Launch, launch) &&
+        return sameInput && SameMissionTurnIdentity(accepted, input.CommandId, turnId, launch) &&
             ConversationBodies.Same(accepted.Workspace, workspace);
     }
+
+    private bool SameMissionTurnIdentity(ConversationCommand accepted, Guid commandId, Guid turnId, DurableMissionLaunch launch) =>
+        accepted.CommandId == commandId && accepted.ConversationId == Address.ConversationId &&
+        accepted.TurnId == turnId && accepted.RunId == ConversationDeterministicIds.MissionTurnAttempt(commandId) &&
+        accepted.Launch is not null && DurableMissionLaunchComparison.SameLaunch(accepted.Launch, launch);
 
     private async Task<MissionNamedInputs?> ReadNamedInputsAsync(ConversationBodyReference source, bool isText,
         string rootInputName, CancellationToken ct)
@@ -271,18 +277,24 @@ public sealed class ConversationGrain(
         return (reference, committed.Outcome);
     }
 
-    public Task<ConversationCommandOutcomeResult> CancelMissionConversationTurnAsync(MissionConversationCancelInput input) =>
-        CommitTransitionAsync(() => DecideCancelMissionConversationTurnAsync(input));
+    public async Task<ConversationCommandOutcomeResult> CancelMissionConversationTurnAsync(MissionConversationCancelInput input)
+    {
+        var result = await CommitTransitionAsync(() => DecideCancelMissionConversationTurnAsync(input));
+        if (result.Outcome == ConversationCommandOutcome.Accepted && State.LocalRun is not null)
+            await UnregisterInactiveLocalRunReminderAsync();
+        return result;
+    }
 
     private async Task<Decision<ConversationCommandOutcomeResult>> DecideCancelMissionConversationTurnAsync(MissionConversationCancelInput input)
     {
         var ct = CancellationToken.None;
         if (!Exists || input.CommandId == Guid.Empty || input.TurnId == Guid.Empty || input.TurnAttemptId == Guid.Empty)
             return CommandOutcome(ConversationCommandOutcome.Invalid, "The cancellation request is invalid.");
+        if (State.LocalRun is { } local && !MatchesLocalRunTurn(local, input))
+            return CommandOutcome(ConversationCommandOutcome.Conflict, "The cancellation does not match the accepted local turn.");
         var existing = await eventStore.FindByEventIdAsync(Address, input.CommandId, ct);
         if (existing is not null)
-            return Done(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
-                new ConversationCommandAcceptance(Address.ConversationId, input.TurnAttemptId, existing.Event.Sequence, existing.Event.RunStatus ?? State.Status), null));
+            return ReplayCancellation(input, existing.Event);
         if (State.ActiveRunId != input.TurnAttemptId)
         {
             var terminal = await ReadTerminalMissionTurnAsync(input.TurnId, input.TurnAttemptId, ct);
@@ -294,9 +306,7 @@ public sealed class ConversationGrain(
         var start = State.ActiveStartCommandJson is null ? null : JsonSerializer.Deserialize(State.ActiveStartCommandJson, ConversationContractsJsonContext.Default.ConversationCommand);
         if (start?.TurnId != input.TurnId)
             return CommandOutcome(ConversationCommandOutcome.Conflict, "The cancellation does not match the active turn.");
-        var cancelled = new ConversationEvent(input.CommandId, 1, Address.ConversationId, input.TurnAttemptId, State.LastSequence + 1,
-            ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, "Cancelled by operator.", null,
-            ConversationRunStatus.Interrupted, DateTimeOffset.UtcNow);
+        var cancelled = PlanRunInterruption(input.CommandId, input.TurnAttemptId, OperatorCancellationReason, timeProvider.GetUtcNow());
         return new(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
                 new ConversationCommandAcceptance(Address.ConversationId, input.TurnAttemptId, cancelled.Sequence, ConversationRunStatus.Interrupted, input.TurnId), null),
             EventTransition(cancelled));
@@ -658,6 +668,9 @@ public sealed class ConversationGrain(
     /// <summary>Checks that apply to every progress fact before it may touch this conversation.</summary>
     private ConversationProgressAcceptance? RejectProgress(ConversationProgress progress)
     {
+        if (State.LocalRun is not null)
+            return ProgressRejected("Runner progress is not accepted for a local run.");
+
         // Structural backstop (Phase 53.8): a delta is live-only and must never become a stored fact.
         if (progress.Kind == ConversationEventKind.ParticipantDelta)
             return ProgressRejected("A participant delta is live-only and is never recorded.");
@@ -794,7 +807,7 @@ public sealed class ConversationGrain(
         var progress = JsonSerializer.Deserialize(input.ProgressJson, ConversationContractsJsonContext.Default.ConversationProgress)
             ?? throw new InvalidOperationException("ProgressJson deserialized to null.");
 
-        if (progress.Kind != ConversationEventKind.ParticipantDelta
+        if (State.LocalRun is not null || progress.Kind != ConversationEventKind.ParticipantDelta
             || progress.ConversationId != Address.ConversationId
             || progress.RunId is null || progress.RunId != State.ActiveRunId)
             return Task.FromResult(new ConversationProgressAcceptance(
@@ -1047,6 +1060,8 @@ public sealed class ConversationGrain(
             // already exists to retry it even if this activation never sends it itself.
             if (transition.Facts.Any(fact => fact is DispatchOwed))
                 await this.RegisterOrUpdateReminder(OutboxReminderName, OutboxReminderDueTime, OutboxReminderPeriod);
+            if (transition.Facts.Any(fact => fact is LocalRunStarted))
+                await this.RegisterOrUpdateReminder(LocalRunReminderName, LocalRunReminderPeriod, LocalRunReminderPeriod);
 
             if (await RaiseConditionalEvent(transition))
             {
@@ -1151,36 +1166,43 @@ public sealed class ConversationGrain(
     private Decision<ConversationCommandOutcomeResult> PlanRunStart(ConversationCommand command, params ConversationFact[] leadingFacts) =>
         PlanRunStart(command, null, leadingFacts);
 
-    /// <summary>Plans a new run: the <c>UserMessage</c> (its event id is the command id, its body
-    /// is the goal, and its receipt carries the accepted command) and the paired
-    /// <c>RunStatus(Queued)</c> at the next two sequences, the retained start command, and the owed
-    /// StartMission send with any composed memory — one transition, so the pair can never be split.
-    /// The goal is a stored body, so only the command's own fixed bound is checked here.</summary>
     private Decision<ConversationCommandOutcomeResult> PlanRunStart(
         ConversationCommand command, string? missionInputText, ConversationFact[] leadingFacts)
     {
         var commandJson = JsonSerializer.Serialize(command, ConversationContractsJsonContext.Default.ConversationCommand);
+        var started = new RunStarted(commandJson, command.Launch?.Package is null ? null : command.CommandId);
+        return PlanRunStartTransition(command, commandJson, ConversationRunStatus.Queued, DateTimeOffset.UtcNow,
+            [.. leadingFacts, started, new DispatchOwed(command.CommandId, commandJson, missionInputText)]);
+    }
+
+    /// <summary>Plans a new run: the <c>UserMessage</c> (its event id is the command id, its body
+    /// is the goal, and its receipt carries the accepted command) and the paired
+    /// run status at the next two sequences, the retained start command, and either the local
+    /// run marker or the owed StartMission send with any composed memory in one transition.
+    /// The goal is a stored body, so only the command's own fixed bound is checked here.</summary>
+    private Decision<ConversationCommandOutcomeResult> PlanRunStartTransition(
+        ConversationCommand command, string commandJson, ConversationRunStatus status, DateTimeOffset now,
+        ConversationFact[] facts, DateTimeOffset? expiresAt = null)
+    {
         var byteCount = Encoding.UTF8.GetByteCount(commandJson);
         if (byteCount > ConversationJsonLimits.MaxStartCommandJsonBytes)
             return CommandOutcome(ConversationCommandOutcome.Invalid,
                 $"Start command JSON ({byteCount} bytes) exceeds the {ConversationJsonLimits.MaxStartCommandJsonBytes}-byte limit.");
 
-        var now = DateTimeOffset.UtcNow;
         var userMessage = new ConversationEvent(
             command.CommandId, 1, Address.ConversationId, command.RunId, State.LastSequence + 1,
             ConversationEventKind.UserMessage, ConversationParticipant.User, null, null, null, null, null, now);
-        var queued = new ConversationEvent(
+        var runStatus = new ConversationEvent(
             Guid.NewGuid(), 1, Address.ConversationId, command.RunId, userMessage.Sequence + 1,
-            ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, null, null, ConversationRunStatus.Queued, now);
-        var started = new RunStarted(commandJson, command.Launch?.Package is null ? null : command.CommandId);
+            ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, null, null, status, now);
         var transition = new ConversationTransition(
             [new ConversationTransitionEvent(SerializeEvent(userMessage), commandJson,
-                ConversationBodyJson.Serialize(new ConversationEventBodies(Text: command.Goal))), ToTransitionEvent(queued)],
-            [.. leadingFacts, started, new DispatchOwed(command.CommandId, commandJson, missionInputText)], now);
+                ConversationBodyJson.Serialize(new ConversationEventBodies(Text: command.Goal))), ToTransitionEvent(runStatus)],
+            facts, now);
 
         return new(new ConversationCommandOutcomeResult(ConversationCommandOutcome.Accepted,
-                new ConversationCommandAcceptance(Address.ConversationId, command.RunId, queued.Sequence,
-                    ConversationRunStatus.Queued, command.TurnId), null),
+                new ConversationCommandAcceptance(Address.ConversationId, command.RunId, runStatus.Sequence,
+                    status, command.TurnId, expiresAt), null),
             transition);
     }
 

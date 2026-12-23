@@ -59,6 +59,9 @@ public sealed class ConversationState
     /// <summary>Server-only produced-file manifest, retained with the outstanding continuation.</summary>
     [Id(38)] public string? MissionHandsProducedFilesBodyJson { get; set; }
 
+    /// <summary>The accepted local run and its latest lease, retained for start receipt replay after termination.</summary>
+    [Id(39)] public LocalRunCheckpoint? LocalRun { get; set; }
+
     /// <summary>Folds one transition: its events in order, then its facts.</summary>
     public void Apply(ConversationTransition transition)
     {
@@ -102,6 +105,12 @@ public sealed class ConversationState
             case RunStarted started:
                 ActiveStartCommandJson = started.StartCommandJson;
                 MissionHandsExpectedCommandId = started.HandsExpectedCommandId;
+                break;
+            case LocalRunStarted local:
+                LocalRun = new(local.StartCommandId, local.ExpiresAtUtc, local.ExpiresAtUtc, 0);
+                break;
+            case LocalRunRenewed renewal when LocalRun is { } local:
+                LocalRun = local with { RenewalNumber = renewal.RenewalNumber, ExpiresAtUtc = renewal.ExpiresAtUtc };
                 break;
             case DispatchOwed owed:
                 if (!OwedDispatches.Exists(x => x.CommandId == owed.CommandId))
@@ -201,3 +210,8 @@ public sealed record OwedDispatch(
     [property: Id(0)] Guid CommandId,
     [property: Id(1)] string CommandJson,
     [property: Id(2)] string? MissionInputText = null);
+
+[GenerateSerializer]
+public sealed record LocalRunCheckpoint([property: Id(0)] Guid StartCommandId,
+    [property: Id(1)] DateTimeOffset InitialExpiresAtUtc, [property: Id(2)] DateTimeOffset ExpiresAtUtc,
+    [property: Id(3)] int RenewalNumber);

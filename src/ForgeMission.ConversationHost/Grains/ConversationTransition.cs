@@ -45,6 +45,14 @@ public sealed record RunStarted(
     [property: Id(0)] string StartCommandJson,
     [property: Id(1)] Guid? HandsExpectedCommandId) : ConversationFact;
 
+[GenerateSerializer]
+public sealed record LocalRunStarted(
+    [property: Id(0)] Guid StartCommandId, [property: Id(1)] DateTimeOffset ExpiresAtUtc) : ConversationFact;
+
+[GenerateSerializer]
+public sealed record LocalRunRenewed(
+    [property: Id(0)] int RenewalNumber, [property: Id(1)] DateTimeOffset ExpiresAtUtc) : ConversationFact;
+
 /// <summary>The transition owes this mission command to the runner (the outbox, D10).
 /// <see cref="MissionInputText"/> is the Host-composed memory the command references; it is written
 /// to Blob from committed state just before the send (Phase 54 Task 8).</summary>

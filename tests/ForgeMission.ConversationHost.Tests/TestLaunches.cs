@@ -9,10 +9,10 @@ namespace ForgeMission.ConversationHost.Tests;
 public static class TestLaunches
 {
     public static DurableMissionLaunch Launch(MissionHandsProfile profile, MissionModelSelection? selection = null,
-        string pipeline = "Researcher")
+        string pipeline = "Researcher", string? expertMarkdown = null)
     {
         var source = $"mission Durable(task) = {{\n {pipeline}\n}}\n";
-        const string expert = "---\nname: Researcher\nkind: llm\ninput: task\noutput: answer\n---\n{{task}}";
+        var expert = expertMarkdown ?? "---\nname: Researcher\nkind: llm\ninput: task\noutput: answer\n---\n{{task}}";
         var resolved = new DurableResolvedExpert("Researcher", "inline", "experts/Researcher/expert.md", Hash(expert), expert);
         var input = new DurableMissionPackageInput(1, "", source, "Durable", "task",
             [new DurableResolvedExpertInput(resolved.Name, resolved.LockSource, resolved.LockPath, resolved.LockHash, resolved.ExpertMarkdown)])

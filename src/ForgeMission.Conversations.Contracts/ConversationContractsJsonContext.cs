@@ -58,6 +58,15 @@ namespace ForgeMission.Conversations.Contracts;
 [JsonSerializable(typeof(ListMissionConversationsResponse))]
 [JsonSerializable(typeof(SubmitMissionTurnRequest))]
 [JsonSerializable(typeof(SubmitMissionTurnResponse))]
+[JsonSerializable(typeof(StartLocalMissionTurnResponse))]
+[JsonSerializable(typeof(AppendLocalRunFactRequest))]
+[JsonSerializable(typeof(AppendLocalRunFactIngress))]
+[JsonSerializable(typeof(LocalRunFactHeader))]
+[JsonSerializable(typeof(LocalRunFactBodyDescriptor))]
+[JsonSerializable(typeof(LocalRunModelMessage[]))]
+[JsonSerializable(typeof(LocalRunFactReceipt))]
+[JsonSerializable(typeof(RenewLocalRunRequest))]
+[JsonSerializable(typeof(LocalRunLease))]
 [JsonSerializable(typeof(CancelMissionTurnRequest))]
 [JsonSerializable(typeof(CancelMissionTurnResponse))]
 [JsonSerializable(typeof(ConversationReply))]
@@ -88,8 +97,26 @@ public partial class ConversationContractsJsonContext : JsonSerializerContext
     /// Existing conversation DTO paths continue to use <see cref="Default"/>.</summary>
     public static ConversationContractsJsonContext StrictMissionInputs => StrictInputs.Value;
 
+    /// <summary>Use for local run requests and their ingress metadata, including the reused start request.</summary>
+    public static ConversationContractsJsonContext StrictLocalRun => StrictLocalRunInputs.Value;
+
     private static readonly Lazy<ConversationContractsJsonContext> StrictInputs = new(CreateStrictInputs);
+    private static readonly Lazy<ConversationContractsJsonContext> StrictLocalRunInputs = new(CreateStrictLocalRunInputs);
 
     private static ConversationContractsJsonContext CreateStrictInputs() => new(
         new JsonSerializerOptions(Default.Options) { AllowDuplicateProperties = false });
+
+    private static ConversationContractsJsonContext CreateStrictLocalRunInputs() => new(
+        new JsonSerializerOptions(Default.Options)
+        {
+            AllowDuplicateProperties = false,
+            AllowOutOfOrderMetadataProperties = true,
+            UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+            RespectNullableAnnotations = true,
+            Converters =
+            {
+                new JsonStringEnumConverter<LocalRunModelRole>(allowIntegerValues: false),
+                new JsonStringEnumConverter<LocalRunFactKind>(allowIntegerValues: false),
+            },
+        });
 }

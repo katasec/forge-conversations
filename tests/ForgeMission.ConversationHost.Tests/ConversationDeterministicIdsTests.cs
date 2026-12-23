@@ -76,6 +76,18 @@ public class ConversationDeterministicIdsTests
     }
 
     [Fact]
+    public void LocalRunFact_HasStableIdentityForRunAndOrdinalInItsOwnDomain()
+    {
+        var runId = Guid.Parse("abc1abc2-abc3-4abc-5abc-6abc7abc8abc");
+        var id = ConversationDeterministicIds.LocalRunFact(runId, 2);
+
+        Assert.Equal(Guid.Parse("913b4c74-12ea-53c7-8961-168642a92c2e"), id);
+        Assert.NotEqual(ConversationDeterministicIds.LocalRunFact(runId, 1), id);
+        Assert.NotEqual(ConversationDeterministicIds.LocalRunFact(Guid.Empty, 2), id);
+        Assert.NotEqual(ConversationDeterministicIds.Progress(runId, 2), id);
+    }
+
+    [Fact]
     public void DeadLetter_IsDeterministic_AndDistinctByKind()
     {
         var eventId = Guid.NewGuid();

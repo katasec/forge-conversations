@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace ForgeMission.Conversations.Contracts;
 
 // The body-bearing commands as they travel on conversation-ingress (Phase 54 Task 8, B9). Clients
@@ -38,11 +40,30 @@ public static class ConversationIngressBodies
         var body = request.Text is not null
             ? ConversationBodies.Create(request.CommandId, ConversationBodyFields.Text, request.Text)
             : ConversationBodies.Create(request.CommandId, ConversationBodyFields.MissionInputs,
-                System.Text.Json.JsonSerializer.Serialize(request.Inputs,
+                JsonSerializer.Serialize(request.Inputs,
                     ConversationContractsJsonContext.StrictMissionInputs.MissionNamedInputs));
         return new(new SubmitMissionTurnIngress(request.ConversationId, request.CommandId,
                 request.Text is null ? null : body.Reference, request.Inputs is null ? null : body.Reference),
             request.ConversationId, [body]);
+    }
+
+    public static ConversationIngressExtraction<AppendLocalRunFactIngress>? AppendLocalRunFact(AppendLocalRunFactRequest request)
+    {
+        if (request.Fact is LocalRunStepStarted step)
+        {
+            var header = new LocalRunFactHeader(LocalRunFactKind.StepStarted,
+                StepLocation: new(step.MissionPath, step.ExpertName, step.StepKey), Attempt: step.Attempt);
+            return new(new(request.ConversationId, request.RunId, request.Ordinal, header), request.ConversationId, []);
+        }
+
+        var (kind, stepOrdinal, field, text) = DescribeLocalRunBody(request.Fact);
+        if (text is null)
+            return null;
+
+        var ownerId = ConversationDeterministicIds.LocalRunFact(request.RunId, request.Ordinal);
+        var body = ConversationBodies.Create(ownerId, field, text);
+        var bodyHeader = new LocalRunFactHeader(kind, stepOrdinal, BodyDescriptor: new(Text: body.Reference));
+        return new(new(request.ConversationId, request.RunId, request.Ordinal, bodyHeader), request.ConversationId, [body]);
     }
 
     public static ConversationIngressExtraction<SubmitMissionToolResultIngress> SubmitMissionHandsResult(SubmitMissionToolResultRequest request)
@@ -67,4 +88,19 @@ public static class ConversationIngressBodies
     /// <summary>A cancellation carries no command id: its body is owned by the Host's own
     /// deterministic cancellation command.</summary>
     public static Guid CancelOwner(Guid toolRequestId) => ConversationDeterministicIds.MissionHandsCancellation(toolRequestId);
+
+    private static (LocalRunFactKind Kind, int? StepOrdinal, string Field, string? Text) DescribeLocalRunBody(LocalRunFact fact)
+        => fact switch
+        {
+            LocalRunModelRequested model when model.Messages is not null && model.Messages.All(message => message?.Text is not null) =>
+                (LocalRunFactKind.ModelRequested, model.StepOrdinal, ConversationBodyFields.Text,
+                JsonSerializer.Serialize(model.Messages, ConversationContractsJsonContext.StrictLocalRun.LocalRunModelMessageArray)),
+            LocalRunModelSucceeded result => (LocalRunFactKind.ModelSucceeded, result.StepOrdinal, ConversationBodyFields.Text, result.Text),
+            LocalRunModelFailed result => (LocalRunFactKind.ModelFailed, result.StepOrdinal, ConversationBodyFields.Reason, result.Text),
+            LocalRunStepSucceeded step => (LocalRunFactKind.StepSucceeded, step.StepOrdinal, ConversationBodyFields.Text, step.Text),
+            LocalRunStepFailed step => (LocalRunFactKind.StepFailed, step.StepOrdinal, ConversationBodyFields.Reason, step.Text),
+            LocalRunSucceeded run => (LocalRunFactKind.RunSucceeded, null, ConversationBodyFields.Text, run.Text),
+            LocalRunFailed run => (LocalRunFactKind.RunFailed, null, ConversationBodyFields.Reason, run.Text),
+            _ => default,
+        };
 }

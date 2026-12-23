@@ -37,6 +37,9 @@ Azure or provider dependency.
 - Claim-check bodies: `ConversationBodyReference`, `ConversationBodyLimits` (4 MiB per body,
   192 KiB chunks), `ConversationBodyChunkProperties`, `ConversationBodyFields`, `ConversationBodies`
   and the `*Ingress` records that `ConversationIngressBodies` makes from client requests.
+- Local run history facts, lease and receipts. `StrictLocalRun` supplies JSON metadata for
+  local start, append, renewal and ingress. A local fact ingress header holds body references,
+  and its chunk envelope carries raw bytes.
 - Binary mission content: `MissionContentReference`, `MissionNamedInputs`,
   `StageMissionContentChunkRequest`, `GetMissionContentRequest`, `MissionContentKind` and
   `MissionContentLimits` (100 MiB per content and for all binary inputs together, 32 inputs,
@@ -56,6 +59,7 @@ Azure or provider dependency.
 
 - [Conversation contracts](ConversationContracts.cs) and [message names](ConversationMessages.cs)
 - [Hands and package contracts](MissionHandsContracts.cs), [ingress records](ConversationIngressMessages.cs)
+- [Local run contracts](LocalRunContracts.cs)
 - [JSON context](ConversationContractsJsonContext.cs) and [deterministic ids](ConversationDeterministicIds.cs)
 - [Binary mission content](MissionContentContracts.cs) and [produced files](MissionProducedFiles.cs)
 - Boundary coverage: [serialization](../../tests/ForgeMission.ConversationHost.Tests/ConversationContractsRoundTripTests.cs) and [contract isolation](../../tests/ForgeMission.ConversationHost.Tests/ConversationContractsBoundaryTests.cs)

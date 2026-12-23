@@ -76,6 +76,11 @@ public enum ConversationEventKind
     /// only to a reader that asked for it (<see cref="ReadConversationEventsRequest.IncludeDeltas"/>);
     /// its <see cref="ConversationEvent.Sequence"/> is the conversation's last durable sequence.</summary>
     [JsonStringEnumMemberName("participantDelta")] ParticipantDelta = 16,
+
+    /// <summary>The rendered messages sent to a local step's model, stored in <c>Text</c>.</summary>
+    [JsonStringEnumMemberName("modelRequested")] ModelRequested = 17,
+    /// <summary>A local step's raw model reply in <c>Text</c> or failure in <c>Reason</c>.</summary>
+    [JsonStringEnumMemberName("modelResult")] ModelResult = 18,
 }
 
 /// <summary>Terminal or in-flight status of one run (one turn attempt). The Host's <c>s-state</c>
@@ -168,7 +173,9 @@ public sealed record ConversationEvent(
     ConversationRunStatus? RunStatus,
     DateTimeOffset OccurredAtUtc,
     MissionToolRequest? MissionHandsRequest = null,
-    MissionToolOutcome? MissionHandsOutcome = null);
+    MissionToolOutcome? MissionHandsOutcome = null,
+    int? StepOrdinal = null,
+    StepLocation? StepLocation = null);
 
 /// <summary>Compact operational checkpoint for a conversation, returned by
 /// <c>GET /conversations/{conversationId}</c>. The event log, not this snapshot, is canonical.</summary>

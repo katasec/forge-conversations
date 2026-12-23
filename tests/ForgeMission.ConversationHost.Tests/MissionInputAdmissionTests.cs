@@ -3,16 +3,14 @@ using Azure.Messaging.ServiceBus;
 using ForgeMission.ConversationHost.Grains;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
-using ForgeMission.Core.Runtime;
 
 namespace ForgeMission.ConversationHost.Tests;
 
-/// <summary>Cloud Azurite admission proof through real ingress, Blob, grain receipts and outbox.
-/// The dispatcher is the existing test seam; no test claims Runner execution.</summary>
+/// <summary>Local-run input admission through real ingress, Blob and the grain's accepted command receipts.</summary>
 [Collection("Azurite")]
 public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
 {
-    private static ConversationContractsJsonContext Json => ConversationContractsJsonContext.StrictMissionInputs;
+    private static ConversationContractsJsonContext Json => ConversationContractsJsonContext.StrictLocalRun;
 
     [Theory]
     [InlineData(0)]
@@ -23,61 +21,29 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
         var bytes = Enumerable.Range(0, length).Select(index => (byte)(index % 256)).ToArray();
         var reference = Content(commandId, "task", bytes);
         Guid conversation;
-        SubmitMissionTurnResponse accepted;
+        StartLocalMissionTurnResponse accepted;
         await using (var host = await fixture.StartHostAsync())
         {
             conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
             await StageAllAsync(host, conversation, commandId, "task", reference, bytes);
-            using var client = TestMembers.Client(host, caller: TestConversationReadAuth.Runner);
-            var route = $"/conversations/{conversation:D}/contents/{reference.ContentId:D}";
-            Assert.Equal(System.Net.HttpStatusCode.NotFound, (await client.GetAsync(route)).StatusCode);
-            Assert.Equal(BodyCommitOutcome.Committed, await host.Bodies.CommitContentAsync(TestMembers.Address(conversation),
-                commandId, "input/task", reference, default));
-            Assert.Equal(System.Net.HttpStatusCode.NotFound, (await client.GetAsync(route)).StatusCode);
+            var address = TestMembers.Address(conversation);
             var request = Turn(conversation, commandId, new([], new() { ["task"] = reference }));
             accepted = Accepted(await SubmitAsync(host, request));
-            using var response = await client.GetAsync(route);
-            Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
-            Assert.Equal(bytes, await response.Content.ReadAsByteArrayAsync());
-            Assert.Equal(reference.ByteLength, response.Content.Headers.ContentLength);
-            Assert.Equal(reference.ContentType, response.Content.Headers.ContentType!.ToString());
-            Assert.Equal($"\"sha256:{reference.Sha256}\"", response.Headers.ETag!.Tag);
-            Assert.Equal(reference.ContentId.ToString("D"), Assert.Single(response.Headers.GetValues("X-Forge-Content-Id")));
-            Assert.Equal(reference.Sha256, Assert.Single(response.Headers.GetValues("X-Forge-Content-Sha256")));
-            using var foreign = TestMembers.Client(host, TestMembers.Other, TestConversationReadAuth.Runner);
-            Assert.Equal(System.Net.HttpStatusCode.NotFound, (await foreign.GetAsync(route)).StatusCode);
-            using var anonymous = new HttpClient { BaseAddress = host.BaseAddress };
-            Assert.Equal(System.Net.HttpStatusCode.Unauthorized, (await anonymous.GetAsync(route)).StatusCode);
             Assert.Equal(accepted, Accepted(await SubmitAsync(host, request)));
-            var sent = Assert.Single(host.Dispatcher.Sent).Command;
-            Assert.True(ConversationBodies.Same(sent.Goal, sent.NamedInputs));
-            Assert.Null(sent.Workspace);
-            var canonical = JsonSerializer.Deserialize(await host.Bodies.ReadAsync(TestMembers.Address(conversation),
-                sent.NamedInputs!, default), Json.MissionNamedInputs)!;
+
+            var stored = await AcceptedCommandAsync(host, conversation, commandId);
+            Assert.True(ConversationBodies.Same(stored.Goal, stored.NamedInputs));
+            Assert.Null(stored.Workspace);
+            var canonical = JsonSerializer.Deserialize(await host.Bodies.ReadAsync(address, stored.NamedInputs!, default),
+                Json.MissionNamedInputs)!;
             Assert.Equal(reference, canonical.Artifacts["task"]);
-            var receipt = await host.EventStore.FindByEventIdAsync(TestMembers.Address(conversation), commandId, default);
-            var stored = JsonSerializer.Deserialize(receipt!.AcceptedCommandJson!, Json.ConversationCommand)!;
-            Assert.Equal(sent.NamedInputs, stored.NamedInputs);
-            Assert.Equal(bytes, await fixture.BodyStore().ReadContentAsync(TestMembers.Address(conversation), reference, default));
-            var completed = new ConversationProgress(Guid.NewGuid(), conversation, accepted.TurnAttemptId,
-                ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, null, null, null, null, null,
-                ConversationRunStatus.Completed, DateTimeOffset.UtcNow);
-            await host.GetConversationGrain(TestMembers.Address(conversation)).RecordProgressAsync(
-                new(JsonSerializer.Serialize(completed, Json.ConversationProgress)));
-            Assert.Equal(bytes, await client.GetByteArrayAsync(route));
+            Assert.Equal(bytes, await host.Bodies.ReadContentAsync(address, reference, default));
+            await host.AppendFactAsync(conversation, accepted.TurnAttemptId, 1, new LocalRunSucceeded(""));
         }
         await using var fresh = await fixture.StartHostAsync();
         Assert.Equal(accepted, Accepted(await SubmitAsync(fresh,
             Turn(conversation, commandId, new([], new() { ["task"] = reference })))));
-        Assert.Empty(fresh.Dispatcher.Sent);
-        using var freshClient = TestMembers.Client(fresh, caller: TestConversationReadAuth.Runner);
-        Assert.Equal(bytes, await freshClient.GetByteArrayAsync($"/conversations/{conversation:D}/contents/{reference.ContentId:D}"));
-        var blob = new Azure.Storage.Blobs.BlobServiceClient(fixture.ConnectionString)
-            .GetBlobContainerClient("forgeconversationartifacts")
-            .GetBlobClient($"{TestMembers.Tenant}/{conversation:N}/contents/{reference.ContentId:N}/payload");
-        await blob.DeleteAsync();
-        Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable,
-            (await freshClient.GetAsync($"/conversations/{conversation:D}/contents/{reference.ContentId:D}")).StatusCode);
+        Assert.Equal(bytes, await fresh.Bodies.ReadContentAsync(TestMembers.Address(conversation), reference, default));
     }
 
     [Fact]
@@ -88,8 +54,9 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
         Assert.Equal(202, (await SubmitAsync(host, Turn(namedConversation, Guid.NewGuid(),
             new(new() { ["task"] = "" }, [])))).Status);
         var textConversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
-        Assert.Equal(202, (await SubmitAsync(host, new(textConversation, Guid.NewGuid(), "ordinary text"))).Status);
-        var text = host.Dispatcher.Sent.Single(item => item.Address.ConversationId == textConversation).Command;
+        var commandId = Guid.NewGuid();
+        Assert.Equal(202, (await SubmitAsync(host, new(textConversation, commandId, "ordinary text"))).Status);
+        var text = await AcceptedCommandAsync(host, textConversation, commandId);
         Assert.False(ConversationBodies.Same(text.NamedInputs, text.Goal));
         Assert.Equal("ordinary text", await host.Bodies.ReadAsync(TestMembers.Address(textConversation), text.Goal, default));
         var normalized = JsonSerializer.Deserialize(await host.Bodies.ReadAsync(TestMembers.Address(textConversation),
@@ -109,7 +76,6 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
         Assert.Equal(404, (await StageAsync(host, Guid.NewGuid(), command, "input/task", reference, 0, 1, new byte[] { 255 })).Status);
         Assert.Equal(BodyCommitOutcome.Incomplete, await fixture.BodyStore().CommitContentAsync(
             TestMembers.Address(conversation), command, "input/task", reference, default));
-        Assert.Empty(host.Dispatcher.Sent);
     }
 
     [Theory]
@@ -139,7 +105,6 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
         };
         Assert.Equal(status, (await StageAsync(host, conversation, command, fault == "slot" ? "input/../task" : "input/task",
             reference, 0, fault == "sequence" ? 2 : 1, new byte[] { 255 })).Status);
-        Assert.Empty(host.Dispatcher.Sent);
         Assert.Null(await host.EventStore.FindByEventIdAsync(TestMembers.Address(conversation), command, default));
     }
 
@@ -172,7 +137,7 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
     [InlineData("aggregate")]
     [InlineData("descriptorEnvelope")]
     [InlineData("jsonSize")]
-    public async Task InvalidNamedInputs_CreateNoReceiptOrDispatch(string fault)
+    public async Task InvalidNamedInputs_CreateNoReceipt(string fault)
     {
         await using var host = await fixture.StartHostAsync();
         var conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
@@ -209,7 +174,6 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
         var result = await SubmitAsync(host, request);
         Assert.Equal(400, result.Status);
         Assert.Equal("invalidRequest", result.Error!.Code);
-        Assert.Empty(host.Dispatcher.Sent);
         Assert.Null(await host.EventStore.FindByEventIdAsync(TestMembers.Address(conversation), command, default));
     }
 
@@ -217,22 +181,21 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
     [InlineData("{\"strings\":{\"task\":\"first\",\"task\":\"second\"},\"artifacts\":{}}")]
     [InlineData("{\"strings\":{},\"strings\":{\"task\":\"x\"},\"artifacts\":{}}")]
     [InlineData("{malformed")]
-    public async Task InvalidStoredJson_CreateNoReceiptOrDispatch(string json)
+    public async Task InvalidStoredJson_CreateNoReceipt(string json)
     {
         await using var host = await fixture.StartHostAsync();
         var conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
         var command = Guid.NewGuid();
         var body = ConversationBodies.Create(command, ConversationBodyFields.MissionInputs, json);
         await StageBodyAsync(host, conversation, body);
-        var reply = await host.Commands.SubmitMissionTurnAsync(TestMembers.Owner,
+        var reply = await host.Commands.StartLocalMissionTurnAsync(TestMembers.Owner,
             new(conversation, command, null, body.Reference));
         Assert.Equal(400, reply.Status);
-        Assert.Empty(host.Dispatcher.Sent);
         Assert.Null(await host.EventStore.FindByEventIdAsync(TestMembers.Address(conversation), command, default));
     }
 
     [Fact]
-    public async Task BothNeitherWorkspaceOrActiveTurn_CannotDispatchAnotherCommand()
+    public async Task BothNeitherWorkspaceOrSecondTurn_AreRejected()
     {
         await using var host = await fixture.StartHostAsync();
         var conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
@@ -243,11 +206,9 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
             new(conversation, command, null), new(conversation, command, text.Reference, text.Reference),
             new(conversation, command, text.Reference, Workspace: text.Reference),
         })
-            Assert.Equal(400, (await host.Commands.SubmitMissionTurnAsync(TestMembers.Owner, ingress)).Status);
-        Assert.Empty(host.Dispatcher.Sent);
+            Assert.Equal(400, (await host.Commands.StartLocalMissionTurnAsync(TestMembers.Owner, ingress)).Status);
         Assert.Equal(202, (await SubmitAsync(host, Turn(conversation, command, new(new() { ["task"] = "work" }, [])))).Status);
         Assert.Equal(409, (await SubmitAsync(host, Turn(conversation, Guid.NewGuid(), new(new() { ["task"] = "other" }, [])))).Status);
-        Assert.Single(host.Dispatcher.Sent);
     }
 
     [Fact]
@@ -268,56 +229,35 @@ public sealed class MissionInputAdmissionTests(AzuriteFixture fixture)
         Assert.Equal(409, rejected.Status);
         Assert.Equal("commandConflict", rejected.Error!.Code);
         Assert.Null(await host.EventStore.FindByEventIdAsync(TestMembers.Address(other), competingId, default));
-        Assert.Single(host.Dispatcher.Sent);
     }
 
-    [Fact]
-    public async Task LostDispatch_PreservesOriginalArtifactOwnershipAndCommand()
-    {
-        await using var host = await fixture.StartHostAsync();
-        var conversation = await host.CreateMissionConversationAsync(launch: NamedInputsLaunch());
-        var command = Guid.NewGuid();
-        var reference = Content(command, "task", [255]);
-        await StageAllAsync(host, conversation, command, "task", reference, [255]);
-        var request = Turn(conversation, command, new([], new() { ["task"] = reference }));
-        host.Dispatcher.FailNextSend = true;
-        await Assert.ThrowsAsync<InvalidOperationException>(() => SubmitAsync(host, request));
-        var address = TestMembers.Address(conversation);
-        Assert.Single((await host.EventStore.ReadStateAsync(address, default)).State.OwedDispatches);
-        var accepted = Accepted(await SubmitAsync(host, request));
-        var original = Assert.Single(host.Dispatcher.Sent).Command;
-        // The redelivered turn is the duplicate: it resends the original command, which still owns
-        // the original deterministic artifact identity.
-        Assert.Equal(ConversationDeterministicIds.MissionTurnAttempt(command), accepted.TurnAttemptId);
-        Assert.Equal(command, original.CommandId);
-        Assert.Equal(reference, JsonSerializer.Deserialize(await host.Bodies.ReadAsync(address, original.NamedInputs!, default),
-            Json.MissionNamedInputs)!.Artifacts["task"]);
-        Assert.Empty((await host.EventStore.ReadStateAsync(address, default)).State.OwedDispatches);
-    }
+    private static DurableMissionLaunch NamedInputsLaunch() => TestLaunches.LocalLaunch("""
+        ---
+        name: Researcher
+        kind: llm
+        input: task
+        inputs: [task, source_file, alternate]
+        output: answer
+        ---
+        {{task}}
+        """);
 
-    /// <summary>A no-hands test launch whose expert also declares the inputs source_file and alternate.</summary>
-    private static DurableMissionLaunch NamedInputsLaunch()
+    private static async Task<ConversationCommand> AcceptedCommandAsync(ConversationHostInstance host, Guid conversation, Guid commandId)
     {
-        var launch = TestLaunches.Launch(MissionHandsProfile.NoHands);
-        var expert = launch.Package!.ResolvedExperts.Single();
-        var markdown = expert.ExpertMarkdown.Replace("input: task", "input: task\ninputs: [task, source_file, alternate]");
-        var resolved = expert with { ExpertMarkdown = markdown, LockHash = TestLaunches.Hash(markdown) };
-        var package = launch.Package with { ResolvedExperts = [resolved] };
-        var core = new DurableMissionPackageInput(package.FormatVersion, "", package.MissionSource, package.RootMissionName,
-            package.RootInputName, [new(resolved.Name, resolved.LockSource, resolved.LockPath, resolved.LockHash, resolved.ExpertMarkdown)]);
-        return launch with { Package = package with { PackageHash = DurableMissionPackageValidator.ComputeHash(core) } };
+        var receipt = await host.EventStore.FindByEventIdAsync(TestMembers.Address(conversation), commandId, default);
+        return JsonSerializer.Deserialize(receipt!.AcceptedCommandJson!, Json.ConversationCommand)!;
     }
 
     private static SubmitMissionTurnRequest Turn(Guid conversation, Guid command, MissionNamedInputs inputs) =>
         new(conversation, command, null, inputs, null);
 
     private static Task<ConversationReply> SubmitAsync(ConversationHostInstance host, SubmitMissionTurnRequest request) =>
-        new InMemoryIngress(host).SendAsync(ConversationMessageNames.SubmitMissionTurn, request, Json.SubmitMissionTurnRequest);
+        new InMemoryIngress(host).SendAsync(ConversationMessageNames.StartLocalMissionTurn, request, Json.SubmitMissionTurnRequest);
 
-    private static SubmitMissionTurnResponse Accepted(ConversationReply reply)
+    private static StartLocalMissionTurnResponse Accepted(ConversationReply reply)
     {
         Assert.Equal(202, reply.Status);
-        return InMemoryIngress.Body(reply, Json.SubmitMissionTurnResponse);
+        return InMemoryIngress.Body(reply, Json.StartLocalMissionTurnResponse);
     }
 
     private static MissionContentReference Content(Guid owner, string name, byte[] bytes) =>

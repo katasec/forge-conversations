@@ -33,7 +33,7 @@ public sealed partial class ConversationGrain
         if (invalid is { } rejection)
             return rejection;
         if (launch!.Profile != MissionHandsProfile.NoHands ||
-            (package!.ProviderProfileNames.Count > 0 && !DurableMissionPackageAdmission.UsesClientInference(launch)))
+            (package!.ProviderProfileNames.Count > 0 && !DurableMissionPackageAdmission.HasSubscriptionSelection(launch)))
             return CommandOutcome(ConversationCommandOutcome.Invalid,
                 "Local execution requires NoHands and a pinned subscription CLI for reachable LLM steps.");
 
@@ -71,7 +71,7 @@ public sealed partial class ConversationGrain
             return CommandOutcome(ConversationCommandOutcome.Conflict, "This conversation already has a local run.");
 
         var receipt = await eventStore.FindByEventIdAsync(Address, commandId, CancellationToken.None);
-        var accepted = DeserializeMissionHands(receipt?.AcceptedCommandJson,
+        var accepted = Deserialize(receipt?.AcceptedCommandJson,
             ConversationContractsJsonContext.Default.ConversationCommand);
         if (receipt is not { Event.Kind: ConversationEventKind.UserMessage } ||
             accepted is not { Kind: ConversationCommandKind.StartMission, Workspace: null } ||

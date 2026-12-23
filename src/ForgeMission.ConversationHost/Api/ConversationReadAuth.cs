@@ -7,8 +7,6 @@ internal static class ConversationReadAuth
 {
     internal const string Viewer = "ConversationReadViewer";
     internal const string ViewerOrApi = "ConversationReadViewerOrApi";
-    internal const string Api = "ConversationReadApi";
-    internal const string Runner = "ConversationReadRunner";
 
     internal static void AddConversationReadAuth(this IServiceCollection services, IConfiguration configuration)
     {
@@ -17,8 +15,7 @@ internal static class ConversationReadAuth
         var audience = RequiredId(section, "Audience");
         var viewer = RequiredId(section, "ViewerPrincipalId");
         var api = RequiredId(section, "ApiPrincipalId");
-        var runner = RequiredId(section, "RunnerPrincipalId");
-        if (viewer == api || viewer == runner || api == runner)
+        if (viewer == api)
             throw new InvalidOperationException("ConversationReadAuth requires a distinct principal ID for each calling service.");
 
         var issuer = $"https://login.microsoftonline.com/{tenant:D}/v2.0";
@@ -37,8 +34,6 @@ internal static class ConversationReadAuth
         var authorization = services.AddAuthorizationBuilder();
         AddCallerPolicy(authorization, Viewer, viewer.ToString("D"));
         AddCallerPolicy(authorization, ViewerOrApi, viewer.ToString("D"), api.ToString("D"));
-        AddCallerPolicy(authorization, Api, api.ToString("D"));
-        AddCallerPolicy(authorization, Runner, runner.ToString("D"));
     }
 
     private static void AddCallerPolicy(AuthorizationBuilder authorization, string name, params string[] principals) =>

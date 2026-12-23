@@ -44,8 +44,6 @@ public sealed class ConversationReadAuthTests(AzuriteFixture fixture)
             $"/mission-conversations/{id}",
             $"/conversations/{id}",
             $"/conversations/{id}/events",
-            $"/conversations/{id}/contents/{id}",
-            ConversationBodies.Route(id, id),
         ];
 
         foreach (var read in reads)
@@ -55,8 +53,6 @@ public sealed class ConversationReadAuthTests(AzuriteFixture fixture)
             Assert.Equal("Bearer", Assert.Single(response.Headers.WwwAuthenticate).Scheme);
         }
 
-        await AssertStatusAsync(HttpStatusCode.Unauthorized, client.PostAsJsonAsync("/mission-hands/work",
-            new GetMissionHandsWorkRequest(id, id, id), Json.GetMissionHandsWorkRequest));
         await AssertStatusAsync(HttpStatusCode.OK, client.GetAsync("/health"));
     }
 
@@ -101,13 +97,30 @@ public sealed class ConversationReadAuthTests(AzuriteFixture fixture)
         await AssertStatusAsync(HttpStatusCode.Forbidden, runner.GetAsync($"/mission-conversations/{id}"));
         await AssertStatusAsync(HttpStatusCode.Forbidden, runner.GetAsync($"/conversations/{id}"));
         await AssertStatusAsync(HttpStatusCode.Forbidden, runner.GetAsync($"/conversations/{id}/events"));
-        await AssertStatusAsync(HttpStatusCode.Forbidden, viewer.PostAsJsonAsync("/mission-hands/work",
-            new GetMissionHandsWorkRequest(id, id, id), Json.GetMissionHandsWorkRequest));
-        await AssertStatusAsync(HttpStatusCode.Forbidden, api.GetAsync(ConversationBodies.Route(id, id)));
-        await AssertStatusAsync(HttpStatusCode.Forbidden, viewer.GetAsync($"/conversations/{id}/contents/{id}"));
 
         TestConversationReadAuth.Authorize(viewer, TestConversationReadAuth.Token(TestConversationReadAuth.Viewer, kind: "user"));
         await AssertStatusAsync(HttpStatusCode.Forbidden, viewer.GetAsync("/mission-projects"));
+    }
+
+    [Fact]
+    public async Task RetiredReads_HaveNoRouteForPreviousCallersOrAnonymousRequests()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var id = Guid.NewGuid();
+        using var runner = TestMembers.Client(host, caller: TestConversationReadAuth.Runner);
+        using var api = TestMembers.Client(host, caller: TestConversationReadAuth.Api);
+
+        await AssertStatusAsync(HttpStatusCode.NotFound, runner.GetAsync(ConversationBodies.Route(id, id)));
+        await AssertStatusAsync(HttpStatusCode.NotFound, runner.GetAsync($"/conversations/{id}/contents/{id}"));
+        await AssertStatusAsync(HttpStatusCode.NotFound, api.PostAsJsonAsync("/mission-hands/work",
+            new GetMissionHandsWorkRequest(id, id, id), Json.GetMissionHandsWorkRequest));
+
+        runner.DefaultRequestHeaders.Authorization = null;
+        api.DefaultRequestHeaders.Authorization = null;
+        await AssertStatusAsync(HttpStatusCode.NotFound, runner.GetAsync(ConversationBodies.Route(id, id)));
+        await AssertStatusAsync(HttpStatusCode.NotFound, runner.GetAsync($"/conversations/{id}/contents/{id}"));
+        await AssertStatusAsync(HttpStatusCode.NotFound, api.PostAsJsonAsync("/mission-hands/work",
+            new GetMissionHandsWorkRequest(id, id, id), Json.GetMissionHandsWorkRequest));
     }
 
     [Fact]

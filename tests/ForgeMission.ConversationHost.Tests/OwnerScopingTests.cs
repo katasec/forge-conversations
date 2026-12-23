@@ -38,37 +38,24 @@ public class OwnerScopingTests(AzuriteFixture fixture)
             Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync(query)).StatusCode);
         }
 
-        var work = new GetMissionHandsWorkRequest(owned.MissionConversation, owned.Attachment, owned.Session);
-        Assert.Equal(HttpStatusCode.OK, (await owner.PostAsJsonAsync("/mission-hands/work", work, Json.GetMissionHandsWorkRequest)).StatusCode);
-        Assert.Equal(HttpStatusCode.NotFound, (await other.PostAsJsonAsync("/mission-hands/work", work, Json.GetMissionHandsWorkRequest)).StatusCode);
-
         // The directory is per member: the second member's view of the owner's Project is empty.
         Assert.Single((await owner.GetFromJsonAsync($"/mission-conversations/{owned.ProjectId}", Json.ListMissionConversationsResponse))!.Conversations);
         Assert.Empty((await other.GetFromJsonAsync($"/mission-conversations/{owned.ProjectId}", Json.ListMissionConversationsResponse))!.Conversations);
 
         // Commands on an existing id, over the bus as the second member: every one is not found.
         var bus = new InMemoryIngress(host);
-        var tool = Guid.NewGuid();
-        await AssertNotFoundAsync(bus, ConversationMessageNames.SubmitMissionTurn,
+        await AssertNotFoundAsync(bus, ConversationMessageNames.StartLocalMissionTurn,
             new SubmitMissionTurnRequest(owned.MissionConversation, Guid.NewGuid(), "hi"), Json.SubmitMissionTurnRequest);
         await AssertNotFoundAsync(bus, ConversationMessageNames.CancelMissionTurn,
             new CancelMissionTurnRequest(owned.MissionConversation, owned.Turn, owned.TurnAttempt, Guid.NewGuid()), Json.CancelMissionTurnRequest);
-        await AssertNotFoundAsync(bus, ConversationMessageNames.AttachMissionHands,
-            new AttachMissionHandsRequest(owned.MissionConversation, Guid.NewGuid(), Guid.NewGuid(), owned.Launch), Json.AttachMissionHandsRequest);
-        await AssertNotFoundAsync(bus, ConversationMessageNames.DetachMissionHands,
-            new DetachMissionHandsRequest(owned.MissionConversation, owned.Attachment), Json.DetachMissionHandsRequest);
-        await AssertNotFoundAsync(bus, ConversationMessageNames.SubmitMissionHandsResult,
-            new SubmitMissionToolResultRequest(owned.MissionConversation, owned.Attachment, owned.TurnAttempt, Guid.NewGuid(), tool,
-                MissionToolOutcome.Succeeded, "x", null), Json.SubmitMissionToolResultRequest);
-        await AssertNotFoundAsync(bus, ConversationMessageNames.ClaimMissionHandsWork,
-            new ClaimMissionHandsWorkRequest(owned.MissionConversation, owned.Attachment, owned.Session), Json.ClaimMissionHandsWorkRequest);
-        await AssertNotFoundAsync(bus, ConversationMessageNames.CancelMissionHandsAttempt,
-            new CancelMissionHandsAttemptRequest(owned.MissionConversation, owned.Attachment, owned.TurnAttempt, tool, "stop"),
-            Json.CancelMissionHandsAttemptRequest);
-        await AssertNotFoundAsync(bus, ConversationMessageNames.RecoverMissionHandsInFlight,
-            new RecoverMissionHandsInFlightRequest(owned.MissionConversation, owned.Attachment, owned.Session), Json.RecoverMissionHandsInFlightRequest);
-
-        Assert.Equal(owned.DispatchedBefore, host.Dispatcher.Sent.Count); // Nothing the second member sent reached mission-command.
+        await AssertNotFoundAsync(bus, ConversationMessageNames.RenewLocalRun,
+            new RenewLocalRunRequest(owned.MissionConversation, owned.TurnAttempt, 1), Json.RenewLocalRunRequest);
+        await AssertNotFoundAsync(bus, ConversationMessageNames.AppendLocalRunFact,
+            new AppendLocalRunFactRequest(owned.MissionConversation, owned.TurnAttempt, 1, new LocalRunSucceeded("foreign")),
+            Json.AppendLocalRunFactRequest);
+        var snapshot = (await owner.GetFromJsonAsync($"/conversations/{owned.MissionConversation}", Json.GetConversationResponse))!.Snapshot;
+        Assert.Equal(2, snapshot.LastSequence);
+        Assert.Equal(ConversationRunStatus.Running, snapshot.Status);
     }
 
     [Fact]
@@ -77,7 +64,7 @@ public class OwnerScopingTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var bus = new InMemoryIngress(host);
         var projectId = Guid.NewGuid();
-        var create = new CreateMissionConversationRequest(projectId, Guid.NewGuid(), TestLaunches.Launch(MissionHandsProfile.NoHands));
+        var create = new CreateMissionConversationRequest(projectId, Guid.NewGuid(), TestLaunches.LocalLaunch());
         var ownerConversation = InMemoryIngress.Body(await bus.SendAsync(ConversationMessageNames.CreateMissionConversation, create,
             Json.CreateMissionConversationRequest), Json.CreateMissionConversationResponse).ConversationId;
         await host.SubmitTurnAsync(ownerConversation);
@@ -118,7 +105,6 @@ public class OwnerScopingTests(AzuriteFixture fixture)
             Assert.Equal("memberRequired", (await read.Content.ReadFromJsonAsync(Json.ConversationApiError))!.Code);
         }
 
-        Assert.Empty(host.Dispatcher.Sent);
         using var health = new HttpClient { BaseAddress = host.BaseAddress };
         Assert.Equal(HttpStatusCode.OK, (await health.GetAsync("/health")).StatusCode);
     }
@@ -130,24 +116,13 @@ public class OwnerScopingTests(AzuriteFixture fixture)
         Assert.Equal("notFound", reply.Error!.Code);
     }
 
-    private sealed record OwnedState(
-        Guid ProjectId, Guid MissionConversation, DurableMissionLaunch Launch, Guid Attachment, Guid Session, Guid Turn, Guid TurnAttempt,
-        int DispatchedBefore);
+    private sealed record OwnedState(Guid ProjectId, Guid MissionConversation, Guid Turn, Guid TurnAttempt);
 
-    /// <summary>A Mission Conversation with hands attached and a turn running, owned by <see cref="TestMembers.Owner"/>.</summary>
     private static async Task<OwnedState> OwnedStateAsync(ConversationHostInstance host)
     {
-        var bus = new InMemoryIngress(host);
         var projectId = Guid.NewGuid();
-        var launch = TestLaunches.Launch(MissionHandsProfile.ProjectWorkspace);
-        var missionConversation = await host.CreateMissionConversationAsync(launch: launch, projectId: projectId);
-        var attachment = Guid.NewGuid();
-        var session = Guid.NewGuid();
-        Assert.Equal(200, (await bus.SendAsync(ConversationMessageNames.AttachMissionHands,
-            new AttachMissionHandsRequest(missionConversation, attachment, session, launch), Json.AttachMissionHandsRequest)).Status);
-        var turn = await host.SubmitTurnAsync(missionConversation, "hello");
-
-        return new OwnedState(projectId, missionConversation, launch, attachment, session, turn.TurnId, turn.TurnAttemptId,
-            host.Dispatcher.Sent.Count);
+        var conversation = await host.CreateMissionConversationAsync(projectId: projectId);
+        var turn = await host.SubmitTurnAsync(conversation, "hello");
+        return new OwnedState(projectId, conversation, turn.TurnId, turn.TurnAttemptId);
     }
 }

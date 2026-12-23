@@ -6,8 +6,8 @@ namespace ForgeMission.ConversationHost.Persistence;
 
 /// <summary>
 /// The one place a stored body becomes client-facing text again (Phase 54 Task 8, B11). Every
-/// serving point — the events route, SSE replay and live, and the hands work query — passes its event, snapshot or work item through
-/// here, so the client-facing <see cref="ConversationEvent"/> JSON is unchanged. A missing or
+/// event read and SSE use it to preserve the client-facing <see cref="ConversationEvent"/> JSON.
+/// A missing or
 /// mismatched body throws <see cref="ConversationBodyUnavailableException"/>; nothing is served half-filled.
 /// </summary>
 public sealed class ConversationBodyHydrator(IConversationBodyStore bodies)
@@ -31,25 +31,13 @@ public sealed class ConversationBodyHydrator(IConversationBodyStore bodies)
         };
     }
 
-    /// <summary>The hands work item with its request's arguments read from <paramref name="arguments"/>.</summary>
-    public async Task<MissionHandsWorkItem> HydrateAsync(
-        ConversationAddress address, MissionHandsWorkItem item, ConversationBodyReference? arguments, CancellationToken ct) =>
-        item.Request is { } request && arguments is not null
-            ? item with { Request = request with { Arguments = await JsonAsync(address, arguments, ct) } }
-            : item;
-
-    /// <summary>The text of <paramref name="reference"/>, or null when there is none.</summary>
-    public async Task<string?> TextAsync(ConversationAddress address, ConversationBodyReference? reference, CancellationToken ct) =>
-        reference is null ? null : await bodies.ReadAsync(address, reference, ct);
-
     private async Task<string?> TextOrAsync(ConversationAddress address, ConversationBodyReference? reference, string? inline, CancellationToken ct) =>
         reference is null ? inline : await bodies.ReadAsync(address, reference, ct);
 
     private async Task<JsonElement> JsonAsync(ConversationAddress address, ConversationBodyReference reference, CancellationToken ct) =>
         ParseArguments(await bodies.ReadAsync(address, reference, ct), reference);
 
-    /// <summary>Arguments bodies are JSON by contract; intake verifies it before anything is stored.</summary>
-    public static JsonElement ParseArguments(string text, ConversationBodyReference reference)
+    private static JsonElement ParseArguments(string text, ConversationBodyReference reference)
     {
         try
         {

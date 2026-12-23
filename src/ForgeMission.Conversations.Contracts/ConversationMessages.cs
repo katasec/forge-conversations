@@ -1,10 +1,8 @@
 namespace ForgeMission.Conversations.Contracts;
 
 /// <summary>
-/// The command messages a trusted edge sends to the Conversation Host over the
-/// <c>conversation-ingress</c> queue (Phase 52.1). Each name is the edge's public message name
-/// (<c>POST /api/{MessageName}</c>) and selects the request DTO carried as the message body.
-/// Queries are not listed: they stay direct HTTP reads on the Host.
+/// Command message names for <c>conversation-ingress</c>. <see cref="All"/> lists the commands
+/// accepted by the Host. Older names remain for callers built against earlier releases.
 /// </summary>
 public static class ConversationMessageNames
 {
@@ -24,12 +22,10 @@ public static class ConversationMessageNames
     public const string RenewLocalRun = nameof(RenewLocalRun);
     public const string StageLocalRunFactChunk = nameof(StageLocalRunFactChunk);
 
-    /// <summary>Every command message name, in declaration order.</summary>
+    /// <summary>Command message names accepted by the Host.</summary>
     public static IReadOnlyList<string> All { get; } =
     [
-        CreateMissionConversation, SubmitMissionTurn, CancelMissionTurn, AttachMissionHands,
-        DetachMissionHands, SubmitMissionHandsResult, ClaimMissionHandsWork, CancelMissionHandsAttempt,
-        RecoverMissionHandsInFlight, StageMissionContentChunk, RenameMissionProject,
+        CreateMissionConversation, CancelMissionTurn, StageMissionContentChunk, RenameMissionProject,
         StartLocalMissionTurn, AppendLocalRunFact, RenewLocalRun, StageLocalRunFactChunk,
     ];
 }
@@ -48,11 +44,10 @@ public static class ConversationQueryNames
     public const string GetMissionContent = nameof(GetMissionContent);
     public const string StreamConversationEvents = nameof(StreamConversationEvents);
 
-    /// <summary>Every query message name, in declaration order.</summary>
+    /// <summary>Query message names served by the Host.</summary>
     public static IReadOnlyList<string> All { get; } =
     [
-        GetConversation, ListMissionConversations, GetMissionHandsWork, StreamConversationEvents,
-        GetMissionContent,
+        GetConversation, ListMissionConversations, StreamConversationEvents,
     ];
 }
 

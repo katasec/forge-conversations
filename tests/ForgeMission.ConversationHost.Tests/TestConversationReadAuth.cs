@@ -41,7 +41,6 @@ internal static class TestConversationReadAuth
         ["ConversationReadAuth:Audience"] = Audience.ToString("D"),
         ["ConversationReadAuth:ViewerPrincipalId"] = Viewer.ToString("D"),
         ["ConversationReadAuth:ApiPrincipalId"] = Api.ToString("D"),
-        ["ConversationReadAuth:RunnerPrincipalId"] = Runner.ToString("D"),
     };
 
     internal static void Authorize(HttpClient client, string token) =>

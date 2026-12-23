@@ -59,7 +59,6 @@ public sealed partial class ConversationLocalRunTests
         Assert.Equal(LocalRunFactWriteOutcome.Conflict, (await grain.StageLocalRunFactChunkAsync(Assert.Single(Chunks(changed)))).Outcome);
         Assert.Equal(LocalRunFactWriteOutcome.Conflict, (await grain.AppendLocalRunFactAsync(IngressJson(changed.Command))).Outcome);
         Assert.Equal(8, (await grain.ReadAfterAsync(0)).EventJson.Length);
-        Assert.Empty(host.Dispatcher.Sent);
     }
 
     [Fact]
@@ -153,7 +152,7 @@ public sealed partial class ConversationLocalRunTests
 
         var (pending, pendingRef) = Output(address, runId, 3, "pending.bin", new byte[ConversationBodyLimits.ChunkBytes + 1]);
         Assert.Equal(LocalRunFactWriteOutcome.Accepted, (await grain.StageLocalRunFactChunkAsync(pending)).Outcome);
-        Assert.Null(await grain.ReadContentReferenceAsync(pendingRef.ContentId));
+        Assert.DoesNotContain(await ReadEventsAsync(grain), e => e.Artifact?.Content?.ContentId == pendingRef.ContentId);
         var changed = ReadIngress(pending);
         Assert.Equal(LocalRunFactWriteOutcome.Conflict, (await grain.AppendLocalRunFactAsync(
             IngressJson(changed with { FactHeader = changed.FactHeader with { RelativePath = "different" } }))).Outcome);
@@ -189,7 +188,7 @@ public sealed partial class ConversationLocalRunTests
         Assert.Empty(local.OpenSteps);
         Assert.Null(await ReadReminderAsync(host, grain));
         Assert.Equal(adoptedBytes, await host.Bodies.ReadContentAsync(address, adoptedRef, default));
-        Assert.NotNull(await grain.ReadContentReferenceAsync(adoptedRef.ContentId));
+        Assert.Contains(await ReadEventsAsync(grain), e => e.Artifact?.Content?.ContentId == adoptedRef.ContentId);
         using var runner = TestMembers.Client(host, caller: TestConversationReadAuth.Runner);
         var raw = await runner.GetAsync($"/conversations/{address.ConversationId:D}/contents/{adoptedRef.ContentId:D}");
         Assert.Equal(System.Net.HttpStatusCode.NotFound, raw.StatusCode);

@@ -3,18 +3,14 @@
 `forge-conversations` holds the durable record of every `forge run`. It has two parts:
 
 - **[Conversation Host](src/ForgeMission.ConversationHost/README.md)**: the hosted service. Each run
-  is one Mission Conversation: the Host accepts its turns, orders every fact into one event log,
-  coordinates Hands (the client that runs tools in the project folder), dispatches mission
-  commands to [forge-runner](https://github.com/katasec/forge-runner) and records its progress. The
-  event log is what the run telemetry viewer reads.
+  is one Mission Conversation. The Host admits a local turn, tracks its lease, and commits the facts
+  reported by Forge Client to one ordered event log. ForgeUI uses that log for live viewing and replay.
 - **[Contracts](src/ForgeMission.Conversations.Contracts/README.md)** (`Katasec.Forge.Conversations.Contracts`):
-  the versioned messages shared by the Host, ForgeAPI (forge-platform), forge-client and
-  forge-runner.
+  the versioned messages shared by the Host, ForgeAPI (forge-platform), and forge-client.
 
 ForgeAPI authenticates CLI platform keys and forwards commands on the `conversation-ingress`
-queue. ForgeAPI and ForgeUI read the Host over its private HTTP endpoint. ForgeAPI, ForgeUI, and
-forge-runner authenticate their HTTP reads with managed identity. forge-runner consumes
-`private-mission-command` and publishes `private-conversation-progress`.
+queue. The Host replies on `conversation-reply`. ForgeAPI and ForgeUI authenticate their reads over
+the Host's private HTTP endpoint with managed identity. Previously recorded hosted runs remain readable.
 
 ## Build and test
 
@@ -34,6 +30,6 @@ Both checks use the `NUGET_AUTH_TOKEN` secret for metadata reads and require pri
 this repository's association, and exactly one matching version. Immutable-version checks and
 package pushes use `github.token`.
 
-The Host image is built from `Dockerfile.conversationhost` and deployed through forge-infra
-(`525-conversation-app`); see the
-[deploy runbook](https://github.com/katasec/mission-control-language/blob/main/docs/design/deploy.md).
+The Host image is built from `Dockerfile.conversationhost` and deployed through the
+`conversation_host` image tag in forge-infra `dev/terraform/images.tf`.
+[Deploy runbook](https://github.com/katasec/mission-control-language/blob/main/docs/design/deploy.md)

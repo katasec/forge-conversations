@@ -19,6 +19,10 @@ public static class ConversationMessageNames
     public const string CancelMissionHandsAttempt = nameof(CancelMissionHandsAttempt);
     public const string RecoverMissionHandsInFlight = nameof(RecoverMissionHandsInFlight);
     public const string RenameMissionProject = nameof(RenameMissionProject);
+    public const string StartLocalMissionTurn = nameof(StartLocalMissionTurn);
+    public const string AppendLocalRunFact = nameof(AppendLocalRunFact);
+    public const string RenewLocalRun = nameof(RenewLocalRun);
+    public const string StageLocalRunFactChunk = nameof(StageLocalRunFactChunk);
 
     /// <summary>Every command message name, in declaration order.</summary>
     public static IReadOnlyList<string> All { get; } =
@@ -26,6 +30,7 @@ public static class ConversationMessageNames
         CreateMissionConversation, SubmitMissionTurn, CancelMissionTurn, AttachMissionHands,
         DetachMissionHands, SubmitMissionHandsResult, ClaimMissionHandsWork, CancelMissionHandsAttempt,
         RecoverMissionHandsInFlight, StageMissionContentChunk, RenameMissionProject,
+        StartLocalMissionTurn, AppendLocalRunFact, RenewLocalRun, StageLocalRunFactChunk,
     ];
 }
 

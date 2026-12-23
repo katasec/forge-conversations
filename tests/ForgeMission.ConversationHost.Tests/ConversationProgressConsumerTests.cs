@@ -95,11 +95,13 @@ public class ConversationProgressConsumerTests
     {
         public ConversationProgressOutcome Outcome { get; set; }
 
-        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
-            targetMethod?.Name == nameof(IConversationGrain.RecordProgressAsync)
-                ? Task.FromResult(new ConversationProgressAcceptance(
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod?.Name switch
+        {
+            nameof(IConversationGrain.IsHostedRunEligibleAsync) => Task.FromResult(true),
+            nameof(IConversationGrain.RecordProgressAsync) => Task.FromResult(new ConversationProgressAcceptance(
                     Outcome, Outcome == ConversationProgressOutcome.Appended ? 1 : null,
-                    Outcome == ConversationProgressOutcome.Rejected ? "rejected" : null))
-                : throw new InvalidOperationException($"Unexpected grain call {targetMethod?.Name}.");
+                    Outcome == ConversationProgressOutcome.Rejected ? "rejected" : null)),
+            _ => throw new InvalidOperationException($"Unexpected grain call {targetMethod?.Name}."),
+        };
     }
 }

@@ -59,12 +59,12 @@ public static class ConversationIngressBodies
             return new(new(request.ConversationId, request.RunId, request.Ordinal, new(LocalRunFactKind.RunSucceeded)),
                 request.ConversationId, []);
 
-        var (kind, stepOrdinal, field, text) = DescribeLocalRunBody(request.Fact);
+        var (kind, stepOrdinal, text) = DescribeLocalRunBody(request.Fact);
         if (text is null)
             return null;
 
         var ownerId = ConversationDeterministicIds.LocalRunFact(request.RunId, request.Ordinal);
-        var body = ConversationBodies.Create(ownerId, field, text);
+        var body = ConversationBodies.Create(ownerId, ConversationBodyFields.LocalRunFact(kind), text);
         var bodyHeader = new LocalRunFactHeader(kind, stepOrdinal, BodyDescriptor: new(Text: body.Reference));
         return new(new(request.ConversationId, request.RunId, request.Ordinal, bodyHeader), request.ConversationId, [body]);
     }
@@ -92,18 +92,18 @@ public static class ConversationIngressBodies
     /// deterministic cancellation command.</summary>
     public static Guid CancelOwner(Guid toolRequestId) => ConversationDeterministicIds.MissionHandsCancellation(toolRequestId);
 
-    private static (LocalRunFactKind Kind, int? StepOrdinal, string Field, string? Text) DescribeLocalRunBody(LocalRunFact fact)
+    private static (LocalRunFactKind Kind, int? StepOrdinal, string? Text) DescribeLocalRunBody(LocalRunFact fact)
         => fact switch
         {
             LocalRunModelRequested model when model.Messages is not null && model.Messages.All(message => message?.Text is not null) =>
-                (LocalRunFactKind.ModelRequested, model.StepOrdinal, ConversationBodyFields.Text,
+                (LocalRunFactKind.ModelRequested, model.StepOrdinal,
                 JsonSerializer.Serialize(model.Messages, ConversationContractsJsonContext.StrictLocalRun.LocalRunModelMessageArray)),
-            LocalRunModelSucceeded result => (LocalRunFactKind.ModelSucceeded, result.StepOrdinal, ConversationBodyFields.Text, result.Text),
-            LocalRunModelFailed result => (LocalRunFactKind.ModelFailed, result.StepOrdinal, ConversationBodyFields.Reason, result.Text),
-            LocalRunStepSucceeded step => (LocalRunFactKind.StepSucceeded, step.StepOrdinal, ConversationBodyFields.Text, step.Text),
-            LocalRunStepFailed step => (LocalRunFactKind.StepFailed, step.StepOrdinal, ConversationBodyFields.Reason, step.Text),
-            LocalRunSucceeded run => (LocalRunFactKind.RunSucceeded, null, ConversationBodyFields.Text, run.Text),
-            LocalRunFailed run => (LocalRunFactKind.RunFailed, null, ConversationBodyFields.Reason, run.Text),
+            LocalRunModelSucceeded result => (LocalRunFactKind.ModelSucceeded, result.StepOrdinal, result.Text),
+            LocalRunModelFailed result => (LocalRunFactKind.ModelFailed, result.StepOrdinal, result.Text),
+            LocalRunStepSucceeded step => (LocalRunFactKind.StepSucceeded, step.StepOrdinal, step.Text),
+            LocalRunStepFailed step => (LocalRunFactKind.StepFailed, step.StepOrdinal, step.Text),
+            LocalRunSucceeded run => (LocalRunFactKind.RunSucceeded, null, run.Text),
+            LocalRunFailed run => (LocalRunFactKind.RunFailed, null, run.Text),
             _ => default,
         };
 }

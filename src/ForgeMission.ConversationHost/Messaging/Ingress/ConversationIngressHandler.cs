@@ -45,6 +45,9 @@ public sealed class ConversationIngressHandler(
         if (!TryReadMember(message, out var member))
             return await RejectAsync(message, "missingMember", "memberRequired", "The trusted edge must set member_id.", ct);
 
+        if (LocalRunFactChunkProperties.IsChunk(message.ApplicationProperties))
+            return await StageLocalChunkAsync(message, member, ct);
+
         if (ConversationBodyChunkMessage.IsChunk(message.ApplicationProperties))
             return await StageChunkAsync(message, member, ct);
 
@@ -53,6 +56,9 @@ public sealed class ConversationIngressHandler(
             return await StageContentChunkAsync(message, member, ct);
 
         var name = message.ApplicationProperties.TryGetValue(ConversationBusProperties.MessageName, out var raw) ? raw as string : null;
+        if (name is ConversationMessageNames.StartLocalMissionTurn or ConversationMessageNames.AppendLocalRunFact or ConversationMessageNames.RenewLocalRun &&
+            message.Body.ToMemory().Length > LocalRunFactChunkProperties.MaxIngressBytes)
+            return await ReplyAsync(message, LocalIngressTooLarge(), ct);
         Task<ConversationReply>? command;
         try
         {
@@ -66,9 +72,26 @@ public sealed class ConversationIngressHandler(
         if (command is null)
             return await RejectAsync(message, "unknownMessage", "unknownMessage", "The message name is not a Conversation command.", ct);
 
-        var reply = await command;
+        return await ReplyAsync(message, await command, ct);
+    }
+
+    private async Task<ConversationIngressResult> StageLocalChunkAsync(ServiceBusReceivedMessage message, Guid member, CancellationToken ct)
+    {
+        var bytes = message.Body.ToMemory();
+        if (LocalRunFactChunkProperties.ExceedsLimits(message.ApplicationProperties, bytes.Length))
+            return await ReplyAsync(message, LocalIngressTooLarge(), ct);
+        if (!LocalRunFactChunkProperties.TryRead(message.ApplicationProperties, bytes, out var chunk))
+            return await RejectAsync(message, "invalidLocalFactChunk", "invalidRequest", "The local fact chunk envelope is invalid.", ct);
+        return await ReplyAsync(message, await commands.StageLocalRunFactChunkAsync(member, chunk), ct);
+    }
+
+    private static ConversationReply LocalIngressTooLarge() =>
+        new(413, null, new ConversationApiError("contentTooLarge", "The local run ingress message exceeds its size limit."));
+
+    private async Task<ConversationIngressResult> ReplyAsync(ServiceBusReceivedMessage message, ConversationReply reply, CancellationToken ct)
+    {
         await replies.SendAsync(message.ReplyToSessionId, message.MessageId, reply, ct);
-        return new ConversationIngressResult(ConversationIngressOutcome.Replied, null);
+        return new(ConversationIngressOutcome.Replied, null);
     }
 
     private async Task<ConversationIngressResult> StageChunkAsync(ServiceBusReceivedMessage message, Guid member, CancellationToken ct)

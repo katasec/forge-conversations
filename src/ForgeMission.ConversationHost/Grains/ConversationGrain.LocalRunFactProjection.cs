@@ -69,7 +69,7 @@ public sealed partial class ConversationGrain
         if (text.Utf8Bytes > ConversationBodyLimits.MaxBodyBytes)
             return new(LocalRunFactWriteOutcome.TooLarge, Reason: "The local fact text exceeds 4 MiB.");
         if (!ConversationBodies.IsValid(text) ||
-            text.BodyId != ConversationDeterministicIds.Body(request.FactId, LocalTextField(header.Kind)))
+            text.BodyId != ConversationDeterministicIds.Body(request.FactId, ConversationBodyFields.LocalRunFact(header.Kind)))
             return InvalidFact("The text body descriptor does not belong to the local fact.");
         return null;
     }
@@ -194,12 +194,8 @@ public sealed partial class ConversationGrain
         };
 
     private static ConversationEventBodies? LocalFactBodies(LocalRunFactHeader header) =>
-        header.BodyDescriptor?.Text is not { } text ? null : LocalTextField(header.Kind) == ConversationBodyFields.Reason
+        header.BodyDescriptor?.Text is not { } text ? null : ConversationBodyFields.LocalRunFact(header.Kind) == ConversationBodyFields.LocalRunReason
             ? new(Reason: text) : new(Text: text);
-
-    private static string LocalTextField(LocalRunFactKind kind) =>
-        kind is LocalRunFactKind.ModelFailed or LocalRunFactKind.StepFailed or LocalRunFactKind.RunFailed
-            ? ConversationBodyFields.Reason : ConversationBodyFields.Text;
 
     private static bool IsTerminalFact(LocalRunFactKind kind) => kind is LocalRunFactKind.RunSucceeded or LocalRunFactKind.RunFailed;
 }

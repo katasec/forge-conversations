@@ -141,6 +141,9 @@ public enum ConversationCommandOutcome
     /// product state a surface should explain — "one run at a time" — rather than a malformed or
     /// contradictory request. It appends no event and creates no run.</summary>
     RunAlreadyActive,
+
+    /// <summary>The start input's staged chunks are missing or cannot be verified.</summary>
+    BodyIncomplete,
 }
 
 /// <summary>Result of the grain's Mission Conversation create, turn and cancel calls, and of the

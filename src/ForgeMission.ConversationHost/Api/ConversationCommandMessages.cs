@@ -15,8 +15,9 @@ namespace ForgeMission.ConversationHost.Api;
 /// Response bodies are the existing Contracts DTOs, and never carry a body (B13).
 ///
 /// Bodies (Phase 54 Task 8): the body-bearing commands arrive as <c>*Ingress</c> records whose
-/// body fields are references to chunks this Host already staged. Each body is committed and
-/// verified by <see cref="ConversationBodyIntake"/> before the grain call: invalid → 400
+/// body fields are references to chunks this Host already staged. The grain checks the run mode
+/// and start receipts before verifying inputs. Hands intake verifies
+/// before the grain call: invalid → 400
 /// <c>invalidRequest</c>, incomplete → 400 <c>bodyIncomplete</c>, a different body under a reused id →
 /// 409 <c>commandConflict</c>.
 /// </summary>
@@ -24,6 +25,7 @@ public sealed class ConversationCommandMessages(
     IGrainFactory grains, IProjectMissionConversationDirectoryStore directory, IConversationBodyStore bodies)
 {
     private static ConversationContractsJsonContext Json => ConversationContractsJsonContext.Default;
+    private static ConversationContractsJsonContext StrictLocal => ConversationContractsJsonContext.StrictLocalRun;
 
     /// <summary>Deserializes <paramref name="body"/> as the request <paramref name="messageName"/>
     /// names and applies it. Null when the name is not a command; throws <see cref="JsonException"/>
@@ -33,6 +35,9 @@ public sealed class ConversationCommandMessages(
         ConversationMessageNames.CreateMissionConversation => CreateMissionConversationAsync(memberId, Read(body, Json.CreateMissionConversationRequest)),
         ConversationMessageNames.RenameMissionProject => RenameMissionProjectAsync(memberId, Read(body, Json.RenameMissionProjectRequest)),
         ConversationMessageNames.SubmitMissionTurn => SubmitMissionTurnAsync(memberId, Read(body, Json.SubmitMissionTurnIngress)),
+        ConversationMessageNames.StartLocalMissionTurn => StartLocalMissionTurnAsync(memberId, Read(body, StrictLocal.SubmitMissionTurnIngress)),
+        ConversationMessageNames.AppendLocalRunFact => AppendLocalRunFactAsync(memberId, Read(body, StrictLocal.AppendLocalRunFactIngress)),
+        ConversationMessageNames.RenewLocalRun => RenewLocalRunAsync(memberId, Read(body, StrictLocal.RenewLocalRunRequest)),
         ConversationMessageNames.CancelMissionTurn => CancelMissionTurnAsync(memberId, Read(body, Json.CancelMissionTurnRequest)),
         ConversationMessageNames.AttachMissionHands => AttachMissionHandsAsync(memberId, Read(body, Json.AttachMissionHandsRequest)),
         ConversationMessageNames.DetachMissionHands => DetachMissionHandsAsync(memberId, Read(body, Json.DetachMissionHandsRequest)),
@@ -108,27 +113,69 @@ public sealed class ConversationCommandMessages(
 
     public async Task<ConversationReply> SubmitMissionTurnAsync(Guid memberId, SubmitMissionTurnIngress request)
     {
+        if (request.ConversationId == Guid.Empty)
+            return Error(400, "invalidRequest", "A conversation id is required.");
         if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
             return notFound;
-        if ((request.Text is null) == (request.Inputs is null) || request.Workspace is not null)
-            return Error(400, "invalidRequest", "A turn requires exactly one text or named-input body and no workspace.");
-        var expected = request.Text is not null
-            ? new ExpectedBody(request.Text, request.CommandId, ConversationBodyFields.Text)
-            : new ExpectedBody(request.Inputs, request.CommandId, ConversationBodyFields.MissionInputs);
-        if (await AdmitAsync(memberId, request.ConversationId, [expected], request.Text) is { } rejected)
-            return rejected;
 
-        var result = await Grain(memberId, request.ConversationId).AcceptMissionConversationTurnAsync(
-            new MissionConversationTurnInput(request.CommandId, ConversationBodyJson.Serialize(request.Text),
-                ConversationBodyJson.Serialize(request.Inputs), ConversationBodyJson.Serialize(request.Workspace)));
+        var result = await Grain(memberId, request.ConversationId).AcceptMissionConversationTurnAsync(TurnInput(request));
         return result.Outcome switch
         {
             ConversationCommandOutcome.Accepted => TurnAccepted(request.ConversationId, result.Acceptance!),
             ConversationCommandOutcome.RunAlreadyActive => Error(409, "runAlreadyActive", result.Reason ?? "A turn is active."),
             ConversationCommandOutcome.NotFound => Error(404, "notFound", result.Reason ?? "Conversation not found."),
             ConversationCommandOutcome.Invalid => Error(400, "invalidRequest", result.Reason ?? "Invalid named inputs."),
+            ConversationCommandOutcome.BodyIncomplete => Error(400, "bodyIncomplete", result.Reason ?? "A body is incomplete."),
             _ => Error(409, "commandConflict", result.Reason ?? "Turn conflicts."),
         };
+    }
+
+    public async Task<ConversationReply> StartLocalMissionTurnAsync(Guid memberId, SubmitMissionTurnIngress request)
+    {
+        if (request.ConversationId == Guid.Empty || request.CommandId == Guid.Empty)
+            return Error(400, "invalidRequest", "A conversation and command id are required.");
+        if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
+            return notFound;
+        var result = await Grain(memberId, request.ConversationId).StartLocalMissionTurnAsync(TurnInput(request));
+        if (result.Acceptance is not { } receipt)
+            return LocalCommandError(result.Outcome, result.Reason);
+        return Body(202, new StartLocalMissionTurnResponse(receipt.ConversationId, receipt.TurnId!.Value,
+            receipt.RunId!.Value, receipt.AcceptedSequence, receipt.Status, receipt.ExpiresAtUtc!.Value), Json.StartLocalMissionTurnResponse);
+    }
+
+    public async Task<ConversationReply> RenewLocalRunAsync(Guid memberId, RenewLocalRunRequest request)
+    {
+        if (request.ConversationId == Guid.Empty)
+            return Error(400, "invalidRequest", "A conversation id is required.");
+        if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
+            return notFound;
+        var result = await Grain(memberId, request.ConversationId).RenewLocalRunAsync(new(request.RunId, request.RenewalNumber));
+        return result.ExpiresAtUtc is { } expiry
+            ? Body(200, new LocalRunLease(request.RunId, request.RenewalNumber, expiry), Json.LocalRunLease)
+            : LocalCommandError(result.Outcome, result.Reason);
+    }
+
+    public async Task<ConversationReply> AppendLocalRunFactAsync(Guid memberId, AppendLocalRunFactIngress request)
+    {
+        if (request.ConversationId == Guid.Empty)
+            return Error(400, "invalidRequest", "A conversation id is required.");
+        if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
+            return notFound;
+        var result = await Grain(memberId, request.ConversationId).AppendLocalRunFactAsync(
+            JsonSerializer.Serialize(request, StrictLocal.AppendLocalRunFactIngress));
+        return LocalFactReply(result);
+    }
+
+    public async Task<ConversationReply> StageLocalRunFactChunkAsync(Guid memberId, StageLocalRunFactChunk chunk)
+    {
+        if (chunk.ConversationId == Guid.Empty)
+            return Error(400, "invalidRequest", "A conversation id is required.");
+        if (await NotOwnedAsync(memberId, chunk.ConversationId) is { } notFound)
+            return notFound;
+        var ingress = new AppendLocalRunFactIngress(chunk.ConversationId, chunk.RunId, chunk.Ordinal, chunk.FactHeader);
+        var result = await Grain(memberId, chunk.ConversationId).StageLocalRunFactChunkAsync(new(
+            JsonSerializer.Serialize(ingress, StrictLocal.AppendLocalRunFactIngress), chunk.Index, chunk.Count, chunk.Bytes.ToArray()));
+        return LocalFactReply(result);
     }
 
     public async Task<ConversationReply> CancelMissionTurnAsync(Guid memberId, CancelMissionTurnRequest request)
@@ -189,6 +236,28 @@ public sealed class ConversationCommandMessages(
     }
 
     // ═══════════════════════════════════════════ Helpers ═══════════════════════════════════════════
+
+    private static ConversationReply LocalCommandError(ConversationCommandOutcome outcome, string? reason) => outcome switch
+    {
+        ConversationCommandOutcome.NotFound => Error(404, "notFound", reason ?? "Conversation not found."),
+        ConversationCommandOutcome.Invalid => Error(400, "invalidRequest", reason ?? "The local run request is invalid."),
+        ConversationCommandOutcome.BodyIncomplete => Error(400, "bodyIncomplete", reason ?? "A body is incomplete."),
+        _ => Error(409, "commandConflict", reason ?? "The local run request conflicts."),
+    };
+
+    private static ConversationReply LocalFactReply(LocalRunFactWriteResult result) => result.Outcome switch
+    {
+        LocalRunFactWriteOutcome.Accepted => new(result.ReceiptJson is null ? 202 : 200, result.ReceiptJson, null),
+        LocalRunFactWriteOutcome.Invalid => Error(400, "invalidRequest", result.Reason!),
+        LocalRunFactWriteOutcome.Conflict => Error(409, "commandConflict", result.Reason!),
+        LocalRunFactWriteOutcome.NotFound => Error(404, "notFound", result.Reason!),
+        LocalRunFactWriteOutcome.TooLarge => Error(413, "contentTooLarge", result.Reason!),
+        _ => throw new InvalidOperationException($"Unexpected local run fact outcome: {result.Outcome}."),
+    };
+
+    private static MissionConversationTurnInput TurnInput(SubmitMissionTurnIngress request) =>
+        new(request.CommandId, ConversationBodyJson.Serialize(request.Text), ConversationBodyJson.Serialize(request.Inputs),
+            ConversationBodyJson.Serialize(request.Workspace));
 
     private static ConversationReply? RejectContentChunk(MissionContentChunkEnvelope chunk)
     {

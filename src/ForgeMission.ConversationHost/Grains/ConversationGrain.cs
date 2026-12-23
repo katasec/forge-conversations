@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Security.Cryptography;
+using ForgeMission.ConversationHost.Api;
 using ForgeMission.ConversationHost.Messaging;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
@@ -122,10 +123,13 @@ public sealed partial class ConversationGrain(
         var duplicate = await ResolveMissionTurnReceiptAsync(input, turnId, launch!, text, named, workspace, ct);
         if (duplicate is not null)
             return duplicate.Value;
+        var goal = text ?? named!;
+        var (verified, rejected) = await AdmitTurnInputsAsync(input.CommandId, goal, named, ct);
+        if (rejected is { } rejection)
+            return rejection;
         if (State.ActiveRunId is not null)
             return CommandOutcome(ConversationCommandOutcome.RunAlreadyActive, "This Mission Conversation already has an active turn.");
-        var goal = text ?? named!;
-        var admission = await AdmitNamedInputsAsync(input.CommandId, goal, named, package!, ct);
+        var admission = await AdmitNamedInputsAsync(input.CommandId, verified!, named, package!, ct);
         if (admission.Outcome != ConversationCommandOutcome.Accepted)
             return CommandOutcome(admission.Outcome, admission.Reason);
         var command = new ConversationCommand(input.CommandId, Address.ConversationId,
@@ -167,11 +171,26 @@ public sealed partial class ConversationGrain(
             : CommandOutcome(ConversationCommandOutcome.Conflict, "The command id was already used differently.");
     }
 
+    private async Task<(string? Content, Decision<ConversationCommandOutcomeResult>? Rejection)> AdmitTurnInputsAsync(
+        Guid commandId, ConversationBodyReference goal, ConversationBodyReference? submitted, CancellationToken ct)
+    {
+        var field = submitted is null ? ConversationBodyFields.Text : ConversationBodyFields.MissionInputs;
+        var intake = await new ConversationBodyIntake(bodies).CommitAsync(Address, [new(goal, commandId, field)], ct);
+        if (intake.Outcome != BodyIntakeOutcome.Accepted)
+            return (null, CommandOutcome(StartIntakeOutcome(intake.Outcome), intake.Reason));
+        var text = intake.Text(goal);
+        if (submitted is null && string.IsNullOrWhiteSpace(text))
+            return (null, CommandOutcome(ConversationCommandOutcome.Invalid, "A required text is blank."));
+        return (text, null);
+    }
+
     private async Task<(ConversationBodyReference? Reference, ConversationCommandOutcome Outcome, string? Reason)> AdmitNamedInputsAsync(
-        Guid commandId, ConversationBodyReference goal, ConversationBodyReference? submitted,
+        Guid commandId, string text, ConversationBodyReference? submitted,
         ValidatedDurableMissionPackage package, CancellationToken ct)
     {
-        var inputs = await ReadNamedInputsAsync(goal, submitted is null, package.Input.RootInputName, ct);
+        var inputs = submitted is null
+            ? new MissionNamedInputs(new(StringComparer.Ordinal) { [package.Input.RootInputName] = text }, new(StringComparer.Ordinal))
+            : ParseNamedInputs(text);
         var reason = ValidateNamedInputs(inputs, package);
         if (reason is not null)
             return (null, ConversationCommandOutcome.Invalid, reason);
@@ -183,6 +202,13 @@ public sealed partial class ConversationGrain(
             ? (null, ConversationCommandOutcome.Conflict, "Different named inputs are already recorded for this command.")
             : (committed.Reference, ConversationCommandOutcome.Accepted, null);
     }
+
+    private static ConversationCommandOutcome StartIntakeOutcome(BodyIntakeOutcome outcome) => outcome switch
+    {
+        BodyIntakeOutcome.Incomplete => ConversationCommandOutcome.BodyIncomplete,
+        BodyIntakeOutcome.Conflict => ConversationCommandOutcome.Conflict,
+        _ => ConversationCommandOutcome.Invalid,
+    };
 
     private bool SameMissionTurn(ConversationCommand accepted, MissionConversationTurnInput input, Guid turnId,
         DurableMissionLaunch launch, ConversationBodyReference? text,
@@ -199,14 +225,15 @@ public sealed partial class ConversationGrain(
         accepted.TurnId == turnId && accepted.RunId == ConversationDeterministicIds.MissionTurnAttempt(commandId) &&
         accepted.Launch is not null && DurableMissionLaunchComparison.SameLaunch(accepted.Launch, launch);
 
-    private async Task<MissionNamedInputs?> ReadNamedInputsAsync(ConversationBodyReference source, bool isText,
-        string rootInputName, CancellationToken ct)
+    private async Task<MissionNamedInputs?> ReadNamedInputsAsync(ConversationBodyReference source, CancellationToken ct)
     {
         if (!ConversationBodies.IsValid(source))
             return null;
-        var content = await bodies.ReadAsync(Address, source, ct);
-        if (isText)
-            return new(new(StringComparer.Ordinal) { [rootInputName] = content }, new(StringComparer.Ordinal));
+        return ParseNamedInputs(await bodies.ReadAsync(Address, source, ct));
+    }
+
+    private static MissionNamedInputs? ParseNamedInputs(string content)
+    {
         try
         {
             return JsonSerializer.Deserialize(content, ConversationContractsJsonContext.StrictMissionInputs.MissionNamedInputs);
@@ -841,7 +868,7 @@ public sealed partial class ConversationGrain(
             var command = stored?.AcceptedCommandJson is null ? null : JsonSerializer.Deserialize(
                 stored.AcceptedCommandJson, ConversationContractsJsonContext.Default.ConversationCommand);
             if (command?.NamedInputs is not { } named) continue;
-            var inputs = await ReadNamedInputsAsync(named, false, string.Empty, CancellationToken.None)
+            var inputs = await ReadNamedInputsAsync(named, CancellationToken.None)
                 ?? throw new ConversationBodyUnavailableException("Canonical named inputs could not be read.");
             var reference = inputs.Artifacts.Values.FirstOrDefault(item => item.ContentId == contentId);
             if (reference is not null)
@@ -1303,6 +1330,9 @@ public sealed partial class ConversationGrain(
     }
 
     private bool Exists => State.Purpose == ConversationPurpose.MissionConversation && State.ProjectId is not null;
+
+    public Task<bool> IsHostedRunEligibleAsync() =>
+        Task.FromResult(Exists && State.LastSequence > 0 && State.LocalRun is null);
 
     private static bool ValidMissionHandsLaunch(DurableMissionLaunch launch)
     {

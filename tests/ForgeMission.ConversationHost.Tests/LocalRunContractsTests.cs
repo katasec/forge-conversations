@@ -126,7 +126,7 @@ public class LocalRunContractsTests
         Assert.Equal("""[{"role":"system","text":"Guide"},{"role":"user","text":"Hello"}]""",
             Encoding.UTF8.GetString(body.Utf8.Span));
         var owner = ConversationDeterministicIds.LocalRunFact(RunId, 3);
-        Assert.Equal(ConversationDeterministicIds.Body(owner, ConversationBodyFields.Text), body.Reference.BodyId);
+        Assert.Equal(ConversationDeterministicIds.Body(owner, ConversationBodyFields.LocalRunText), body.Reference.BodyId);
         Assert.Equal(ConversationBodies.Reference(body.Reference.BodyId, body.Utf8.Span), body.Reference);
         Assert.Equal(new LocalRunFactHeader(LocalRunFactKind.ModelRequested, 2, BodyDescriptor: new(Text: body.Reference)),
             extraction.Command.FactHeader);
@@ -145,7 +145,7 @@ public class LocalRunContractsTests
         Assert.NotNull(extraction);
         var body = Assert.Single(extraction.Bodies);
         var owner = ConversationDeterministicIds.LocalRunFact(RunId, 4);
-        Assert.Equal(ConversationDeterministicIds.Body(owner, ConversationBodyFields.Reason), body.Reference.BodyId);
+        Assert.Equal(ConversationDeterministicIds.Body(owner, ConversationBodyFields.LocalRunReason), body.Reference.BodyId);
         Assert.Equal("Call failed", Encoding.UTF8.GetString(body.Utf8.Span));
         Assert.Equal(new LocalRunFactHeader(LocalRunFactKind.ModelFailed, 2, BodyDescriptor: new(Text: body.Reference)),
             extraction.Command.FactHeader);

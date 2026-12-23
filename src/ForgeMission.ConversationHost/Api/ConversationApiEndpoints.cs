@@ -87,8 +87,8 @@ public static class ConversationApiEndpoints
         runner.MapGet("/conversations/{conversationId}/contents/{contentId}", (string conversationId, string contentId, HttpContext http, IGrainFactory grains, IConversationBodyStore bodies, CancellationToken ct) =>
             ProjectRouteAsync(() => ReadContentAsync(MemberOf(http), conversationId, contentId, http.Response, grains, bodies, ct)));
         // Phase 54 B10: forge-runner reads command bodies as the conversation's member.
-        runner.MapGet(ConversationBodies.RouteTemplate, (string conversationId, string bodyId, HttpContext http, IConversationBodyStore bodies, CancellationToken ct) =>
-            ProjectRouteAsync(() => ReadBodyAsync(MemberOf(http), conversationId, bodyId, bodies, ct)));
+        runner.MapGet(ConversationBodies.RouteTemplate, (string conversationId, string bodyId, HttpContext http, IGrainFactory grains, IConversationBodyStore bodies, CancellationToken ct) =>
+            ProjectRouteAsync(() => ReadBodyAsync(MemberOf(http), conversationId, bodyId, grains, bodies, ct)));
     }
 
     // ═══════════════════════════ Transport-neutral message handlers ═══════════════════════════
@@ -256,7 +256,9 @@ public static class ConversationApiEndpoints
     {
         if (!TryParseRouteId(conversationId, out var conversation) || !TryParseRouteId(contentId, out var content))
             return BadRequest("Conversation and content ids are required.");
-        var json = await MemberGrain(memberId, conversation, grains).ReadContentReferenceAsync(content);
+        var grain = MemberGrain(memberId, conversation, grains);
+        if (!await grain.IsHostedRunEligibleAsync()) return Results.NotFound();
+        var json = await grain.ReadContentReferenceAsync(content);
         if (json is null) return Results.NotFound();
         var reference = JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.MissionContentReference)
             ?? throw new ConversationBodyUnavailableException("Canonical content reference could not be read.");
@@ -267,13 +269,14 @@ public static class ConversationApiEndpoints
         return Results.Bytes(bytes, reference.ContentType);
     }
 
-    /// <summary>The raw bytes of one committed body in the member's own conversation (B10). The
-    /// path is built from the calling member, so another member's body — like a staged-only or
-    /// unknown one — is not found. No grain call: the Host reads its own store.</summary>
-    private static async Task<IResult> ReadBodyAsync(Guid memberId, string conversationId, string bodyId, IConversationBodyStore bodies, CancellationToken ct)
+    /// <summary>The raw bytes of one committed body in the member's hosted conversation (B10).</summary>
+    private static async Task<IResult> ReadBodyAsync(Guid memberId, string conversationId, string bodyId,
+        IGrainFactory grains, IConversationBodyStore bodies, CancellationToken ct)
     {
         if (!TryParseRouteId(conversationId, out var conversation) || !TryParseRouteId(bodyId, out var body))
             return ProjectError("invalidRequest", "Conversation and body ids are required.", StatusCodes.Status400BadRequest);
+        if (!await MemberGrain(memberId, conversation, grains).IsHostedRunEligibleAsync())
+            return ProjectError("notFound", "The body was not found.", StatusCodes.Status404NotFound);
         var bytes = await bodies.ReadRawAsync(ConversationAddress.ForMember(memberId, conversation), body, ct);
         return bytes is null
             ? ProjectError("notFound", "The body was not found.", StatusCodes.Status404NotFound)

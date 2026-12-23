@@ -56,6 +56,22 @@ public static class TestBodies
                 [ConversationBodyChunkProperties.ConversationId] = conversationId.ToString("N"),
             })));
 
+    public static IEnumerable<ServiceBusReceivedMessage> LocalFactChunks(
+        ConversationBody body, AppendLocalRunFactIngress request, Guid member) =>
+        ConversationBodies.Chunks(body).Select(chunk => LocalFactChunkMessage(
+            new(request.ConversationId, request.RunId, request.Ordinal, request.FactHeader, chunk.Index, chunk.Count, chunk.Bytes), member));
+
+    public static ServiceBusReceivedMessage LocalFactChunkMessage(StageLocalRunFactChunk chunk, Guid? member,
+        Action<Dictionary<string, object>>? change = null)
+    {
+        var properties = LocalRunFactChunkProperties.Create(chunk);
+        if (member is { } id)
+            properties[ConversationBusProperties.MemberId] = id.ToString("D");
+        change?.Invoke(properties);
+        return ServiceBusModelFactory.ServiceBusReceivedMessage(body: BinaryData.FromBytes(chunk.Bytes),
+            messageId: Guid.NewGuid().ToString("N"), replyToSessionId: Guid.NewGuid().ToString("N"), properties: properties);
+    }
+
     public static Dictionary<string, object> ChunkProperties(ConversationBody body, ConversationBodyChunk chunk, Dictionary<string, object> envelope)
     {
         envelope[ConversationBodyChunkProperties.MessageKind] = ConversationBodyChunkProperties.BodyChunk;
@@ -178,7 +194,8 @@ public static class FixtureBodies
 /// </summary>
 public static class EdgeConversion
 {
-    public sealed record Converted(BinaryData Command, Guid ConversationId, ConversationBody[] Bodies);
+    public sealed record Converted(BinaryData Command, Guid ConversationId, ConversationBody[] Bodies,
+        AppendLocalRunFactIngress? LocalFact = null);
 
     private static ConversationContractsJsonContext Json => ConversationContractsJsonContext.Default;
 
@@ -187,9 +204,13 @@ public static class EdgeConversion
         SubmitMissionTurnRequest r => Of(ConversationIngressBodies.SubmitMissionTurn(r)!, Json.SubmitMissionTurnIngress),
         SubmitMissionToolResultRequest r => Of(ConversationIngressBodies.SubmitMissionHandsResult(r), Json.SubmitMissionToolResultIngress),
         CancelMissionHandsAttemptRequest r => Of(ConversationIngressBodies.CancelMissionHandsAttempt(r)!, Json.CancelMissionHandsAttemptIngress),
+        AppendLocalRunFactRequest r => LocalFact(ConversationIngressBodies.AppendLocalRunFact(r)!),
         _ => null,
     };
 
     private static Converted Of<T>(ConversationIngressExtraction<T> extraction, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> type) =>
         new(BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(extraction.Command, type)), extraction.ConversationId, extraction.Bodies);
+
+    private static Converted LocalFact(ConversationIngressExtraction<AppendLocalRunFactIngress> extraction) =>
+        Of(extraction, ConversationContractsJsonContext.StrictLocalRun.AppendLocalRunFactIngress) with { LocalFact = extraction.Command };
 }

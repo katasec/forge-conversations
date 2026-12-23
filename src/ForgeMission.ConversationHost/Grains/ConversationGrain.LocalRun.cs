@@ -23,6 +23,8 @@ public sealed partial class ConversationGrain
     {
         if (!Exists)
             return CommandOutcome(ConversationCommandOutcome.NotFound, "Conversation not found.");
+        if (State.LocalRun is null && State.LastSequence != 0)
+            return CommandOutcome(ConversationCommandOutcome.Conflict, "Local execution requires a new conversation.");
 
         var text = ConversationBodyJson.Reference(input.TextBodyJson);
         var named = ConversationBodyJson.Reference(input.InputsBodyJson);
@@ -40,12 +42,10 @@ public sealed partial class ConversationGrain
             text is null ? ConversationBodyFields.MissionInputs : ConversationBodyFields.Text);
         if (State.LocalRun is { } local)
             return await ResolveLocalMissionTurnReceiptAsync(local, input.CommandId, turnId, launch, goal, goalId);
-        if (State.LastSequence != 0)
-            return CommandOutcome(ConversationCommandOutcome.Conflict, "Local execution requires a new conversation.");
-        if (goal.BodyId != goalId)
-            return CommandOutcome(ConversationCommandOutcome.Invalid, "The submitted input body does not match the command.");
-
-        var admission = await AdmitNamedInputsAsync(input.CommandId, goal, named, package, CancellationToken.None);
+        var (verified, rejected) = await AdmitTurnInputsAsync(input.CommandId, goal, named, CancellationToken.None);
+        if (rejected is { } bodyRejection)
+            return bodyRejection;
+        var admission = await AdmitNamedInputsAsync(input.CommandId, verified!, named, package, CancellationToken.None);
         if (admission.Outcome != ConversationCommandOutcome.Accepted)
             return CommandOutcome(admission.Outcome, admission.Reason);
         var command = new ConversationCommand(input.CommandId, Address.ConversationId,

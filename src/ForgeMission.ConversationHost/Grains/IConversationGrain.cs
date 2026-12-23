@@ -17,6 +17,8 @@ public interface IConversationGrain : Orleans.IGrainWithStringKey
     Task<LocalRunLeaseResult> RenewLocalRunAsync(LocalRunRenewalInput input);
     Task<LocalRunFactWriteResult> StageLocalRunFactChunkAsync(LocalRunFactChunkInput input);
     Task<LocalRunFactWriteResult> AppendLocalRunFactAsync(string ingressJson);
+    [ReadOnly]
+    Task<bool> IsHostedRunEligibleAsync();
     Task<ConversationCommandOutcomeResult> CancelMissionConversationTurnAsync(MissionConversationCancelInput input);
 
     Task<MissionHandsGrainResult> AttachMissionHandsAsync(MissionHandsJsonInput input);

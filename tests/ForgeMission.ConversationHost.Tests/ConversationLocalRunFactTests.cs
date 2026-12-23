@@ -129,7 +129,7 @@ public sealed partial class ConversationLocalRunTests
         Assert.Equal(ConversationRunStatus.Completed, events[^1].RunStatus);
         var factId = ConversationDeterministicIds.LocalRunFact(runId, 1);
         Assert.Equal(factId, events[^1].EventId);
-        Assert.Null(await host.Bodies.ReadRawAsync(address, ConversationDeterministicIds.Body(factId, ConversationBodyFields.Text), default));
+        Assert.Null(await host.Bodies.ReadRawAsync(address, ConversationDeterministicIds.Body(factId, ConversationBodyFields.LocalRunText), default));
         Assert.Equal(receipt, AcceptedReceipt(await grain.AppendLocalRunFactAsync(ingress)));
     }
 
@@ -190,6 +190,9 @@ public sealed partial class ConversationLocalRunTests
         Assert.Null(await ReadReminderAsync(host, grain));
         Assert.Equal(adoptedBytes, await host.Bodies.ReadContentAsync(address, adoptedRef, default));
         Assert.NotNull(await grain.ReadContentReferenceAsync(adoptedRef.ContentId));
+        using var runner = TestMembers.Client(host, caller: TestConversationReadAuth.Runner);
+        var raw = await runner.GetAsync($"/conversations/{address.ConversationId:D}/contents/{adoptedRef.ContentId:D}");
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, raw.StatusCode);
         Assert.Equal(5, (await grain.ReadAfterAsync(0)).EventJson.Length);
     }
 

@@ -85,11 +85,124 @@ public class ConversationIngressTests(AzuriteFixture fixture)
         Assert.Equal(202, cancelled.Status);
         Assert.Equal(accepted.TurnId, InMemoryIngress.Body(cancelled, Json.CancelMissionTurnResponse).TurnId);
 
-        // Raw AMQP content staging is exercised by MissionInputAdmissionTests, not this JSON DTO path.
-        Assert.Equal(ConversationMessageNames.All.Where(name => name != ConversationMessageNames.StageMissionContentChunk)
+        var localConversation = await host.CreateMissionConversationAsync(launch:
+            TestLaunches.Launch(MissionHandsProfile.NoHands, new("claude-cli", "claude-opus-5-5")));
+        var start = new SubmitMissionTurnRequest(localConversation, Guid.NewGuid(), "local goal");
+        var localReply = await Send(ConversationMessageNames.StartLocalMissionTurn, start, Json.SubmitMissionTurnRequest);
+        Assert.Equal(202, localReply.Status);
+        var local = InMemoryIngress.Body(localReply, Json.StartLocalMissionTurnResponse);
+        Assert.Equal(ConversationRunStatus.Running, local.Status);
+        Assert.Equal(localReply, await bus.SendAsync(ConversationMessageNames.StartLocalMissionTurn, start, Json.SubmitMissionTurnRequest));
+        var renewal = new RenewLocalRunRequest(localConversation, local.TurnAttemptId, 1);
+        var renewed = await Send(ConversationMessageNames.RenewLocalRun, renewal, Json.RenewLocalRunRequest);
+        Assert.Equal(200, renewed.Status);
+        Assert.Equal(1, InMemoryIngress.Body(renewed, Json.LocalRunLease).RenewalNumber);
+        var localAnswer = new string('x', ConversationBodyLimits.ChunkBytes + 1);
+        var fact = new AppendLocalRunFactRequest(localConversation, local.TurnAttemptId, 1, new LocalRunSucceeded(localAnswer));
+        var completed = await Send(ConversationMessageNames.AppendLocalRunFact, fact, Json.AppendLocalRunFactRequest);
+        Assert.Equal(200, completed.Status);
+        Assert.Equal(ConversationRunStatus.Completed, InMemoryIngress.Body(completed, Json.LocalRunFactReceipt).Status);
+        var beforeReplay = bus.Replies.Sent.Count;
+        Assert.Equal(completed, await bus.SendAsync(ConversationMessageNames.AppendLocalRunFact, fact, Json.AppendLocalRunFactRequest));
+        Assert.Equal(beforeReplay + 1, bus.Replies.Sent.Count);
+        var address = TestMembers.Address(localConversation);
+        var events = await fixture.HydrateAsync(address, await host.GetConversationGrain(address).ReadAfterAsync(0));
+        Assert.Equal(localAnswer, events[^2].Text);
+        Assert.Single(host.Dispatcher.Sent);
+
+        Assert.Equal(ConversationMessageNames.All.Where(name => name is not
+                (ConversationMessageNames.StageMissionContentChunk or ConversationMessageNames.StageLocalRunFactChunk))
             .OrderBy(n => n), seen.Distinct().OrderBy(n => n));
         // Exactly one correlated reply per command; chunk acknowledgements (202, no body) are separate.
-        Assert.Equal(seen.Count, bus.Replies.Sent.Count(r => r.Reply.BodyJson is not null || r.Reply.Error is not null));
+        Assert.Equal(seen.Count + 2, bus.Replies.Sent.Count(r => r.Reply.BodyJson is not null || r.Reply.Error is not null));
+    }
+
+    [Fact]
+    public async Task LocalIngressRejectsMissingMemberInvalidHeaderAndOrdinalAndCrossMemberAccess()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var bus = new InMemoryIngress(host);
+        var conversation = await host.CreateMissionConversationAsync(launch:
+            TestLaunches.Launch(MissionHandsProfile.NoHands, new("codex-cli", "gpt-6.3-astra")));
+        var start = await bus.SendAsync(ConversationMessageNames.StartLocalMissionTurn,
+            new SubmitMissionTurnRequest(conversation, Guid.NewGuid(), "goal"), Json.SubmitMissionTurnRequest);
+        var accepted = InMemoryIngress.Body(start, Json.StartLocalMissionTurnResponse);
+        var request = new AppendLocalRunFactRequest(conversation, accepted.TurnAttemptId, 1, new LocalRunSucceeded("answer"));
+        var extracted = ConversationIngressBodies.AppendLocalRunFact(request)!;
+        var body = Assert.Single(extracted.Bodies);
+        var chunk = new StageLocalRunFactChunk(conversation, accepted.TurnAttemptId, 1, extracted.Command.FactHeader, 0, 1, body.Utf8);
+
+        var missing = await bus.SendRawAsync(TestBodies.LocalFactChunkMessage(chunk, null));
+        Assert.Equal("memberRequired", missing.Reply?.Error?.Code);
+        var invalid = await bus.SendRawAsync(TestBodies.LocalFactChunkMessage(chunk, TestMembers.Owner,
+            properties => properties[LocalRunFactChunkProperties.FactHeader] = """{"kind":"runSucceeded","unexpected":1}"""));
+        Assert.Equal(ConversationIngressOutcome.DeadLettered, invalid.Result.Outcome);
+        Assert.Equal(400, invalid.Reply?.Status);
+        var oversized = await bus.SendRawAsync(TestBodies.LocalFactChunkMessage(chunk, TestMembers.Owner,
+            properties => properties[LocalRunFactChunkProperties.FactHeader] = new string('x', LocalRunFactChunkProperties.MaxPropertyBytes + 1)));
+        Assert.Equal(413, oversized.Reply?.Status);
+        var empty = await bus.SendRawAsync(TestBodies.LocalFactChunkMessage(chunk with { ConversationId = Guid.Empty }, TestMembers.Owner));
+        Assert.Equal(400, empty.Reply?.Status);
+        var zero = await bus.SendRawAsync(TestBodies.LocalFactChunkMessage(chunk with { Ordinal = 0 }, TestMembers.Owner));
+        Assert.Equal(400, zero.Reply?.Status);
+        var gap = await bus.SendRawAsync(TestBodies.LocalFactChunkMessage(chunk with { Ordinal = 2 }, TestMembers.Owner));
+        Assert.Equal(409, gap.Reply?.Status);
+        var other = await bus.SendRawAsync(TestBodies.LocalFactChunkMessage(chunk, TestMembers.Other));
+        Assert.Equal(404, other.Reply?.Status);
+        var noConversation = await bus.SendAsync(ConversationMessageNames.RenewLocalRun,
+            new RenewLocalRunRequest(Guid.Empty, accepted.TurnAttemptId, 1), Json.RenewLocalRunRequest);
+        Assert.Equal(400, noConversation.Status);
+        Assert.Null(await host.Bodies.ReadRawAsync(TestMembers.Address(conversation), body.Reference.BodyId, default));
+    }
+
+    [Fact]
+    public async Task HostedStartAgainstLocalRunLeavesItsInputUncommittedAndPreservesThePendingFact()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var bus = new InMemoryIngress(host);
+        var conversation = await host.CreateMissionConversationAsync(launch:
+            TestLaunches.Launch(MissionHandsProfile.NoHands, new("claude-cli", "claude-opus-5-5")));
+        var start = await bus.SendAsync(ConversationMessageNames.StartLocalMissionTurn,
+            new SubmitMissionTurnRequest(conversation, Guid.NewGuid(), "goal"), Json.SubmitMissionTurnRequest);
+        var accepted = InMemoryIngress.Body(start, Json.StartLocalMissionTurnResponse);
+        var fact = new AppendLocalRunFactRequest(conversation, accepted.TurnAttemptId, 1, new LocalRunSucceeded("local text"));
+        var extraction = ConversationIngressBodies.AppendLocalRunFact(fact)!;
+        var local = Assert.Single(extraction.Bodies);
+        var chunk = Assert.Single(TestBodies.LocalFactChunks(local, extraction.Command, TestMembers.Owner));
+        Assert.Equal(202, (await bus.SendRawAsync(chunk)).Reply?.Status);
+
+        var factId = ConversationDeterministicIds.LocalRunFact(accepted.TurnAttemptId, 1);
+        var legacy = new SubmitMissionTurnRequest(conversation, factId, "legacy text");
+        var legacyBody = Assert.Single(ConversationIngressBodies.SubmitMissionTurn(legacy)!.Bodies);
+        Assert.NotEqual(local.Reference.BodyId, legacyBody.Reference.BodyId);
+        Assert.Equal(409, (await bus.SendAsync(ConversationMessageNames.SubmitMissionTurn, legacy, Json.SubmitMissionTurnRequest)).Status);
+        var address = TestMembers.Address(conversation);
+        Assert.Null(await host.Bodies.ReadRawAsync(address, legacyBody.Reference.BodyId, default));
+
+        var payload = BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(extraction.Command, Json.AppendLocalRunFactIngress));
+        var (_, completion) = await bus.SendRawAsync(InMemoryIngress.Message(payload, ConversationMessageNames.AppendLocalRunFact, TestMembers.Owner));
+        Assert.Equal(200, completion?.Status);
+        Assert.Equal("local text", await host.Bodies.ReadAsync(address, local.Reference, default));
+    }
+
+    [Theory]
+    [InlineData(ConversationMessageNames.SubmitMissionTurn)]
+    [InlineData(ConversationMessageNames.StartLocalMissionTurn)]
+    public async Task LocalStartAfterAnAcceptedTurnDoesNotCommitTheSecondInput(string firstCommand)
+    {
+        await using var host = await fixture.StartHostAsync();
+        var bus = new InMemoryIngress(host);
+        var conversation = await host.CreateMissionConversationAsync(launch:
+            TestLaunches.Launch(MissionHandsProfile.NoHands, new("claude-cli", "claude-opus-5-5")));
+        var first = new SubmitMissionTurnRequest(conversation, Guid.NewGuid(), "first");
+        Assert.Equal(202, (await bus.SendAsync(firstCommand, first, Json.SubmitMissionTurnRequest)).Status);
+
+        var second = new SubmitMissionTurnRequest(conversation, Guid.NewGuid(), "second");
+        var staged = Assert.Single(ConversationIngressBodies.SubmitMissionTurn(second)!.Bodies);
+        var rejected = await bus.SendAsync(ConversationMessageNames.StartLocalMissionTurn, second, Json.SubmitMissionTurnRequest);
+        Assert.Equal(409, rejected.Status);
+        Assert.Equal("commandConflict", rejected.Error?.Code);
+        Assert.Null(await host.Bodies.ReadRawAsync(TestMembers.Address(conversation), staged.Reference.BodyId, default));
     }
 
     [Fact]

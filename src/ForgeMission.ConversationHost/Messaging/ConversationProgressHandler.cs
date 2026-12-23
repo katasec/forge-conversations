@@ -49,9 +49,7 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory, ICon
             case UnaddressableProgress unaddressable:
                 return new ConversationProgressHandlingResult(ConversationProgressHandlingOutcome.Discarded, unaddressable.Category.ToString());
             case AddressableChunk chunk:
-                await bodies.StageAsync(new ConversationAddress(chunk.TenantId, chunk.ConversationId),
-                    chunk.Chunk.BodyId, chunk.Chunk.Index, chunk.Chunk.Bytes, ct);
-                return new ConversationProgressHandlingResult(ConversationProgressHandlingOutcome.Applied, null);
+                return await StageBodyAsync(chunk, ct);
             case AddressableContentChunk content:
                 return await StageOutputAsync(content, ct);
         }
@@ -62,6 +60,8 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory, ICon
         var progressJson = JsonSerializer.Serialize(addressable.Progress, ConversationContractsJsonContext.Default.ConversationProgress);
         if (addressable.Progress.Kind == ConversationEventKind.ParticipantDelta)
             return await PublishDeltaAsync(grain, progressJson, ct);
+        if (!await grain.IsHostedRunEligibleAsync())
+            return HostedRunRequired();
 
         var intake = await CommitBodiesAsync(address, addressable.Progress, ct);
         if (intake.Outcome == BodyIntakeOutcome.Conflict)
@@ -79,6 +79,19 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory, ICon
 
         return await RecordFactAsync(grain, addressable.Progress, progressJson, null);
     }
+
+    private async Task<ConversationProgressHandlingResult> StageBodyAsync(AddressableChunk message, CancellationToken ct)
+    {
+        var address = new ConversationAddress(message.TenantId, message.ConversationId);
+        var grain = grainFactory.GetGrain<IConversationGrain>(address.ToString());
+        if (!await grain.IsHostedRunEligibleAsync())
+            return HostedRunRequired();
+        await bodies.StageAsync(address, message.Chunk.BodyId, message.Chunk.Index, message.Chunk.Bytes, ct);
+        return new(ConversationProgressHandlingOutcome.Applied, null);
+    }
+
+    private static ConversationProgressHandlingResult HostedRunRequired() =>
+        new(ConversationProgressHandlingOutcome.Rejected, "Runner progress requires an admitted hosted run.");
 
     private static async Task<ConversationProgressHandlingResult> RecordFactAsync(IConversationGrain grain,
         ConversationProgress progress, string progressJson, string? intakeFailureReason)
@@ -106,6 +119,8 @@ public sealed class ConversationProgressHandler(IGrainFactory grainFactory, ICon
         var chunk = message.Chunk;
         var address = new ConversationAddress(message.TenantId, chunk.ConversationId);
         var grain = grainFactory.GetGrain<IConversationGrain>(address.ToString());
+        if (!await grain.IsHostedRunEligibleAsync())
+            return HostedRunRequired();
         if (!chunk.Slot.StartsWith("output/", StringComparison.Ordinal) || !await IsActiveRunAsync(grain, chunk.OwnerCommandId) || OutputSlot(chunk.OwnerCommandId,
                 new(chunk.Reference.ContentId.ToString("N"), chunk.Reference.ContentType, null, chunk.Reference,
                     "outputs/" + chunk.Slot["output/".Length..])) != chunk.Slot)

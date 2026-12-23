@@ -102,6 +102,8 @@ public class MissionProducedFilesProgressHandlerTests
         public List<ConversationProgressInput> Calls { get; } = [];
         protected override object Invoke(MethodInfo? method, object?[]? args)
         {
+            if (method?.Name == nameof(IConversationGrain.IsHostedRunEligibleAsync))
+                return Task.FromResult(true);
             if (Throw) throw new TimeoutException();
             var input = (ConversationProgressInput)args![0]!;
             Calls.Add(input);

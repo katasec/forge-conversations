@@ -15,8 +15,8 @@ public interface IConversationEventStore
 {
     /// <summary>Resolves one event by its stable ID together with whatever
     /// <see cref="ConversationCommand"/> JSON was recorded alongside it (non-null only for the
-    /// deterministic <c>UserMessage</c> a start/follow-up command produced) — so a caller can
-    /// compare full command content itself when classifying a duplicate command.</summary>
+    /// deterministic <c>UserMessage</c> a start/follow-up command produced) or local run fact
+    /// receipt JSON, so a caller can classify an idempotent retry.</summary>
     Task<StoredConversationEvent?> FindByEventIdAsync(ConversationAddress address, Guid eventId, CancellationToken ct);
 
     /// <summary>Point-reads the conversation's <c>s-state</c> row. A conversation that has never
@@ -64,10 +64,11 @@ public interface IConversationEventStore
     Task<ConversationEvent?> ReadLatestForRunAsync(ConversationAddress address, Guid runId, CancellationToken ct);
 }
 
-/// <summary>Host-local pairing of one durable event with its idempotency row's associated command
-/// JSON, when it has one. Never crosses an Orleans grain-interface boundary — this is a plain
+/// <summary>Host-local pairing of one durable event with its idempotency row's accepted command or
+/// local run fact receipt JSON. Never crosses an Orleans grain-interface boundary — this is a plain
 /// Host-internal service return type, not a wire contract.</summary>
-public sealed record StoredConversationEvent(ConversationEvent Event, string? AcceptedCommandJson, ConversationEventBodies? Bodies = null);
+public sealed record StoredConversationEvent(ConversationEvent Event, string? AcceptedCommandJson,
+    ConversationEventBodies? Bodies = null, string? LocalRunFactReceiptJson = null);
 
 /// <summary>The journal version the <c>s-state</c> row holds and the row ETag that proves it.</summary>
 public sealed record StoredStateToken(int Version, string ETag);

@@ -56,7 +56,8 @@ public static class MissionProducedFiles
             throw new ArgumentException("Produced files exceed 100 MiB.", nameof(files));
     }
 
-    private static bool ValidEntry(Guid runId, MissionProducedFile file)
+    /// <summary>Validates a file's descriptor and identity under its producing step and attempt.</summary>
+    public static bool ValidEntry(Guid runId, MissionProducedFile file)
     {
         var slot = OutputPathSlot(file.RelativePath);
         if (runId == Guid.Empty || slot is null || string.IsNullOrEmpty(file.ProducingStepKey) ||

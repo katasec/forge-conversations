@@ -13,6 +13,12 @@ public interface IConversationGrain : Orleans.IGrainWithStringKey
 {
     Task<ConversationCommandOutcomeResult> AcceptMissionConversationCreateAsync(MissionConversationCreateInput input);
     Task<ConversationCommandOutcomeResult> AcceptMissionConversationTurnAsync(MissionConversationTurnInput input);
+    Task<ConversationCommandOutcomeResult> StartLocalMissionTurnAsync(MissionConversationTurnInput input);
+    Task<LocalRunLeaseResult> RenewLocalRunAsync(LocalRunRenewalInput input);
+    Task<LocalRunFactWriteResult> StageLocalRunFactChunkAsync(LocalRunFactChunkInput input);
+    Task<LocalRunFactWriteResult> AppendLocalRunFactAsync(string ingressJson);
+    [ReadOnly]
+    Task<bool> IsHostedRunEligibleAsync();
     Task<ConversationCommandOutcomeResult> CancelMissionConversationTurnAsync(MissionConversationCancelInput input);
 
     Task<MissionHandsGrainResult> AttachMissionHandsAsync(MissionHandsJsonInput input);

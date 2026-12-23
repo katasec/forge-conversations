@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -43,6 +44,10 @@ public static class ConversationDeterministicIds
     /// <summary>The Nth progress fact the Worker sends while processing one command.</summary>
     public static Guid Progress(Guid commandId, int ordinal)
         => Generate($"progress:{commandId:N}:{ordinal}");
+
+    /// <summary>The fact at a local run's producer ordinal.</summary>
+    public static Guid LocalRunFact(Guid runId, int ordinal)
+        => Generate(string.Create(CultureInfo.InvariantCulture, $"local-run-fact:{runId:N}:{ordinal}"));
 
     /// <summary>Stable durable fact identity for a generic mission hands request.</summary>
     public static Guid MissionHandsRequest(Guid conversationId, Guid turnAttemptId, int ordinal)

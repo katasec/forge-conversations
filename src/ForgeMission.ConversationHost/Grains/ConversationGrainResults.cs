@@ -73,7 +73,7 @@ public sealed record ConversationEventBatch(
     [property: Id(1)] string?[] BodiesJson);
 
 /// <summary>An accepted Mission Conversation create or turn. For a turn it names the
-/// <c>RunStatus(Queued)</c> event's sequence. <see cref="RunId"/> is null for a
+/// run status event's sequence. <see cref="RunId"/> is null for a
 /// conversation create, which starts no run.</summary>
 [GenerateSerializer]
 public sealed record ConversationCommandAcceptance(
@@ -81,7 +81,26 @@ public sealed record ConversationCommandAcceptance(
     [property: Id(1)] Guid? RunId,
     [property: Id(2)] long AcceptedSequence,
     [property: Id(3)] ConversationRunStatus Status,
-    [property: Id(4)] Guid? TurnId = null);
+    [property: Id(4)] Guid? TurnId = null,
+    [property: Id(5)] DateTimeOffset? ExpiresAtUtc = null);
+
+[GenerateSerializer]
+public sealed record LocalRunRenewalInput([property: Id(0)] Guid RunId, [property: Id(1)] int RenewalNumber);
+
+[GenerateSerializer]
+public sealed record LocalRunLeaseResult([property: Id(0)] ConversationCommandOutcome Outcome,
+    [property: Id(1)] DateTimeOffset? ExpiresAtUtc, [property: Id(2)] string? Reason = null);
+
+[GenerateSerializer]
+public sealed record LocalRunFactChunkInput([property: Id(0)] string IngressJson, [property: Id(1)] int Index,
+    [property: Id(2)] int Count, [property: Id(3)] byte[] Bytes);
+
+public enum LocalRunFactWriteOutcome { Accepted, Invalid, Conflict, NotFound, TooLarge }
+
+/// <summary>An accepted chunk has no receipt until its fact has committed.</summary>
+[GenerateSerializer]
+public sealed record LocalRunFactWriteResult([property: Id(0)] LocalRunFactWriteOutcome Outcome,
+    [property: Id(1)] string? ReceiptJson = null, [property: Id(2)] string? Reason = null);
 
 /// <summary>Distinguishes a newly appended progress fact from an already-recorded equal one from a
 /// rejection (wrong run, reused event id with different content, invalid fact). <see cref="Published"/> is a live-only
@@ -122,6 +141,9 @@ public enum ConversationCommandOutcome
     /// product state a surface should explain — "one run at a time" — rather than a malformed or
     /// contradictory request. It appends no event and creates no run.</summary>
     RunAlreadyActive,
+
+    /// <summary>The start input's staged chunks are missing or cannot be verified.</summary>
+    BodyIncomplete,
 }
 
 /// <summary>Result of the grain's Mission Conversation create, turn and cancel calls, and of the

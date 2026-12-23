@@ -202,21 +202,29 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
         Assert.True(ConversationBodies.Same(extraction.Command.Text, sent.Goal));
     }
 
-    [Fact]
-    public async Task IngressCommand_WithAMissingChunk_Is400BodyIncomplete_AndReachesNoGrain()
+    [Theory]
+    [InlineData(ConversationMessageNames.SubmitMissionTurn, false)]
+    [InlineData(ConversationMessageNames.SubmitMissionTurn, true)]
+    [InlineData(ConversationMessageNames.StartLocalMissionTurn, false)]
+    public async Task IngressStartWithAMissingChunkIs400BodyIncompleteAndAddsNoRun(string name, bool hostedActive)
     {
         await using var host = await fixture.StartHostAsync();
-        var conversationId = await host.CreateMissionConversationAsync();
+        var conversationId = await host.CreateMissionConversationAsync(launch:
+            TestLaunches.Launch(MissionHandsProfile.NoHands, new("claude-cli", "claude-opus-5-5")));
+        if (hostedActive)
+            await host.SubmitTurnAsync(conversationId);
         var bus = new InMemoryIngress(host);
         var extraction = ConversationIngressBodies.SubmitMissionTurn(new SubmitMissionTurnRequest(conversationId, Guid.NewGuid(), new string('q', 250_000)))!;
         await bus.SendRawAsync(TestBodies.IngressChunks(extraction.Bodies.Single(), conversationId, TestMembers.Owner).First());
 
-        var (result, reply) = await bus.SendRawAsync(CommandMessage(extraction.Command, Json.SubmitMissionTurnIngress, ConversationMessageNames.SubmitMissionTurn));
+        var (result, reply) = await bus.SendRawAsync(CommandMessage(extraction.Command, Json.SubmitMissionTurnIngress, name));
 
         Assert.Equal(ConversationIngressOutcome.Replied, result.Outcome);
         Assert.Equal(400, reply!.Status);
         Assert.Equal("bodyIncomplete", reply.Error!.Code);
-        Assert.Empty(host.Dispatcher.Sent);
+        Assert.Equal(hostedActive ? 2 : 0,
+            (await host.GetConversationGrain(TestMembers.Address(conversationId)).ReadAfterAsync(0)).EventJson.Length);
+        Assert.Equal(hostedActive ? 1 : 0, host.Dispatcher.Sent.Count);
     }
 
     [Fact]
@@ -322,6 +330,10 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
         await using var host = await fixture.StartHostAsync();
         var conversationId = Guid.NewGuid();
         var address = TestMembers.Address(conversationId);
+        var grain = host.GetConversationGrain(address);
+        var accepted = await fixture.StartRunAsync(grain, address);
+        var cancel = new MissionConversationCancelInput(Guid.NewGuid(), accepted.TurnId!.Value, accepted.RunId!.Value);
+        Assert.Equal(ConversationRunStatus.Interrupted, (await grain.CancelMissionConversationTurnAsync(cancel)).Acceptance?.Status);
         var reference = await host.PutAsync(address, Guid.NewGuid(), ConversationBodyFields.Goal, "the goal ✓");
         var staged = ConversationBodies.Create(Guid.NewGuid(), ConversationBodyFields.Goal, "staged only");
         await TestBodies.StageAsync(host.Bodies, address, staged);
@@ -337,6 +349,28 @@ public class ConversationBodyIntakeTests(AzuriteFixture fixture)
         Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync(ConversationBodies.Route(conversationId, staged.Reference.BodyId))).StatusCode);
         using var anonymous = new HttpClient { BaseAddress = host.BaseAddress };
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync(ConversationBodies.Route(conversationId, reference.BodyId))).StatusCode);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunnerBodyRouteRequiresAnAdmittedHostedRun(bool local)
+    {
+        await using var host = await fixture.StartHostAsync();
+        var address = TestRuns.NewAddress();
+        var grain = host.GetConversationGrain(address);
+        await TestRuns.CreateAsync(grain, TestLaunches.Launch(MissionHandsProfile.NoHands, new("claude-cli", "claude-opus-5-5")));
+        var start = Guid.NewGuid();
+        var reference = await host.PutAsync(address, start, ConversationBodyFields.Text, "goal");
+        if (local)
+        {
+            var result = await grain.StartLocalMissionTurnAsync(new(start,
+                ForgeMission.ConversationHost.Persistence.ConversationBodyJson.Serialize(reference)));
+            Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);
+        }
+
+        using var runner = TestMembers.Client(host, caller: TestConversationReadAuth.Runner);
+        Assert.Equal(HttpStatusCode.NotFound, (await runner.GetAsync(ConversationBodies.Route(address.ConversationId, reference.BodyId))).StatusCode);
     }
 
     [Fact]

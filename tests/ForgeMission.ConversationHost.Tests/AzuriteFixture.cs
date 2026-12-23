@@ -71,7 +71,7 @@ public sealed class AzuriteFixture : IAsyncLifetime
     /// the conditional commit must survive. Null uses the default cluster.</param>
     public async Task<ConversationHostInstance> StartHostAsync(
         Func<IConversationEventStore, IConversationEventStore>? decorateEventStore = null,
-        string? clusterId = null)
+        string? clusterId = null, TimeProvider? timeProvider = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         // Loopback, OS-assigned port — mirrors the Silo/Gateway "reserve a real free port" approach
@@ -102,6 +102,7 @@ public sealed class AzuriteFixture : IAsyncLifetime
         builder.Services.AddSingleton<IProjectMissionConversationDirectoryStore, AzureTableProjectMissionConversationDirectoryStore>();
         builder.Services.AddSingleton<IConversationBodyStore, AzureBlobConversationBodyStore>();
         builder.Services.AddSingleton<ConversationBodyHydrator>();
+        builder.Services.AddSingleton(timeProvider ?? TimeProvider.System);
 
         // The small in-memory dispatcher seam the Task 5 spoke calls for in place of a real Azure
         // Service Bus emulator — exposed to tests via ConversationHostInstance.Dispatcher.

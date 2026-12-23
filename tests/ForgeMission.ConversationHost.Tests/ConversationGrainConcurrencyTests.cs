@@ -25,6 +25,7 @@ public class ConversationGrainConcurrencyTests(AzuriteFixture fixture)
         nameof(IConversationGrain.GetSnapshotAsync),
         nameof(IConversationGrain.ReadAfterAsync),
         nameof(IConversationGrain.ReadContentReferenceAsync),
+        nameof(IConversationGrain.IsHostedRunEligibleAsync),
     ];
 
     // Phase 54 F1/F3: synchronous, confirmed-state or in-memory only, so they may interleave a commit.

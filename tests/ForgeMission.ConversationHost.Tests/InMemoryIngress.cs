@@ -42,25 +42,29 @@ public sealed class InMemoryIngress(ConversationHostInstance host)
     {
         var sender = member ?? TestMembers.Owner;
         var converted = EdgeConversion.TryConvert(body!);
-        if (converted is not null)
-            await SendChunksAsync(converted, sender);
+        if (converted is not null && await SendChunksAsync(converted, sender) is { } early)
+            return early;
         var payload = converted?.Command ?? BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(body, type));
         var (result, reply) = await SendRawAsync(Message(payload, messageName, sender));
         Assert.Equal(ConversationIngressOutcome.Replied, result.Outcome);
         return reply!;
     }
 
-    private async Task SendChunksAsync(EdgeConversion.Converted converted, Guid member)
+    private async Task<ConversationReply?> SendChunksAsync(EdgeConversion.Converted converted, Guid member)
     {
         foreach (var body in converted.Bodies)
         {
-            foreach (var chunk in TestBodies.IngressChunks(body, converted.ConversationId, member))
+            var chunks = converted.LocalFact is { } local ? TestBodies.LocalFactChunks(body, local, member)
+                : TestBodies.IngressChunks(body, converted.ConversationId, member);
+            foreach (var chunk in chunks)
             {
                 var (result, reply) = await SendRawAsync(chunk);
                 Assert.Equal(ConversationIngressOutcome.Replied, result.Outcome);
-                Assert.Equal(202, reply!.Status);
+                if (reply!.Status != 202)
+                    return reply;
             }
         }
+        return null;
     }
 
     /// <summary>Handles <paramref name="message"/> and returns the reply correlated to it, if any.</summary>

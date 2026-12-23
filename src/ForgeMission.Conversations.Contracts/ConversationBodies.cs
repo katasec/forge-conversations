@@ -65,6 +65,13 @@ public static class ConversationBodyFields
     public const string MissionInputs = "mission-inputs";
     public const string MissionWorkspace = "mission-workspace";
     public const string MissionProducedFiles = "mission-produced-files";
+
+    public const string LocalRunText = "local-run-text";
+    public const string LocalRunReason = "local-run-reason";
+
+    public static string LocalRunFact(LocalRunFactKind kind) =>
+        kind is LocalRunFactKind.ModelFailed or LocalRunFactKind.StepFailed or LocalRunFactKind.RunFailed
+            ? LocalRunReason : LocalRunText;
 }
 
 /// <summary>A body with its bytes, as a producer holds it before sending. Never serialized.</summary>
@@ -124,7 +131,7 @@ public static class MissionContentChunkProperties
         return true;
     }
 
-    private static bool TryGuid(IReadOnlyDictionary<string, object> properties, string name, out Guid id)
+    internal static bool TryGuid(IReadOnlyDictionary<string, object> properties, string name, out Guid id)
     {
         id = Guid.Empty;
         return properties.TryGetValue(name, out var raw) && raw is string text &&

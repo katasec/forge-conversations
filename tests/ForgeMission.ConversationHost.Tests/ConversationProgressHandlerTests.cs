@@ -1,6 +1,7 @@
 using Azure.Messaging.ServiceBus;
 using ForgeMission.ConversationHost.Grains;
 using ForgeMission.ConversationHost.Messaging;
+using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
 
 namespace ForgeMission.ConversationHost.Tests;
@@ -10,6 +11,43 @@ namespace ForgeMission.ConversationHost.Tests;
 [Collection("Azurite")]
 public class ConversationProgressHandlerTests(AzuriteFixture fixture)
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunnerBlobOperationsRequireAnAdmittedHostedRun(bool local)
+    {
+        await using var host = await fixture.StartHostAsync();
+        var address = new ConversationAddress("dev", Guid.NewGuid());
+        var grain = host.GetConversationGrain(address);
+        var launch = TestLaunches.Launch(MissionHandsProfile.NoHands, new("claude-cli", "claude-opus-5-5"));
+        await TestRuns.CreateAsync(grain, launch);
+        var start = Guid.NewGuid();
+        var runId = ConversationDeterministicIds.MissionTurnAttempt(start);
+        if (local)
+        {
+            var input = await fixture.BodyAsync(address, "goal", start);
+            var result = await grain.StartLocalMissionTurnAsync(new(start, ConversationBodyJson.Serialize(input)));
+            Assert.Equal(ConversationCommandOutcome.Accepted, result.Outcome);
+        }
+
+        var eventId = Guid.NewGuid();
+        var text = ConversationBodies.Create(eventId, ConversationBodyFields.Text, "runner text");
+        var chunk = Assert.Single(TestBodies.ProgressChunks(text, address.ConversationId, address.TenantId));
+        var content = ConversationProgressMessageClassifierTests.OutputChunk(address.ConversationId, runId, [1]);
+        var progress = ValidProgress(address.ConversationId, eventId) with
+        {
+            Kind = ConversationEventKind.ParticipantMessage, RunId = runId, Text = text.Reference, RunStatus = null,
+        };
+        var handler = new ConversationProgressHandler(host.GrainFactory,
+            System.Reflection.DispatchProxy.Create<IConversationBodyStore, RejectingBlobStoreProxy>());
+        foreach (var message in new[] { chunk, ConversationProgressMessageClassifierTests.ContentMessage(content), Message(progress) })
+        {
+            var result = await handler.HandleAsync(message, default);
+            Assert.Equal(ConversationProgressHandlingOutcome.Rejected, result.Outcome);
+            Assert.Equal("Runner progress requires an admitted hosted run.", result.Reason);
+        }
+    }
+
     [Fact]
     public async Task Output_chunks_reject_filenames_over_the_shared_utf8_bound()
     {
@@ -284,6 +322,12 @@ public class ConversationProgressHandlerTests(AzuriteFixture fixture)
     {
         protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args) =>
             throw new TimeoutException("Orleans call timed out.");
+    }
+
+    public class RejectingBlobStoreProxy : System.Reflection.DispatchProxy
+    {
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args) =>
+            throw new InvalidOperationException($"Unexpected Blob call {targetMethod?.Name}.");
     }
 
     private static ConversationProgress ValidProgress(Guid conversationId, Guid eventId) => new(

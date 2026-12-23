@@ -13,6 +13,8 @@ namespace ForgeMission.ConversationHost.Tests;
 [Collection("Azurite")]
 public class ConversationPersistenceTests(AzuriteFixture fixture)
 {
+    private static readonly ConversationContractsJsonContext Json = ConversationContractsJsonContext.Default;
+
     private IConversationEventStore CreateEventStore()
         => new AzureTableConversationEventStore(
             new TableServiceClient(fixture.ConnectionString),
@@ -30,8 +32,19 @@ public class ConversationPersistenceTests(AzuriteFixture fixture)
 
     private static ConversationTransition Transition(params ConversationEvent[] events) => new(
         [.. events.Select(e => new ConversationTransitionEvent(
-            JsonSerializer.Serialize(e, ConversationContractsJsonContext.Default.ConversationEvent), null))],
+            JsonSerializer.Serialize(e, Json.ConversationEvent), null))],
         [], DateTimeOffset.UtcNow);
+
+    private static ConversationTransition TransitionWithLocalRunFactReceipt(
+        string receiptJson, ConversationEvent receiptEvent, params ConversationEvent[] subsequentEvents)
+    {
+        var transition = Transition([receiptEvent, .. subsequentEvents]);
+        transition.Events[0] = transition.Events[0] with { LocalRunFactReceiptJson = receiptJson };
+        return transition;
+    }
+
+    private TableClient EventTable() => new TableServiceClient(fixture.ConnectionString)
+        .GetTableClient(new ConversationStorageOptions().EventTableName);
 
     /// <summary>Commits one transition on top of whatever the partition holds and returns the token.</summary>
     private static async Task<StoredStateToken> CommitAsync(
@@ -84,13 +97,89 @@ public class ConversationPersistenceTests(AzuriteFixture fixture)
         var stale = await store.ReadStateAsync(address, default);
         await CommitAsync(store, address, Transition(UserMessage(address, runId, 2)));
 
-        var loser = UserMessage(address, runId, 3);
-        var result = await store.CommitAsync(address, stale.Token, stale.State, [Transition(loser)], default);
+        var loser = UserMessage(address, runId, 3) with { EventId = ConversationDeterministicIds.LocalRunFact(runId, 1) };
+        var receiptJson = JsonSerializer.Serialize(new LocalRunFactReceipt(runId, 1, 3, ConversationRunStatus.Running),
+            Json.LocalRunFactReceipt);
+        var transition = TransitionWithLocalRunFactReceipt(receiptJson, loser);
+        var result = await store.CommitAsync(address, stale.Token, stale.State, [transition], default);
 
         Assert.Null(result);
         Assert.Equal(2, (await ReadAllAsync(store, address)).Count);
         Assert.Null(await store.FindByEventIdAsync(address, loser.EventId, default));
         Assert.Equal(2, (await store.ReadStateAsync(address, default)).Version);
+    }
+
+    [Fact]
+    public async Task CommitAsync_LocalTerminalReceiptByFactIdPointsToLastEvent()
+    {
+        var store = CreateEventStore();
+        var address = NewAddress();
+        var runId = Guid.NewGuid();
+        const int ordinal = 1;
+        var factId = ConversationDeterministicIds.LocalRunFact(runId, ordinal);
+        await CommitAsync(store, address, Transition(RunStatusEvent(address, runId, 1, ConversationRunStatus.Running)));
+
+        var answer = UserMessage(address, runId, 2, "answer") with
+        {
+            EventId = factId, Kind = ConversationEventKind.ParticipantMessage, Participant = ConversationParticipant.Forge,
+        };
+        var terminal = RunStatusEvent(address, runId, 3, ConversationRunStatus.Completed);
+        var receipt = new LocalRunFactReceipt(runId, ordinal, terminal.Sequence, ConversationRunStatus.Completed);
+        var receiptJson = JsonSerializer.Serialize(receipt, Json.LocalRunFactReceipt);
+        await CommitAsync(store, address, TransitionWithLocalRunFactReceipt(receiptJson, answer, terminal));
+
+        var stored = await store.FindByEventIdAsync(address, factId, default);
+        Assert.NotNull(stored);
+        Assert.Equal(answer.Sequence, stored.Event.Sequence);
+        Assert.Null(stored.AcceptedCommandJson);
+        Assert.NotNull(stored.LocalRunFactReceiptJson);
+        Assert.Equal(receipt, JsonSerializer.Deserialize(stored.LocalRunFactReceiptJson, Json.LocalRunFactReceipt));
+        Assert.Equal(receipt.AcceptedSequence, (await store.ReadStateAsync(address, default)).State.LastSequence);
+        Assert.Equal(terminal, (await ReadAllAsync(store, address))[^1]);
+        var eventRow = await EventTable().GetEntityAsync<TableEntity>(address.PartitionKey, $"0-{answer.Sequence:D19}");
+        Assert.DoesNotContain("LocalRunFactReceiptJson", eventRow.Value.Keys);
+    }
+
+    [Fact]
+    public async Task FindByEventIdAsync_LegacyReceiptWithoutLocalFactColumnReadsNull()
+    {
+        var address = NewAddress();
+        var evt = UserMessage(address, Guid.NewGuid(), 1);
+        const string acceptedCommandJson = """{"missionRef":"Durable"}""";
+        var legacyReceipt = new TableEntity(address.PartitionKey, $"1-{evt.EventId:N}")
+        {
+            ["Sequence"] = evt.Sequence,
+            ["EventJson"] = JsonSerializer.Serialize(evt, Json.ConversationEvent),
+            ["AcceptedCommandJson"] = acceptedCommandJson,
+        };
+        await EventTable().AddEntityAsync(legacyReceipt);
+
+        var stored = await CreateEventStore().FindByEventIdAsync(address, evt.EventId, default);
+        Assert.NotNull(stored);
+        Assert.Equal(evt, stored.Event);
+        Assert.Equal(acceptedCommandJson, stored.AcceptedCommandJson);
+        Assert.Null(stored.LocalRunFactReceiptJson);
+    }
+
+    [Fact]
+    public async Task CommitAsync_ReceiptOverUtf8LimitThrowsBeforeWritingStateOrHistory()
+    {
+        var store = CreateEventStore();
+        var address = NewAddress();
+        var runId = Guid.NewGuid();
+        var evt = RunStatusEvent(address, runId, 1, ConversationRunStatus.Completed)
+            with { EventId = ConversationDeterministicIds.LocalRunFact(runId, 1) };
+        var limit = ConversationJsonLimits.MaxStartCommandJsonBytes;
+        var oversized = "\"" + new string('é', limit / 2) + "\"";
+        var transition = TransitionWithLocalRunFactReceipt(oversized, evt);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => CommitAsync(store, address, transition));
+
+        Assert.Contains("local run fact receipt", error.Message);
+        Assert.Contains(evt.EventId.ToString(), error.Message);
+        Assert.Null((await store.ReadStateAsync(address, default)).Token);
+        Assert.Empty(await ReadAllAsync(store, address));
+        Assert.Null(await store.FindByEventIdAsync(address, evt.EventId, default));
     }
 
     [Fact]

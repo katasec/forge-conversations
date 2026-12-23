@@ -18,13 +18,15 @@ public sealed record ConversationTransition(
 
 /// <summary>One public event of a transition. <see cref="AcceptedCommandJson"/> is the full accepted
 /// command, recorded on this event's receipt row only for the <c>UserMessage</c> a command produced.
+/// <see cref="LocalRunFactReceiptJson"/> stays on the local fact's receipt row.
 /// <see cref="BodiesJson"/> is the event's body slots (Phase 54 Task 8), written to both rows'
 /// <c>Bodies</c> column; null when the event has no body.</summary>
 [GenerateSerializer]
 public sealed record ConversationTransitionEvent(
     [property: Id(0)] string EventJson,
     [property: Id(1)] string? AcceptedCommandJson,
-    [property: Id(2)] string? BodiesJson = null);
+    [property: Id(2)] string? BodiesJson = null,
+    [property: Id(3)] string? LocalRunFactReceiptJson = null);
 
 /// <summary>The closed set of internal facts a transition may carry.</summary>
 [GenerateSerializer]
@@ -42,6 +44,25 @@ public sealed record MissionConversationCreated(
 public sealed record RunStarted(
     [property: Id(0)] string StartCommandJson,
     [property: Id(1)] Guid? HandsExpectedCommandId) : ConversationFact;
+
+[GenerateSerializer]
+public sealed record LocalRunStarted(
+    [property: Id(0)] Guid StartCommandId, [property: Id(1)] DateTimeOffset ExpiresAtUtc) : ConversationFact;
+
+[GenerateSerializer]
+public sealed record LocalRunRenewed(
+    [property: Id(0)] int RenewalNumber, [property: Id(1)] DateTimeOffset ExpiresAtUtc) : ConversationFact;
+
+[GenerateSerializer]
+public sealed record LocalRunFactStaged([property: Id(0)] PendingLocalRunFact Pending) : ConversationFact;
+
+/// <summary>The change to the open step set made by an accepted fact. A null step removes its ordinal.</summary>
+[GenerateSerializer]
+public sealed record LocalRunFactAppended([property: Id(0)] int Ordinal,
+    [property: Id(1)] int? StepOrdinal, [property: Id(2)] LocalRunStep? Step) : ConversationFact;
+
+[GenerateSerializer]
+public sealed record LocalRunPendingCleared : ConversationFact;
 
 /// <summary>The transition owes this mission command to the runner (the outbox, D10).
 /// <see cref="MissionInputText"/> is the Host-composed memory the command references; it is written

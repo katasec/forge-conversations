@@ -59,6 +59,9 @@ public sealed class ConversationState
     /// <summary>Server-only produced-file manifest, retained with the outstanding continuation.</summary>
     [Id(38)] public string? MissionHandsProducedFilesBodyJson { get; set; }
 
+    /// <summary>The accepted local run and its latest lease, retained for start receipt replay after termination.</summary>
+    [Id(39)] public LocalRunCheckpoint? LocalRun { get; set; }
+
     /// <summary>Folds one transition: its events in order, then its facts.</summary>
     public void Apply(ConversationTransition transition)
     {
@@ -84,7 +87,11 @@ public sealed class ConversationState
                 var terminal = IsTerminal(stored.RunStatus.Value);
                 ActiveRunId = terminal ? null : stored.RunId;
                 if (terminal)
+                {
                     ActiveStartCommandJson = null;
+                    if (LocalRun is { } local)
+                        LocalRun = local with { OpenSteps = [] };
+                }
                 break;
         }
     }
@@ -103,6 +110,21 @@ public sealed class ConversationState
                 ActiveStartCommandJson = started.StartCommandJson;
                 MissionHandsExpectedCommandId = started.HandsExpectedCommandId;
                 break;
+            case LocalRunStarted local:
+                LocalRun = new(local.StartCommandId, local.ExpiresAtUtc, local.ExpiresAtUtc, 0);
+                break;
+            case LocalRunRenewed renewal when LocalRun is { } local:
+                LocalRun = local with { RenewalNumber = renewal.RenewalNumber, ExpiresAtUtc = renewal.ExpiresAtUtc };
+                break;
+            case LocalRunFactStaged staged when LocalRun is { } local:
+                LocalRun = local with { Pending = staged.Pending };
+                break;
+            case LocalRunFactAppended appended when LocalRun is { } local:
+                ApplyLocalRunFact(local, appended);
+                break;
+            case LocalRunPendingCleared when LocalRun is { } local:
+                LocalRun = local with { Pending = null };
+                break;
             case DispatchOwed owed:
                 if (!OwedDispatches.Exists(x => x.CommandId == owed.CommandId))
                     OwedDispatches.Add(new OwedDispatch(owed.CommandId, owed.CommandJson, owed.MissionInputText));
@@ -114,6 +136,18 @@ public sealed class ConversationState
                 ApplyHandsFact(fact);
                 break;
         }
+    }
+
+    private void ApplyLocalRunFact(LocalRunCheckpoint local, LocalRunFactAppended appended)
+    {
+        if (appended.StepOrdinal is { } stepOrdinal)
+        {
+            if (appended.Step is { } step)
+                local.OpenSteps[stepOrdinal] = step;
+            else
+                local.OpenSteps.Remove(stepOrdinal);
+        }
+        LocalRun = local with { LastOrdinal = appended.Ordinal, Pending = null };
     }
 
     private void ApplyHandsFact(ConversationFact fact)
@@ -201,3 +235,23 @@ public sealed record OwedDispatch(
     [property: Id(0)] Guid CommandId,
     [property: Id(1)] string CommandJson,
     [property: Id(2)] string? MissionInputText = null);
+
+[GenerateSerializer]
+public sealed record LocalRunCheckpoint([property: Id(0)] Guid StartCommandId,
+    [property: Id(1)] DateTimeOffset InitialExpiresAtUtc, [property: Id(2)] DateTimeOffset ExpiresAtUtc,
+    [property: Id(3)] int RenewalNumber)
+{
+    [Id(4)] public int LastOrdinal { get; init; }
+    [Id(5)] public PendingLocalRunFact? Pending { get; init; }
+    [Id(6)] public Dictionary<int, LocalRunStep> OpenSteps { get; init; } = [];
+}
+
+[GenerateSerializer]
+public sealed record PendingLocalRunFact([property: Id(0)] int Ordinal, [property: Id(1)] string HeaderJson);
+
+public enum LocalRunModelProgress { None = 0, Requested = 1, Succeeded = 2, Failed = 3 }
+
+[GenerateSerializer]
+public sealed record LocalRunStep([property: Id(0)] string ExpertName, [property: Id(1)] string StepKey,
+    [property: Id(2)] int Attempt, [property: Id(3)] string ExpertKind,
+    [property: Id(4)] LocalRunModelProgress ModelProgress = LocalRunModelProgress.None);

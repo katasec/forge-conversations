@@ -268,6 +268,14 @@ public class ConversationContractsRoundTripTests
                 Guid.NewGuid(), 1, conversationId, runId, 16, kind, ConversationParticipant.Forge,
                 1, "Hello, wor", null, null, null, occurredAt),
 
+            ConversationEventKind.ModelRequested => new ConversationEvent(
+                Guid.NewGuid(), 1, conversationId, runId, 17, kind, ConversationParticipant.Forge,
+                1, """[{"role":"user","text":"Hello"}]""", null, null, null, occurredAt, StepOrdinal: 1),
+
+            ConversationEventKind.ModelResult => new ConversationEvent(
+                Guid.NewGuid(), 1, conversationId, runId, 18, kind, ConversationParticipant.Forge,
+                1, null, "provider request failed", null, null, occurredAt, StepOrdinal: 1),
+
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "unhandled ConversationEventKind"),
         };
     }
@@ -289,7 +297,7 @@ public class ConversationContractsRoundTripTests
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
 
-        foreach (var omitted in new[] { "attempt", "text", "reason", "artifact", "runStatus", "missionHandsRequest", "missionHandsOutcome" })
+        foreach (var omitted in new[] { "attempt", "text", "reason", "artifact", "runStatus", "missionHandsRequest", "missionHandsOutcome", "stepOrdinal", "stepLocation" })
         {
             Assert.False(root.TryGetProperty(omitted, out _), $"expected '{omitted}' to be omitted from {json}");
         }
@@ -398,10 +406,10 @@ public class ConversationContractsRoundTripTests
     }
 
     [Fact]
-    public void ConversationMessageNames_ListsTenDistinctCommands()
+    public void ConversationMessageNames_ListsFifteenDistinctCommands()
     {
-        Assert.Equal(11, ConversationMessageNames.All.Count);
-        Assert.Equal(11, ConversationMessageNames.All.Distinct().Count());
+        Assert.Equal(15, ConversationMessageNames.All.Count);
+        Assert.Equal(15, ConversationMessageNames.All.Distinct().Count());
     }
 
     [Fact]

@@ -64,4 +64,10 @@ public interface IConversationBodyStore
     /// <summary>Reads exact verified binary bytes, or throws <see cref="ConversationBodyUnavailableException"/>.
     /// Caller authority and canonical adoption belong to the conversation owner.</summary>
     Task<byte[]> ReadContentAsync(ConversationAddress address, MissionContentReference reference, CancellationToken ct);
+
+    /// <summary>Removes a local fact's body once the grain confirms it was not adopted.</summary>
+    Task DiscardLocalBodyAsync(ConversationAddress address, Guid bodyId, CancellationToken ct);
+
+    /// <summary>Removes an unadopted local output and its bounded chunk receipts.</summary>
+    Task DiscardLocalOutputAsync(ConversationAddress address, MissionContentReference reference, CancellationToken ct);
 }

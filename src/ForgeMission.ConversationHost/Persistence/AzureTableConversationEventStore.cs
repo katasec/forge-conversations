@@ -12,7 +12,8 @@ namespace ForgeMission.ConversationHost.Persistence;
 /// <summary>
 /// Row layout in one conversation partition: an "Event" row (<c>0-{sequence:D19}</c>, holding
 /// <c>EventJson</c>/<c>Bodies</c>/<c>RunId</c>/<c>OccurredAtUtc</c>), an "Idempotency" receipt row
-/// (<c>1-{eventId:N}</c>, holding <c>Sequence</c>/<c>EventJson</c>/<c>Bodies</c>/<c>AcceptedCommandJson</c>), and
+/// (<c>1-{eventId:N}</c>, holding <c>Sequence</c>/<c>EventJson</c>/<c>Bodies</c> and optional command or
+/// local run fact receipt JSON), and
 /// the one <c>s-state</c> row (journal <c>Version</c> plus the <c>ConversationState</c> JSON in
 /// 64 KiB binary chunks). Every commit writes all of them in one entity-group transaction (Phase 54,
 /// D3). Does not create the table — 350 IaC owns table existence in production; the Azurite test
@@ -28,6 +29,7 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
     private const string StateChunkPrefix = "State";
     private const int StateChunkBytes = 64 * 1024;
     private const string BodiesProperty = "Bodies";
+    private const string LocalRunFactReceiptProperty = "LocalRunFactReceiptJson";
 
     private readonly TableClient _table;
 
@@ -42,7 +44,7 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
         return raw is null
             ? null
             : new StoredConversationEvent(DeserializeEvent(raw.Value.EventJson), raw.Value.AcceptedCommandJson,
-                ConversationBodyJson.DeserializeEvent(raw.Value.BodiesJson));
+                ConversationBodyJson.DeserializeEvent(raw.Value.BodiesJson), raw.Value.LocalRunFactReceiptJson);
     }
 
     public async Task<StoredConversationState> ReadStateAsync(ConversationAddress address, CancellationToken ct)
@@ -100,6 +102,8 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
         foreach (var item in update.Events)
         {
             var @event = ValidateEvent(address, item.EventJson);
+            ConversationJsonLimits.ValidateLocalRunFactReceipt(item.LocalRunFactReceiptJson, @event.EventId);
+
             var eventEntity = new TableEntity(address.PartitionKey, EventRowKey(@event.Sequence))
             {
                 ["EventJson"] = item.EventJson,
@@ -117,6 +121,8 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
             };
             if (item.AcceptedCommandJson is not null)
                 idempotencyEntity["AcceptedCommandJson"] = item.AcceptedCommandJson;
+            if (item.LocalRunFactReceiptJson is not null)
+                idempotencyEntity[LocalRunFactReceiptProperty] = item.LocalRunFactReceiptJson;
             if (item.BodiesJson is not null)
                 idempotencyEntity[BodiesProperty] = item.BodiesJson;
 
@@ -226,7 +232,7 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
         return latest;
     }
 
-    private async Task<(long Sequence, string EventJson, string? AcceptedCommandJson, string? BodiesJson)?> FindIdempotencyRowAsync(
+    private async Task<(long Sequence, string EventJson, string? AcceptedCommandJson, string? BodiesJson, string? LocalRunFactReceiptJson)?> FindIdempotencyRowAsync(
         ConversationAddress address, Guid eventId, CancellationToken ct)
     {
         var response = await _table.GetEntityIfExistsAsync<TableEntity>(
@@ -234,7 +240,8 @@ public sealed class AzureTableConversationEventStore : IConversationEventStore
 
         return response.HasValue
             ? (response.Value!.GetInt64("Sequence")!.Value, response.Value!.GetString("EventJson")!,
-               response.Value!.GetString("AcceptedCommandJson"), response.Value!.GetString(BodiesProperty))
+               response.Value!.GetString("AcceptedCommandJson"), response.Value!.GetString(BodiesProperty),
+               response.Value!.GetString(LocalRunFactReceiptProperty))
             : null;
     }
 

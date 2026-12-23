@@ -16,7 +16,7 @@ public sealed partial class ConversationLocalRunTests(AzuriteFixture fixture)
     private static readonly MissionModelSelection Subscription = new("claude-cli", "claude-opus-5-5");
 
     [Fact]
-    public async Task StartLocalTurn_RecordsRunningAndRejectsRunnerProgressWithoutDispatch()
+    public async Task StartLocalTurn_RecordsRunningAndRegistersItsLeaseWithoutDispatch()
     {
         var clock = new LocalRunClock();
         await using var host = await fixture.StartHostAsync(timeProvider: clock);
@@ -40,20 +40,12 @@ public sealed partial class ConversationLocalRunTests(AzuriteFixture fixture)
         var state = (await host.EventStore.ReadStateAsync(address, default)).State;
         Assert.Empty(state.OwedDispatches);
         Assert.Null(state.MissionHandsExpectedCommandId);
-        Assert.Empty(host.Dispatcher.Sent);
         Assert.NotNull(await ReadReminderAsync(host, grain));
 
-        var progress = new ConversationProgress(Guid.NewGuid(), address.ConversationId, runId,
-            ConversationEventKind.RunStatus, ConversationParticipant.Forge, null, null, null, null,
-            null, null, null, ConversationRunStatus.Completed, clock.GetUtcNow());
-        Assert.Equal(ConversationProgressOutcome.Rejected, (await grain.RecordProgressAsync(ProgressInput(progress))).Outcome);
-        var delta = progress with { Kind = ConversationEventKind.ParticipantDelta, RunStatus = null, DeltaText = "runner text" };
-        Assert.Equal(ConversationProgressOutcome.Rejected, (await grain.PublishDeltaAsync(ProgressInput(delta))).Outcome);
-        Assert.Equal(events, await ReadEventsAsync(grain));
     }
 
     [Fact]
-    public async Task LocalStartReplay_RequiresTheOriginalInputShapeAndNeverEntersTheHostedPath()
+    public async Task LocalStartReplay_RequiresTheOriginalInputShape()
     {
         await using var host = await fixture.StartHostAsync();
         var address = TestRuns.NewAddress();
@@ -72,26 +64,9 @@ public sealed partial class ConversationLocalRunTests(AzuriteFixture fixture)
         Assert.NotNull(command?.NamedInputs);
         Assert.Equal(ConversationCommandOutcome.Conflict, (await grain.StartLocalMissionTurnAsync(
             input with { TextBodyJson = null, InputsBodyJson = ConversationBodyJson.Serialize(command.NamedInputs) })).Outcome);
-        Assert.Equal(ConversationCommandOutcome.Conflict, (await grain.AcceptMissionConversationTurnAsync(input)).Outcome);
         Assert.Equal(ConversationCommandOutcome.Conflict, (await grain.StartLocalMissionTurnAsync(
             await TextInputAsync(address))).Outcome);
         Assert.Equal(2, (await ReadEventsAsync(grain)).Length);
-        Assert.Empty(host.Dispatcher.Sent);
-    }
-
-    [Fact]
-    public async Task LocalStartRejectsAHostedStartReceipt()
-    {
-        await using var host = await fixture.StartHostAsync();
-        var address = TestRuns.NewAddress();
-        var grain = host.GetConversationGrain(address);
-        var input = await PrepareTurnAsync(grain, address);
-
-        var hosted = await grain.AcceptMissionConversationTurnAsync(input);
-        Assert.Equal(ConversationRunStatus.Queued, hosted.Acceptance?.Status);
-        Assert.Equal(ConversationCommandOutcome.Conflict, (await grain.StartLocalMissionTurnAsync(input)).Outcome);
-        Assert.Single(host.Dispatcher.Sent);
-        Assert.Null((await host.EventStore.ReadStateAsync(address, default)).State.LocalRun);
     }
 
     [Theory]
@@ -110,7 +85,6 @@ public sealed partial class ConversationLocalRunTests(AzuriteFixture fixture)
         Assert.Equal(ConversationCommandOutcome.Invalid, result.Outcome);
         Assert.Empty(await ReadEventsAsync(grain));
         Assert.Null(await ReadReminderAsync(host, grain));
-        Assert.Empty(host.Dispatcher.Sent);
     }
 
     [Fact]
@@ -132,7 +106,6 @@ public sealed partial class ConversationLocalRunTests(AzuriteFixture fixture)
         var accepted = await StartAsync(grain, input);
         Assert.Equal(ConversationRunStatus.Running, accepted.Status);
         Assert.Equal(accepted, await StartAsync(grain, input));
-        Assert.Empty(host.Dispatcher.Sent);
     }
 
     [Fact]
@@ -198,7 +171,6 @@ public sealed partial class ConversationLocalRunTests(AzuriteFixture fixture)
         Assert.Equal(ConversationCommandOutcome.Conflict, (await reactivated.CancelMissionConversationTurnAsync(
             cancel with { CommandId = terminal.EventId })).Outcome);
         Assert.Equal(3, (await ReadEventsAsync(reactivated)).Length);
-        Assert.Empty(restarted.Dispatcher.Sent);
     }
 
     [Fact]
@@ -256,9 +228,6 @@ public sealed partial class ConversationLocalRunTests(AzuriteFixture fixture)
 
     private static async Task<ConversationEvent[]> ReadEventsAsync(IConversationGrain grain) =>
         (await grain.ReadAfterAsync(0)).EventJson.Select(e => JsonSerializer.Deserialize(e, Json.ConversationEvent)!).ToArray();
-
-    private static ConversationProgressInput ProgressInput(ConversationProgress progress) =>
-        new(JsonSerializer.Serialize(progress, Json.ConversationProgress));
 
     private static Task<ReminderEntry?> ReadReminderAsync(ConversationHostInstance host, IConversationGrain grain) =>
         host.Services.GetRequiredService<IReminderTable>().ReadRow(grain.GetGrainId(), ReminderName);

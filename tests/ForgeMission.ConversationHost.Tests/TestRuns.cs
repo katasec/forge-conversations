@@ -2,7 +2,6 @@ using System.Text.Json;
 using ForgeMission.ConversationHost.Grains;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
-using ForgeMission.Core.Runtime;
 
 namespace ForgeMission.ConversationHost.Tests;
 
@@ -23,7 +22,7 @@ public static class TestRuns
     public static async Task CreateAsync(IConversationGrain grain, DurableMissionLaunch? launch = null, Guid? projectId = null)
     {
         var created = await grain.AcceptMissionConversationCreateAsync(new MissionConversationCreateInput(Guid.NewGuid(),
-            projectId ?? Guid.NewGuid(), JsonSerializer.Serialize(launch ?? TestLaunches.Launch(MissionHandsProfile.NoHands),
+            projectId ?? Guid.NewGuid(), JsonSerializer.Serialize(launch ?? TestLaunches.LocalLaunch(),
                 ConversationContractsJsonContext.Default.DurableMissionLaunch)));
         Assert.Equal(ConversationCommandOutcome.Accepted, created.Outcome);
     }
@@ -34,7 +33,7 @@ public static class TestRuns
         ConversationAddress address, Guid commandId, string text = "goal")
     {
         var body = await fixture.BodyAsync(address, text, commandId);
-        return await grain.AcceptMissionConversationTurnAsync(new MissionConversationTurnInput(commandId, ConversationBodyJson.Serialize(body)));
+        return await grain.StartLocalMissionTurnAsync(new MissionConversationTurnInput(commandId, ConversationBodyJson.Serialize(body)));
     }
 
     /// <summary>Creates a Mission Conversation at <paramref name="address"/> and submits one text
@@ -58,7 +57,7 @@ public static class TestRuns
     /// <summary>Over the bus, as the edge sends them: <paramref name="member"/> creates a Mission
     /// Conversation (a no-hands test launch by default) and submits one text turn. Returns the
     /// turn's acceptance; its <c>TurnAttemptId</c> is the run id.</summary>
-    public static async Task<SubmitMissionTurnResponse> StartRunAsync(this ConversationHostInstance host, string text = "goal",
+    public static async Task<StartLocalMissionTurnResponse> StartRunAsync(this ConversationHostInstance host, string text = "goal",
         Guid? member = null, DurableMissionLaunch? launch = null, Guid? commandId = null)
     {
         var conversationId = await host.CreateMissionConversationAsync(member, launch);
@@ -71,7 +70,7 @@ public static class TestRuns
     {
         var createCommandId = Guid.NewGuid();
         var created = await new InMemoryIngress(host).SendAsync(ConversationMessageNames.CreateMissionConversation,
-            new CreateMissionConversationRequest(projectId ?? Guid.NewGuid(), createCommandId, launch ?? TestLaunches.Launch(MissionHandsProfile.NoHands)),
+            new CreateMissionConversationRequest(projectId ?? Guid.NewGuid(), createCommandId, launch ?? TestLaunches.LocalLaunch()),
             ConversationContractsJsonContext.Default.CreateMissionConversationRequest, member);
         Assert.Equal(201, created.Status);
         var conversationId = InMemoryIngress.Body(created, ConversationContractsJsonContext.Default.CreateMissionConversationResponse).ConversationId;
@@ -79,15 +78,24 @@ public static class TestRuns
         return conversationId;
     }
 
+    public static async Task AppendFactAsync(this ConversationHostInstance host, Guid conversationId, Guid runId, int ordinal,
+        LocalRunFact fact, Guid? member = null)
+    {
+        var request = new AppendLocalRunFactRequest(conversationId, runId, ordinal, fact);
+        var reply = await new InMemoryIngress(host).SendAsync(ConversationMessageNames.AppendLocalRunFact,
+            request, ConversationContractsJsonContext.Default.AppendLocalRunFactRequest, member);
+        Assert.True(reply.Status == 200, $"Append returned {reply.Status} {reply.Error}");
+    }
+
     /// <summary>Submits one text turn over the bus and asserts it was accepted.</summary>
-    public static async Task<SubmitMissionTurnResponse> SubmitTurnAsync(this ConversationHostInstance host, Guid conversationId,
+    public static async Task<StartLocalMissionTurnResponse> SubmitTurnAsync(this ConversationHostInstance host, Guid conversationId,
         string text = "goal", Guid? member = null, Guid? commandId = null)
     {
         var command = commandId ?? Guid.NewGuid();
-        var reply = await new InMemoryIngress(host).SendAsync(ConversationMessageNames.SubmitMissionTurn,
+        var reply = await new InMemoryIngress(host).SendAsync(ConversationMessageNames.StartLocalMissionTurn,
             new SubmitMissionTurnRequest(conversationId, command, text), ConversationContractsJsonContext.Default.SubmitMissionTurnRequest, member);
         Assert.Equal(202, reply.Status);
-        var accepted = InMemoryIngress.Body(reply, ConversationContractsJsonContext.Default.SubmitMissionTurnResponse);
+        var accepted = InMemoryIngress.Body(reply, ConversationContractsJsonContext.Default.StartLocalMissionTurnResponse);
         Assert.Equal(ConversationDeterministicIds.MissionTurnAttempt(command), accepted.TurnAttemptId);
         return accepted;
     }

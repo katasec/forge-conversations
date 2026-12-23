@@ -113,7 +113,7 @@ public sealed partial class ConversationGrain
         if (location.MissionPath is not { Length: > 0 } path || string.IsNullOrWhiteSpace(location.ExpertName) ||
             string.IsNullOrWhiteSpace(location.StepKey))
             return null;
-        var launch = DeserializeMissionHands(State.MissionConversationLaunchJson, ConversationContractsJsonContext.Default.DurableMissionLaunch);
+        var launch = Deserialize(State.MissionConversationLaunchJson, ConversationContractsJsonContext.Default.DurableMissionLaunch);
         if (!DurableMissionPackageAdmission.TryValidate(launch, out var package, out _) ||
             path[0] != package!.Input.RootMissionName || !package.Experts.TryGetValue(location.ExpertName, out var expert))
             return null;

@@ -2,7 +2,6 @@ using Azure.Data.Tables;
 using Azure.Storage.Blobs;
 using ForgeMission.ConversationHost.Api;
 using ForgeMission.ConversationHost.Grains;
-using ForgeMission.ConversationHost.Messaging;
 using ForgeMission.ConversationHost.Persistence;
 using ForgeMission.Conversations.Contracts;
 using Microsoft.AspNetCore.Builder;
@@ -104,12 +103,6 @@ public sealed class AzuriteFixture : IAsyncLifetime
         builder.Services.AddSingleton<ConversationBodyHydrator>();
         builder.Services.AddSingleton(timeProvider ?? TimeProvider.System);
 
-        // The small in-memory dispatcher seam the Task 5 spoke calls for in place of a real Azure
-        // Service Bus emulator — exposed to tests via ConversationHostInstance.Dispatcher.
-        builder.Services.AddSingleton<FakeConversationCommandDispatcher>();
-        builder.Services.AddSingleton<IConversationCommandDispatcher>(
-            sp => sp.GetRequiredService<FakeConversationCommandDispatcher>());
-
         builder.Services.AddSingleton<ConversationEventHub>();
         builder.Services.AddSingleton<IConversationEventFeed>(sp => sp.GetRequiredService<ConversationEventHub>());
         builder.Services.AddHostedService<ConversationObserverRenewal>();
@@ -206,7 +199,6 @@ public sealed class ConversationHostInstance(WebApplication app, Uri baseAddress
     /// <summary>The command reply builder both transports share (Phase 52.1).</summary>
     public ConversationCommandMessages Commands => app.Services.GetRequiredService<ConversationCommandMessages>();
 
-    public FakeConversationCommandDispatcher Dispatcher => app.Services.GetRequiredService<FakeConversationCommandDispatcher>();
 
     /// <summary>Stops the Silo, then disposes the application so its configuration file watchers
     /// (one inotify instance each on Linux, 128 per user on CI runners) are released now rather than

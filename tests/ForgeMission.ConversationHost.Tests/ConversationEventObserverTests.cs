@@ -31,10 +31,8 @@ public class ConversationEventObserverTests(AzuriteFixture fixture)
         await using var hostB = await fixture.StartHostAsync(clusterId: cluster);
         var (address, runId) = await StartRunOnAsync(hostB, hostB);
         await using var stream = await OpenStreamAsync(hostA, address, deltas: false);
-        var grain = hostB.GetConversationGrain(address);
-
         for (var i = 0; i < 5; i++)
-            await RecordAsync(grain, address, runId, $"message {i}");
+            await RecordStepAsync(hostB, address, runId, i + 1);
 
         var sequences = new List<long>();
         for (var i = 0; i < 5; i++)
@@ -50,20 +48,20 @@ public class ConversationEventObserverTests(AzuriteFixture fixture)
         var hostB = await fixture.StartHostAsync(clusterId: cluster);
         var (address, runId) = await StartRunOnAsync(hostB, hostB);
         await using var stream = await OpenStreamAsync(hostA, address, deltas: false);
-        await RecordAsync(hostB.GetConversationGrain(address), address, runId, "before");
+        await RecordStepAsync(hostB, address, runId, 1);
         Assert.Equal(3, (await stream.NextEventAsync(LiveBound)).Sequence);
 
         // Silo B leaves (a rollover): the grain and its in-memory observer list go with it.
         await hostB.DisposeAsync();
         var grain = hostA.GetConversationGrain(address);
-        await RecordAsync(grain, address, runId, "missed");
+        await RecordStepAsync(hostA, address, runId, 2);
         Assert.Equal(hostA.SiloAddress, await ActivationSiloAsync(hostA, grain));
 
         // No observer was on the new activation, so only A's resubscribe + Table catch-up delivers it.
         Assert.Equal(4, (await stream.NextEventAsync(RenewalBound)).Sequence);
 
         // Resubscribed: the next event arrives live.
-        await RecordAsync(grain, address, runId, "after");
+        await RecordStepAsync(hostA, address, runId, 3);
         Assert.Equal(5, (await stream.NextEventAsync(LiveBound)).Sequence);
     }
 
@@ -87,66 +85,13 @@ public class ConversationEventObserverTests(AzuriteFixture fixture)
 
         await using var stream = await OpenStreamAsync(hostA, address, deltas: false);
         for (var i = 0; i < 3; i++)
-            await RecordAsync(grain, address, runId, $"message {i}").WaitAsync(LiveBound);
+            await RecordStepAsync(hostB, address, runId, i + 1).WaitAsync(LiveBound);
 
         Assert.Equal(3, (await stream.NextEventAsync(LiveBound)).Sequence);
         Assert.Equal(4, (await stream.NextEventAsync(LiveBound)).Sequence);
         Assert.Equal(5, (await stream.NextEventAsync(LiveBound)).Sequence);
         GC.KeepAlive(dead);
         GC.KeepAlive(hanging);
-    }
-
-    [Fact]
-    public async Task Delta_InterleavesWithACommitHeldInStorage_AndIsPublishedBeforeTheCommitCompletes()
-    {
-        var cluster = NewClusterId();
-        GatedCommitEventStore? gate = null;
-        await using var hostA = await fixture.StartHostAsync(clusterId: cluster);
-        await using var hostB = await fixture.StartHostAsync(store => gate = new GatedCommitEventStore(store), clusterId: cluster);
-        var (address, runId) = await StartRunOnAsync(hostB, hostB);
-        await using var stream = await OpenStreamAsync(hostA, address, deltas: true);
-        var grain = hostB.GetConversationGrain(address);
-        await RecordAsync(grain, address, runId, "first");
-        Assert.Equal(3, (await stream.NextEventAsync(LiveBound)).Sequence);
-
-        gate!.ArmNextCommit();
-        var held = RecordAsync(grain, address, runId, "held");
-        await gate.CommitEntered.WaitAsync(LiveBound);
-
-        var published = await grain.PublishDeltaAsync(DeltaInput(address, runId, Guid.NewGuid(), "Hel")).WaitAsync(LiveBound);
-        Assert.Equal(ConversationProgressOutcome.Published, published.Outcome);
-        var delta = await stream.NextFrameAsync(LiveBound);
-        Assert.False(held.IsCompleted);
-        Assert.False(delta.HasId);
-        Assert.Equal((ConversationEventKind.ParticipantDelta, 3L), (delta.Event.Kind, delta.Event.Sequence));
-
-        gate.Release();
-        await held.WaitAsync(LiveBound);
-        Assert.Equal(4, (await stream.NextEventAsync(LiveBound)).Sequence);
-    }
-
-    [Fact]
-    public async Task RedeliveredDelta_IsWrittenOnce()
-    {
-        var cluster = NewClusterId();
-        await using var hostA = await fixture.StartHostAsync(clusterId: cluster);
-        await using var hostB = await fixture.StartHostAsync(clusterId: cluster);
-        var (address, runId) = await StartRunOnAsync(hostB, hostB);
-        await using var stream = await OpenStreamAsync(hostA, address, deltas: true);
-        var grain = hostB.GetConversationGrain(address);
-        await RecordAsync(grain, address, runId, "first");
-        Assert.Equal(3, (await stream.NextEventAsync(LiveBound)).Sequence);
-
-        var redelivered = DeltaInput(address, runId, Guid.NewGuid(), "Hel");
-        await grain.PublishDeltaAsync(redelivered);
-        await grain.PublishDeltaAsync(redelivered);
-        await RecordAsync(grain, address, runId, "Hello");
-
-        var delta = await stream.NextFrameAsync(LiveBound);
-        Assert.Equal(ConversationEventKind.ParticipantDelta, delta.Event.Kind);
-        var next = await stream.NextFrameAsync(LiveBound);
-        Assert.True(next.HasId);
-        Assert.Equal((ConversationEventKind.ParticipantMessage, 4L), (next.Event.Kind, next.Event.Sequence));
     }
 
     // ── Setup ────────────────────────────────────────────────────────────────
@@ -199,24 +144,15 @@ public class ConversationEventObserverTests(AzuriteFixture fixture)
         return stream;
     }
 
-    private async Task RecordAsync(IConversationGrain grain, ConversationAddress address, Guid runId, string text)
+    private static async Task RecordStepAsync(ConversationHostInstance host, ConversationAddress address, Guid runId, int ordinal)
     {
-        var eventId = Guid.NewGuid();
-        var progress = new ConversationProgress(eventId, address.ConversationId, runId, ConversationEventKind.ParticipantMessage,
-            ConversationParticipant.Forge, 1, await fixture.BodyAsync(address, text, eventId),
-            null, null, null, null, null, null, DateTimeOffset.UtcNow);
-        var acceptance = await grain.RecordProgressAsync(new ConversationProgressInput(
-            JsonSerializer.Serialize(progress, ConversationContractsJsonContext.Default.ConversationProgress)));
-        Assert.Equal(ConversationProgressOutcome.Appended, acceptance.Outcome);
+        var step = new LocalRunStepStarted(["Durable"], "Researcher", $"step.{ordinal}", 1);
+        var fact = new AppendLocalRunFactRequest(address.ConversationId, runId, ordinal, step);
+        var receipt = await new InMemoryIngress(host).SendAsync(ConversationMessageNames.AppendLocalRunFact,
+            fact, ConversationContractsJsonContext.Default.AppendLocalRunFactRequest);
+        Assert.Equal(200, receipt.Status);
     }
 
-    private static ConversationProgressInput DeltaInput(ConversationAddress address, Guid runId, Guid eventId, string text) =>
-        new(JsonSerializer.Serialize(
-            new ConversationProgress(eventId, address.ConversationId, runId, ConversationEventKind.ParticipantDelta,
-                ConversationParticipant.Forge, 1, null, null, null, null, null, null, null, DateTimeOffset.UtcNow, DeltaText: text),
-            ConversationContractsJsonContext.Default.ConversationProgress));
-
-    /// <summary>An open SSE response on one Host, read frame by frame.</summary>
     private sealed class SseStream(HttpClient client, HttpResponseMessage response, StreamReader reader, CancellationTokenSource cts)
         : IAsyncDisposable
     {
@@ -274,40 +210,4 @@ public class ConversationEventObserverTests(AzuriteFixture fixture)
 
     /// <summary>Real store whose next <see cref="CommitAsync"/>, once armed, signals that it has
     /// entered and then holds until released — a commit kept in flight in storage.</summary>
-    private sealed class GatedCommitEventStore(IConversationEventStore inner) : IConversationEventStore
-    {
-        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private int _armed;
-
-        public Task CommitEntered => _entered.Task;
-
-        public void ArmNextCommit() => Volatile.Write(ref _armed, 1);
-
-        public void Release() => _released.TrySetResult();
-
-        public async Task<StoredStateToken?> CommitAsync(
-            ConversationAddress address, StoredStateToken? expected, ConversationState confirmed,
-            IReadOnlyList<ConversationTransition> updates, CancellationToken ct)
-        {
-            if (Interlocked.Exchange(ref _armed, 0) == 1)
-            {
-                _entered.TrySetResult();
-                await _released.Task;
-            }
-            return await inner.CommitAsync(address, expected, confirmed, updates, ct);
-        }
-
-        public Task<StoredConversationEvent?> FindByEventIdAsync(ConversationAddress address, Guid eventId, CancellationToken ct)
-            => inner.FindByEventIdAsync(address, eventId, ct);
-
-        public Task<StoredConversationState> ReadStateAsync(ConversationAddress address, CancellationToken ct)
-            => inner.ReadStateAsync(address, ct);
-
-        public IAsyncEnumerable<ConversationEventRow> ReadAfterAsync(ConversationAddress address, long sequence, CancellationToken ct)
-            => inner.ReadAfterAsync(address, sequence, ct);
-
-        public Task<ConversationEvent?> ReadLatestForRunAsync(ConversationAddress address, Guid runId, CancellationToken ct)
-            => inner.ReadLatestForRunAsync(address, runId, ct);
-    }
 }

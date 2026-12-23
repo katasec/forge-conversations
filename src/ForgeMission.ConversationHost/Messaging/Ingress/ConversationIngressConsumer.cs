@@ -9,7 +9,7 @@ namespace ForgeMission.ConversationHost.Messaging.Ingress;
 /// The queue is not session-enabled; each conversation grain already serializes its own commands.
 /// Completes a replied message, dead-letters poison, and abandons anything that throws so the
 /// broker redelivers it and eventually dead-letters it. A consumer fault is logged and contained:
-/// it never stops the Host's query routes or its internal queues.
+/// it never stops the Host's query routes.
 /// </summary>
 public sealed class ConversationIngressConsumer(
     ServiceBusClient client,

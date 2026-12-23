@@ -175,8 +175,26 @@ public sealed partial class ConversationGrain
             ?? throw new InvalidOperationException("The persisted local fact header is missing.");
         if (header.BodyDescriptor?.Text is { } text)
             await bodies.DiscardLocalBodyAsync(Address, text.BodyId, CancellationToken.None);
-        else if (header.BodyDescriptor?.Output is { } output && await ReadContentReferenceAsync(output.ContentId) is null)
+        else if (header.BodyDescriptor?.Output is { } output && !await IsAdoptedContentAsync(output.ContentId))
             await bodies.DiscardLocalOutputAsync(Address, output, CancellationToken.None);
+    }
+
+    private async Task<bool> IsAdoptedContentAsync(Guid contentId)
+    {
+        await foreach (var row in eventStore.ReadAfterAsync(Address, 0, CancellationToken.None))
+        {
+            if (row.Event.Kind == ConversationEventKind.Artifact && row.Event.Artifact?.Content?.ContentId == contentId)
+                return true;
+            if (row.Event.Kind != ConversationEventKind.UserMessage) continue;
+            var stored = await eventStore.FindByEventIdAsync(Address, row.Event.EventId, CancellationToken.None);
+            var command = Deserialize(stored?.AcceptedCommandJson, ConversationContractsJsonContext.Default.ConversationCommand);
+            if (command?.NamedInputs is not { } named) continue;
+            var inputs = await ReadNamedInputsAsync(named, CancellationToken.None)
+                ?? throw new ConversationBodyUnavailableException("Canonical named inputs could not be read.");
+            if (inputs.Artifacts.Values.Any(item => item.ContentId == contentId))
+                return true;
+        }
+        return false;
     }
 
     private bool IsLocalFactRunActive(Guid runId) =>

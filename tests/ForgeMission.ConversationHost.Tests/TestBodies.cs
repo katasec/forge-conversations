@@ -36,14 +36,6 @@ public static class TestBodies
     public static Task<string> ReadAsync(this ConversationHostInstance host, ConversationAddress address, ConversationBodyReference reference) =>
         host.Bodies.ReadAsync(address, reference, default);
 
-    /// <summary>The progress-queue chunk messages that carry <paramref name="body"/>.</summary>
-    public static IEnumerable<ServiceBusReceivedMessage> ProgressChunks(ConversationBody body, Guid conversationId, string tenant) =>
-        ConversationBodies.Chunks(body).Select(chunk => ServiceBusModelFactory.ServiceBusReceivedMessage(
-            body: BinaryData.FromBytes(chunk.Bytes),
-            messageId: chunk.MessageId.ToString("N"),
-            sessionId: conversationId.ToString("N"),
-            properties: ChunkProperties(body, chunk, new Dictionary<string, object> { ["tenant_id"] = tenant })));
-
     /// <summary>The ingress chunk messages that carry <paramref name="body"/>, as the edge sends them.</summary>
     public static IEnumerable<ServiceBusReceivedMessage> IngressChunks(ConversationBody body, Guid conversationId, Guid member) =>
         ConversationBodies.Chunks(body).Select(chunk => ServiceBusModelFactory.ServiceBusReceivedMessage(
@@ -118,54 +110,6 @@ public static class FixtureBodies
     public static Task<string> ReadBodyAsync(this AzuriteFixture fixture, ConversationAddress address, ConversationBodyReference reference) =>
         fixture.BodyStore().ReadAsync(address, reference, default);
 
-    /// <summary>The wire form of <paramref name="request"/>, its arguments stored as the fact's body.</summary>
-    public static async Task<MissionToolRequestWire> WireAsync(this AzuriteFixture fixture, ConversationAddress address, MissionToolRequest request)
-    {
-        var arguments = await fixture.BodyAsync(address, request.Arguments.GetRawText(), request.ToolRequestId, ConversationBodyFields.Arguments);
-        return new MissionToolRequestWire(request.ToolRequestId, request.ConversationId, request.TurnAttemptId, request.MissionLocation,
-            request.AgentLocation, request.ProviderToolCallId, request.ToolName, arguments);
-    }
-
-    public static async Task<MissionHandsRequestInput> HandsRequestInputAsync(this AzuriteFixture fixture, ConversationAddress address,
-        MissionToolRequest request, string continuation)
-    {
-        var wire = await fixture.WireAsync(address, request);
-        var saved = await fixture.BodyAsync(address, continuation, request.ToolRequestId, ConversationBodyFields.Continuation);
-        return new MissionHandsRequestInput(JsonSerializer.Serialize(wire, ConversationContractsJsonContext.Default.MissionToolRequestWire),
-            ConversationBodyJson.Serialize(saved));
-    }
-
-    /// <summary>The runner's MissionHandsRequested fact for <paramref name="request"/>, its bodies stored.</summary>
-    public static async Task<ConversationProgress> PauseAsync(this AzuriteFixture fixture, ConversationAddress address,
-        MissionToolRequest request, Guid? runId, string? continuation)
-    {
-        var wire = await fixture.WireAsync(address, request);
-        var saved = continuation is null ? null
-            : await fixture.BodyAsync(address, continuation, request.ToolRequestId, ConversationBodyFields.Continuation);
-        return new ConversationProgress(request.ToolRequestId, address.ConversationId, runId,
-            ConversationEventKind.MissionHandsRequested, ConversationParticipant.Forge, 1, null, null, null,
-            null, null, null, null, DateTimeOffset.UtcNow, wire, saved);
-    }
-
-    /// <summary>A hands result as the edge converts it (bodies stored), wrapped for the grain.</summary>
-    public static async Task<MissionHandsJsonInput> HandsResultInputAsync(this AzuriteFixture fixture, ConversationAddress address,
-        SubmitMissionToolResultRequest request)
-    {
-        var extraction = ConversationIngressBodies.SubmitMissionHandsResult(request);
-        foreach (var body in extraction.Bodies)
-            await fixture.StoreAsync(address, body);
-        return new MissionHandsJsonInput(JsonSerializer.Serialize(extraction.Command, ConversationContractsJsonContext.Default.SubmitMissionToolResultIngress));
-    }
-
-    public static async Task<MissionHandsJsonInput> HandsCancelInputAsync(this AzuriteFixture fixture, ConversationAddress address,
-        CancelMissionHandsAttemptRequest request)
-    {
-        var extraction = ConversationIngressBodies.CancelMissionHandsAttempt(request)!;
-        foreach (var body in extraction.Bodies)
-            await fixture.StoreAsync(address, body);
-        return new MissionHandsJsonInput(JsonSerializer.Serialize(extraction.Command, ConversationContractsJsonContext.Default.CancelMissionHandsAttemptIngress));
-    }
-
     /// <summary>The events of a grain batch as a client sees them.</summary>
     public static async Task<List<ConversationEvent>> HydrateAsync(this AzuriteFixture fixture, ConversationAddress address, ConversationEventBatch batch)
     {
@@ -178,14 +122,6 @@ public static class FixtureBodies
         return events;
     }
 
-    /// <summary>A grain work item with its arguments hydrated, as the work query serves it.</summary>
-    public static Task<MissionHandsWorkItem> WorkAsync(this AzuriteFixture fixture, ConversationAddress address, MissionHandsGrainResult result) =>
-        new ConversationBodyHydrator(fixture.BodyStore()).HydrateAsync(address,
-            JsonSerializer.Deserialize(result.ResultJson, ConversationContractsJsonContext.Default.MissionHandsWorkItem)!,
-            ConversationBodyJson.Reference(result.ArgumentsBodyJson), default);
-
-    public static ClaimMissionHandsWorkResponse Claim(MissionHandsGrainResult result) =>
-        JsonSerializer.Deserialize(result.ResultJson, ConversationContractsJsonContext.Default.ClaimMissionHandsWorkResponse)!;
 }
 
 /// <summary>
@@ -202,8 +138,6 @@ public static class EdgeConversion
     public static Converted? TryConvert(object request) => request switch
     {
         SubmitMissionTurnRequest r => Of(ConversationIngressBodies.SubmitMissionTurn(r)!, Json.SubmitMissionTurnIngress),
-        SubmitMissionToolResultRequest r => Of(ConversationIngressBodies.SubmitMissionHandsResult(r), Json.SubmitMissionToolResultIngress),
-        CancelMissionHandsAttemptRequest r => Of(ConversationIngressBodies.CancelMissionHandsAttempt(r)!, Json.CancelMissionHandsAttemptIngress),
         AppendLocalRunFactRequest r => LocalFact(ConversationIngressBodies.AppendLocalRunFact(r)!),
         _ => null,
     };

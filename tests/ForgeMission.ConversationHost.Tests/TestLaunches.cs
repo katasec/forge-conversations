@@ -8,6 +8,9 @@ namespace ForgeMission.ConversationHost.Tests;
 /// or a mission-hands attachment.</summary>
 public static class TestLaunches
 {
+    public static DurableMissionLaunch LocalLaunch(string? expertMarkdown = null) =>
+        Launch(MissionHandsProfile.NoHands, new("claude-cli", "claude-opus-5-5"), expertMarkdown: expertMarkdown);
+
     public static DurableMissionLaunch Launch(MissionHandsProfile profile, MissionModelSelection? selection = null,
         string pipeline = "Researcher", string? expertMarkdown = null)
     {

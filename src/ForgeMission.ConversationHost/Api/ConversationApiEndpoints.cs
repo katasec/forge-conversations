@@ -77,18 +77,6 @@ public static class ConversationApiEndpoints
         viewerOrApi.MapGet("/mission-conversations/{projectId}", (string projectId, HttpContext http, IGrainFactory grains, IProjectMissionConversationDirectoryStore directory) =>
             ProjectRouteAsync(() => ListMissionConversationsAsync(MemberOf(http), projectId, grains, directory)));
 
-        // A POST because its request carries the attachment lease, but it only reads (it may
-        // repair a pending transition, as every grain activation does).
-        api.MapPost("/mission-hands/work", (GetMissionHandsWorkRequest request, HttpContext http, IGrainFactory grains, ConversationBodyHydrator hydrator) =>
-            ProjectRouteAsync(() => GetMissionHandsWorkAsync(MemberOf(http), request, grains, hydrator)))
-            .RequireAuthorization(ConversationReadAuth.Api);
-
-        var runner = api.MapGroup("").RequireAuthorization(ConversationReadAuth.Runner);
-        runner.MapGet("/conversations/{conversationId}/contents/{contentId}", (string conversationId, string contentId, HttpContext http, IGrainFactory grains, IConversationBodyStore bodies, CancellationToken ct) =>
-            ProjectRouteAsync(() => ReadContentAsync(MemberOf(http), conversationId, contentId, http.Response, grains, bodies, ct)));
-        // Phase 54 B10: forge-runner reads command bodies as the conversation's member.
-        runner.MapGet(ConversationBodies.RouteTemplate, (string conversationId, string bodyId, HttpContext http, IGrainFactory grains, IConversationBodyStore bodies, CancellationToken ct) =>
-            ProjectRouteAsync(() => ReadBodyAsync(MemberOf(http), conversationId, bodyId, grains, bodies, ct)));
     }
 
     // ═══════════════════════════ Transport-neutral message handlers ═══════════════════════════
@@ -151,68 +139,6 @@ public static class ConversationApiEndpoints
         return new ReadConversationEventsOutcomeResult(ConversationQueryOutcome.Found, events, null);
     }
 
-    public static Task<MissionHandsResult> HandleAttachMissionHandsAsync(Guid memberId, AttachMissionHandsRequest request, IGrainFactory grains) =>
-        HandleMissionHandsAsync(memberId, request.ConversationId, request, ConversationContractsJsonContext.Default.AttachMissionHandsRequest,
-            static (grain, input) => grain.AttachMissionHandsAsync(input), grains);
-
-    public static Task<MissionHandsResult> HandleDetachMissionHandsAsync(Guid memberId, DetachMissionHandsRequest request, IGrainFactory grains) =>
-        HandleMissionHandsAsync(memberId, request.ConversationId, request, ConversationContractsJsonContext.Default.DetachMissionHandsRequest,
-            static (grain, input) => grain.DetachMissionHandsAsync(input), grains);
-
-    public static Task<MissionHandsResult> HandleSubmitMissionHandsResultAsync(Guid memberId, SubmitMissionToolResultIngress request, IGrainFactory grains) =>
-        HandleMissionHandsAsync(memberId, request.ConversationId, request, ConversationContractsJsonContext.Default.SubmitMissionToolResultIngress,
-            static (grain, input) => grain.AcceptMissionHandsResultAsync(input), grains);
-
-    /// <summary>The hands work query — the one place Bob reads a request's arguments (B13), hydrated here.</summary>
-    public static async Task<MissionHandsWorkItem> HandleGetMissionHandsWorkAsync(
-        Guid memberId, GetMissionHandsWorkRequest request, IGrainFactory grains, ConversationBodyHydrator hydrator)
-    {
-        if (request.ConversationId == Guid.Empty)
-            return new MissionHandsWorkItem(MissionHandsStatus.AwaitingHands, null, null, null, "conversationId is required.");
-        var address = ConversationAddress.ForMember(memberId, request.ConversationId);
-        var grain = grains.GetGrain<IConversationGrain>(address.PartitionKey);
-        var result = await grain.GetMissionHandsWorkAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
-            request, ConversationContractsJsonContext.Default.GetMissionHandsWorkRequest)));
-        var item = JsonSerializer.Deserialize(result.ResultJson, ConversationContractsJsonContext.Default.MissionHandsWorkItem)
-            ?? throw new InvalidOperationException("Mission hands grain returned an invalid work item.");
-        return await hydrator.HydrateAsync(address, item, ConversationBodyJson.Reference(result.ArgumentsBodyJson), CancellationToken.None);
-    }
-
-    /// <summary>A claim acknowledges only (B13): status, reason, and — for the winning claim — the
-    /// request id. Bob then reads the work item through <see cref="HandleGetMissionHandsWorkAsync"/>.</summary>
-    public static async Task<ClaimMissionHandsWorkResponse> HandleClaimMissionHandsWorkAsync(Guid memberId, ClaimMissionHandsWorkRequest request, IGrainFactory grains)
-    {
-        if (request.ConversationId == Guid.Empty)
-            return new ClaimMissionHandsWorkResponse(MissionHandsStatus.AwaitingHands, "conversationId is required.", null);
-        var grain = grains.GetGrain<IConversationGrain>(ConversationAddress.ForMember(memberId, request.ConversationId).PartitionKey);
-        var result = await grain.ClaimMissionHandsWorkAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
-            request, ConversationContractsJsonContext.Default.ClaimMissionHandsWorkRequest)));
-        return JsonSerializer.Deserialize(result.ResultJson, ConversationContractsJsonContext.Default.ClaimMissionHandsWorkResponse)
-            ?? throw new InvalidOperationException("Mission hands grain returned an invalid claim.");
-    }
-
-    public static Task<MissionHandsResult> HandleCancelMissionHandsAttemptAsync(Guid memberId, CancelMissionHandsAttemptIngress request, IGrainFactory grains) =>
-        HandleMissionHandsAsync(memberId, request.ConversationId, request, ConversationContractsJsonContext.Default.CancelMissionHandsAttemptIngress,
-            static (grain, input) => grain.CancelMissionHandsAttemptAsync(input), grains);
-
-    public static Task<MissionHandsResult> HandleRecoverMissionHandsInFlightAsync(Guid memberId, RecoverMissionHandsInFlightRequest request, IGrainFactory grains) =>
-        HandleMissionHandsAsync(memberId, request.ConversationId, request, ConversationContractsJsonContext.Default.RecoverMissionHandsInFlightRequest,
-            static (grain, input) => grain.RecoverMissionHandsInFlightAsync(input), grains);
-
-    private static async Task<MissionHandsResult> HandleMissionHandsAsync<T>(Guid memberId, Guid conversationId, T request,
-        System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> type,
-        Func<IConversationGrain, MissionHandsJsonInput, Task<MissionHandsGrainResult>> operation, IGrainFactory grains)
-    {
-        if (conversationId == Guid.Empty)
-            return new MissionHandsResult(MissionHandsStatus.AwaitingHands, null, "conversationId is required.");
-        var grain = grains.GetGrain<IConversationGrain>(ConversationAddress.ForMember(memberId, conversationId).PartitionKey);
-        var result = await operation(grain, new MissionHandsJsonInput(JsonSerializer.Serialize(request, type)));
-        return JsonSerializer.Deserialize(result.ResultJson, ConversationContractsJsonContext.Default.MissionHandsResult)
-            ?? throw new InvalidOperationException("Mission hands grain returned an invalid result.");
-    }
-
-    // ═══════════════════════════════════ HTTP query delegates ═══════════════════════════════════
-
     private static async Task<IResult> GetMissionProjectNameAsync(Guid memberId, string projectId,
         IProjectMissionConversationDirectoryStore directory, CancellationToken ct)
     {
@@ -238,49 +164,6 @@ public static class ConversationApiEndpoints
             valid.Add(new MissionConversationSummary(snapshot.ConversationId, id, snapshot.PinnedLaunch, snapshot.Status, snapshot.LastSequence, snapshot.UpdatedAtUtc));
         }
         return Results.Ok(new ListMissionConversationsResponse([.. valid]));
-    }
-
-    /// <summary>A lease poll. Another member's conversation reads as not found; a stale or missing
-    /// lease on the member's own conversation stays an ordinary typed poll result.</summary>
-    private static async Task<IResult> GetMissionHandsWorkAsync(Guid memberId, GetMissionHandsWorkRequest request, IGrainFactory grains,
-        ConversationBodyHydrator hydrator)
-    {
-        if (request.ConversationId != Guid.Empty &&
-            await TryGetExistingSnapshotAsync(MemberGrain(memberId, request.ConversationId, grains)) is null)
-            return ProjectError("notFound", "Conversation not found.", StatusCodes.Status404NotFound);
-        return Results.Ok(await HandleGetMissionHandsWorkAsync(memberId, request, grains, hydrator));
-    }
-
-    private static async Task<IResult> ReadContentAsync(Guid memberId, string conversationId, string contentId,
-        HttpResponse response, IGrainFactory grains, IConversationBodyStore bodies, CancellationToken ct)
-    {
-        if (!TryParseRouteId(conversationId, out var conversation) || !TryParseRouteId(contentId, out var content))
-            return BadRequest("Conversation and content ids are required.");
-        var grain = MemberGrain(memberId, conversation, grains);
-        if (!await grain.IsHostedRunEligibleAsync()) return Results.NotFound();
-        var json = await grain.ReadContentReferenceAsync(content);
-        if (json is null) return Results.NotFound();
-        var reference = JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.MissionContentReference)
-            ?? throw new ConversationBodyUnavailableException("Canonical content reference could not be read.");
-        var bytes = await bodies.ReadContentAsync(ConversationAddress.ForMember(memberId, conversation), reference, ct);
-        response.Headers.ETag = $"\"sha256:{reference.Sha256}\"";
-        response.Headers["X-Forge-Content-Id"] = reference.ContentId.ToString("D");
-        response.Headers["X-Forge-Content-Sha256"] = reference.Sha256;
-        return Results.Bytes(bytes, reference.ContentType);
-    }
-
-    /// <summary>The raw bytes of one committed body in the member's hosted conversation (B10).</summary>
-    private static async Task<IResult> ReadBodyAsync(Guid memberId, string conversationId, string bodyId,
-        IGrainFactory grains, IConversationBodyStore bodies, CancellationToken ct)
-    {
-        if (!TryParseRouteId(conversationId, out var conversation) || !TryParseRouteId(bodyId, out var body))
-            return ProjectError("invalidRequest", "Conversation and body ids are required.", StatusCodes.Status400BadRequest);
-        if (!await MemberGrain(memberId, conversation, grains).IsHostedRunEligibleAsync())
-            return ProjectError("notFound", "The body was not found.", StatusCodes.Status404NotFound);
-        var bytes = await bodies.ReadRawAsync(ConversationAddress.ForMember(memberId, conversation), body, ct);
-        return bytes is null
-            ? ProjectError("notFound", "The body was not found.", StatusCodes.Status404NotFound)
-            : Results.Bytes(bytes, "text/plain; charset=utf-8");
     }
 
     private static async Task<IResult> GetConversationAsync(Guid memberId, string conversationId, IGrainFactory grainFactory)

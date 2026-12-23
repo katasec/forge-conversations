@@ -9,45 +9,10 @@ namespace ForgeMission.ConversationHost.Grains;
 // primitives/enums plus source-generated JSON strings; the caller/grain (de)serializes real
 // Contracts values with ConversationContractsJsonContext at the boundary.
 
-/// <summary>Grain-interface wrapper for a <see cref="ConversationCommand"/>, serialized by the
-/// caller with <see cref="ConversationContractsJsonContext"/>.</summary>
-[GenerateSerializer]
-public sealed record ConversationCommandInput([property: Id(0)] string CommandJson);
-
-/// <summary>Grain-interface wrapper for a <see cref="ConversationProgress"/>, serialized by the
-/// caller with <see cref="ConversationContractsJsonContext"/>. <see cref="ForgeReason"/> is set only
-/// by the Host itself (dead-letter and missing-body failures): Forge-authored fixed text is not a
-/// body, and no queue message can carry it (Phase 54 Task 8).</summary>
-[GenerateSerializer]
-public sealed record ConversationProgressInput(
-    [property: Id(0)] string ProgressJson,
-    [property: Id(1)] string? ForgeReason = null,
-    [property: Id(2)] string? IntakeFailureReason = null);
-
 /// <summary>Grain-interface wrapper for a <see cref="ConversationSnapshot"/>; the caller
 /// deserializes it with <see cref="ConversationContractsJsonContext"/>.</summary>
 [GenerateSerializer]
 public sealed record ConversationSnapshotResult([property: Id(0)] string SnapshotJson);
-
-/// <summary>Source-generated generic hands input retained at the canonical Conversation grain boundary.</summary>
-[GenerateSerializer]
-public sealed record MissionHandsJsonInput([property: Id(0)] string Json);
-
-/// <summary>A runner hands request plus its saved continuation, which the Host stores apart from
-/// the client-facing request.</summary>
-[GenerateSerializer]
-public sealed record MissionHandsRequestInput(
-    [property: Id(0)] string RequestWireJson,
-    [property: Id(1)] string? ContinuationBodyJson,
-    [property: Id(2)] string? ProducedFilesBodyJson = null);
-
-/// <summary><see cref="ArgumentsBodyJson"/> is the work item request's arguments reference, which the
-/// query adapter hydrates (Phase 54 Task 8); null for every other result.</summary>
-[GenerateSerializer]
-public sealed record MissionHandsGrainResult(
-    [property: Id(0)] string ResultJson,
-    [property: Id(1)] bool Accepted,
-    [property: Id(2)] string? ArgumentsBodyJson = null);
 
 [GenerateSerializer]
 public sealed record MissionConversationCreateInput(
@@ -102,25 +67,6 @@ public enum LocalRunFactWriteOutcome { Accepted, Invalid, Conflict, NotFound, To
 public sealed record LocalRunFactWriteResult([property: Id(0)] LocalRunFactWriteOutcome Outcome,
     [property: Id(1)] string? ReceiptJson = null, [property: Id(2)] string? Reason = null);
 
-/// <summary>Distinguishes a newly appended progress fact from an already-recorded equal one from a
-/// rejection (wrong run, reused event id with different content, invalid fact). <see cref="Published"/> is a live-only
-/// delta sent to subscribers and never stored (Phase 53.8).</summary>
-public enum ConversationProgressOutcome
-{
-    Appended,
-    AlreadyRecorded,
-    Rejected,
-    Published,
-    InvalidMissionPause,
-}
-
-/// <summary>Result of <c>ConversationGrain.RecordProgressAsync</c>.</summary>
-[GenerateSerializer]
-public sealed record ConversationProgressAcceptance(
-    [property: Id(0)] ConversationProgressOutcome Outcome,
-    [property: Id(1)] long? Sequence,
-    [property: Id(2)] string? RejectionReason);
-
 /// <summary>Distinguishes an accepted command from an expected, non-exceptional outcome:
 /// <see cref="Conflict"/> (the conversation is pinned differently, or a reused command/event ID
 /// carries different content),
@@ -136,14 +82,8 @@ public enum ConversationCommandOutcome
     Invalid,
     NotFound,
 
-    /// <summary>The Mission Conversation already has a turn that is queued, running, or waiting
-    /// for Hands. Distinct from <see cref="Conflict"/> because it is an ordinary, expected
-    /// product state a surface should explain — "one run at a time" — rather than a malformed or
-    /// contradictory request. It appends no event and creates no run.</summary>
-    RunAlreadyActive,
-
     /// <summary>The start input's staged chunks are missing or cannot be verified.</summary>
-    BodyIncomplete,
+    BodyIncomplete = 5,
 }
 
 /// <summary>Result of the grain's Mission Conversation create, turn and cancel calls, and of the

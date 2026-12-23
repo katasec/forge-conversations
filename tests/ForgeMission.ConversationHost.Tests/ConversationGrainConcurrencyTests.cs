@@ -21,17 +21,13 @@ public class ConversationGrainConcurrencyTests(AzuriteFixture fixture)
 
     private static readonly string[] ReadOnlyMethods =
     [
-        nameof(IConversationGrain.GetMissionHandsWorkAsync),
         nameof(IConversationGrain.GetSnapshotAsync),
         nameof(IConversationGrain.ReadAfterAsync),
-        nameof(IConversationGrain.ReadContentReferenceAsync),
-        nameof(IConversationGrain.IsHostedRunEligibleAsync),
     ];
 
     // Phase 54 F1/F3: synchronous, confirmed-state or in-memory only, so they may interleave a commit.
     private static readonly string[] AlwaysInterleaveMethods =
     [
-        nameof(IConversationGrain.PublishDeltaAsync),
         nameof(IConversationGrain.SubscribeAsync),
         nameof(IConversationGrain.UnsubscribeAsync),
     ];
@@ -46,11 +42,7 @@ public class ConversationGrainConcurrencyTests(AzuriteFixture fixture)
 
         var interleave = methods.Where(m => m.GetCustomAttribute<AlwaysInterleaveAttribute>() is not null).Select(m => m.Name);
         Assert.Equal(AlwaysInterleaveMethods.Order(), interleave.Order());
-
-        var timeouts = methods.Where(m => m.GetCustomAttribute<ResponseTimeoutAttribute>() is not null).ToArray();
-        var progress = Assert.Single(timeouts);
-        Assert.Equal(nameof(IConversationGrain.RecordProgressAsync), progress.Name);
-        Assert.Equal(TimeSpan.FromMinutes(2), progress.GetCustomAttribute<ResponseTimeoutAttribute>()!.Timeout);
+        Assert.DoesNotContain(methods, m => m.GetCustomAttribute<ResponseTimeoutAttribute>() is not null);
     }
 
     [Fact]
@@ -68,18 +60,17 @@ public class ConversationGrainConcurrencyTests(AzuriteFixture fixture)
 
         // Two ReadOnly calls finish while the first ReadOnly read is still inside the store.
         await grain.GetSnapshotAsync().WaitAsync(OverlapBound);
-        Assert.Null(await grain.ReadContentReferenceAsync(Guid.NewGuid()).WaitAsync(OverlapBound));
+        Assert.Single((await grain.ReadAfterAsync(1).WaitAsync(OverlapBound)).EventJson);
 
         // Non-vacuity: an exclusive call (E2) on the same activation queues behind the held read.
-        var exclusive = grain.DetachMissionHandsAsync(new MissionHandsJsonInput(JsonSerializer.Serialize(
-            new DetachMissionHandsRequest(address.ConversationId, Guid.NewGuid()), ConversationContractsJsonContext.Default.DetachMissionHandsRequest)));
+        var exclusive = grain.CancelMissionConversationTurnAsync(new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()));
         await Task.Delay(SerializedProbe);
         Assert.False(exclusive.IsCompleted);
         Assert.False(held.IsCompleted);
 
         gate.Release();
         Assert.Equal(2, (await held.WaitAsync(OverlapBound)).EventJson.Length);
-        Assert.False((await exclusive.WaitAsync(OverlapBound)).Accepted); // a stale attachment: refused, nothing committed
+        Assert.Equal(ConversationCommandOutcome.Conflict, (await exclusive.WaitAsync(OverlapBound)).Outcome);
     }
 
     /// <summary>Real store whose next <see cref="ReadAfterAsync"/>, once armed, signals that it has

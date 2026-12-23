@@ -5,11 +5,10 @@ using System.Text;
 
 namespace ForgeMission.ConversationHost.Grains;
 
-/// <summary>Host admission maps the wire value to Core's one package parser/validator. Worker
-/// performs the same validation independently before it can construct a provider request.</summary>
+/// <summary>Maps the launch package to Core's package validator for Host admission.</summary>
 internal static class DurableMissionPackageAdmission
 {
-    internal static bool UsesClientInference(DurableMissionLaunch? launch) =>
+    internal static bool HasSubscriptionSelection(DurableMissionLaunch? launch) =>
         DurableModelSelection.IsClientProvider(launch?.Package?.Selection?.Provider);
 
     public static bool TryValidate(DurableMissionLaunch? launch, out string? reason)
@@ -28,10 +27,10 @@ internal static class DurableMissionPackageAdmission
         // bounded value rather than imposing a narrower, incompatible 1 KiB admission rule.
         if (launch.Definition.Length > 4 * 1024 || !string.Equals(launch.DefinitionHash, definitionHash, StringComparison.OrdinalIgnoreCase))
         { reason = "A generic durable launch definition is invalid or exceeds its checkpoint budget."; return false; }
-        if (UsesClientInference(launch))
+        if (HasSubscriptionSelection(launch))
         {
             if (launch.Profile != MissionHandsProfile.NoHands)
-            { reason = "Client inference requires the NoHands profile."; return false; }
+            { reason = "A subscription CLI selection requires the NoHands profile."; return false; }
         }
         else if (package.Selection is { } selection && !selection.IsSupported())
         { reason = "The selected provider and model are not supported for hosted execution."; return false; }

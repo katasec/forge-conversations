@@ -16,8 +16,7 @@ namespace ForgeMission.ConversationHost.Api;
 ///
 /// Bodies (Phase 54 Task 8): the body-bearing commands arrive as <c>*Ingress</c> records whose
 /// body fields are references to chunks this Host already staged. The grain checks the run mode
-/// and start receipts before verifying inputs. Hands intake verifies
-/// before the grain call: invalid → 400
+/// and start receipts before verifying inputs. Intake maps invalid references to 400
 /// <c>invalidRequest</c>, incomplete → 400 <c>bodyIncomplete</c>, a different body under a reused id →
 /// 409 <c>commandConflict</c>.
 /// </summary>
@@ -34,17 +33,10 @@ public sealed class ConversationCommandMessages(
     {
         ConversationMessageNames.CreateMissionConversation => CreateMissionConversationAsync(memberId, Read(body, Json.CreateMissionConversationRequest)),
         ConversationMessageNames.RenameMissionProject => RenameMissionProjectAsync(memberId, Read(body, Json.RenameMissionProjectRequest)),
-        ConversationMessageNames.SubmitMissionTurn => SubmitMissionTurnAsync(memberId, Read(body, Json.SubmitMissionTurnIngress)),
         ConversationMessageNames.StartLocalMissionTurn => StartLocalMissionTurnAsync(memberId, Read(body, StrictLocal.SubmitMissionTurnIngress)),
         ConversationMessageNames.AppendLocalRunFact => AppendLocalRunFactAsync(memberId, Read(body, StrictLocal.AppendLocalRunFactIngress)),
         ConversationMessageNames.RenewLocalRun => RenewLocalRunAsync(memberId, Read(body, StrictLocal.RenewLocalRunRequest)),
         ConversationMessageNames.CancelMissionTurn => CancelMissionTurnAsync(memberId, Read(body, Json.CancelMissionTurnRequest)),
-        ConversationMessageNames.AttachMissionHands => AttachMissionHandsAsync(memberId, Read(body, Json.AttachMissionHandsRequest)),
-        ConversationMessageNames.DetachMissionHands => DetachMissionHandsAsync(memberId, Read(body, Json.DetachMissionHandsRequest)),
-        ConversationMessageNames.SubmitMissionHandsResult => SubmitMissionHandsResultAsync(memberId, Read(body, Json.SubmitMissionToolResultIngress)),
-        ConversationMessageNames.ClaimMissionHandsWork => ClaimMissionHandsWorkAsync(memberId, Read(body, Json.ClaimMissionHandsWorkRequest)),
-        ConversationMessageNames.CancelMissionHandsAttempt => CancelMissionHandsAttemptAsync(memberId, Read(body, Json.CancelMissionHandsAttemptIngress)),
-        ConversationMessageNames.RecoverMissionHandsInFlight => RecoverMissionHandsInFlightAsync(memberId, Read(body, Json.RecoverMissionHandsInFlightRequest)),
         _ => null,
     };
 
@@ -111,25 +103,6 @@ public sealed class ConversationCommandMessages(
         };
     }
 
-    public async Task<ConversationReply> SubmitMissionTurnAsync(Guid memberId, SubmitMissionTurnIngress request)
-    {
-        if (request.ConversationId == Guid.Empty)
-            return Error(400, "invalidRequest", "A conversation id is required.");
-        if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
-            return notFound;
-
-        var result = await Grain(memberId, request.ConversationId).AcceptMissionConversationTurnAsync(TurnInput(request));
-        return result.Outcome switch
-        {
-            ConversationCommandOutcome.Accepted => TurnAccepted(request.ConversationId, result.Acceptance!),
-            ConversationCommandOutcome.RunAlreadyActive => Error(409, "runAlreadyActive", result.Reason ?? "A turn is active."),
-            ConversationCommandOutcome.NotFound => Error(404, "notFound", result.Reason ?? "Conversation not found."),
-            ConversationCommandOutcome.Invalid => Error(400, "invalidRequest", result.Reason ?? "Invalid named inputs."),
-            ConversationCommandOutcome.BodyIncomplete => Error(400, "bodyIncomplete", result.Reason ?? "A body is incomplete."),
-            _ => Error(409, "commandConflict", result.Reason ?? "Turn conflicts."),
-        };
-    }
-
     public async Task<ConversationReply> StartLocalMissionTurnAsync(Guid memberId, SubmitMissionTurnIngress request)
     {
         if (request.ConversationId == Guid.Empty || request.CommandId == Guid.Empty)
@@ -192,49 +165,6 @@ public sealed class ConversationCommandMessages(
             : Error(409, "commandConflict", result.Reason ?? "Cancel conflicts.");
     }
 
-    // ═══════════════════════════════════════ Mission hands ═══════════════════════════════════════
-
-    public Task<ConversationReply> AttachMissionHandsAsync(Guid memberId, AttachMissionHandsRequest request) =>
-        HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleAttachMissionHandsAsync(memberId, request, grains));
-
-    public Task<ConversationReply> DetachMissionHandsAsync(Guid memberId, DetachMissionHandsRequest request) =>
-        HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleDetachMissionHandsAsync(memberId, request, grains));
-
-    public Task<ConversationReply> SubmitMissionHandsResultAsync(Guid memberId, SubmitMissionToolResultIngress request) =>
-        HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleSubmitMissionHandsResultAsync(memberId, request, grains),
-            [new(request.Content, request.CommandId, ConversationBodyFields.Content, Required: false),
-             new(request.Reason, request.CommandId, ConversationBodyFields.Reason, Required: false)]);
-
-    public Task<ConversationReply> CancelMissionHandsAttemptAsync(Guid memberId, CancelMissionHandsAttemptIngress request) =>
-        HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleCancelMissionHandsAttemptAsync(memberId, request, grains),
-            [new(request.Reason, ConversationIngressBodies.CancelOwner(request.ToolRequestId), ConversationBodyFields.Reason)], request.Reason);
-
-    public Task<ConversationReply> RecoverMissionHandsInFlightAsync(Guid memberId, RecoverMissionHandsInFlightRequest request) =>
-        HandsAsync(memberId, request.ConversationId, () => ConversationApiEndpoints.HandleRecoverMissionHandsInFlightAsync(memberId, request, grains));
-
-    /// <summary>A claim acknowledges with status only (B13), even when it wins nothing: a missing or
-    /// stale lease is an ordinary result the Application rejects before Bob admission. The winning
-    /// claim names the request; Bob reads it through GetMissionHandsWork.</summary>
-    public async Task<ConversationReply> ClaimMissionHandsWorkAsync(Guid memberId, ClaimMissionHandsWorkRequest request)
-    {
-        if (await NotOwnedAsync(memberId, request.ConversationId) is { } notFound)
-            return notFound;
-        return Body(200, await ConversationApiEndpoints.HandleClaimMissionHandsWorkAsync(memberId, request, grains), Json.ClaimMissionHandsWorkResponse);
-    }
-
-    private async Task<ConversationReply> HandsAsync(Guid memberId, Guid conversationId, Func<Task<MissionHandsResult>> operation,
-        ExpectedBody[]? expected = null, params ConversationBodyReference?[] nonBlank)
-    {
-        if (await NotOwnedAsync(memberId, conversationId) is { } notFound)
-            return notFound;
-        if (expected is not null && await AdmitAsync(memberId, conversationId, expected, nonBlank) is { } rejected)
-            return rejected;
-        var result = await operation();
-        return result.AcceptedSequence is null && result.Reason is not null
-            ? Error(409, "missionHandsConflict", result.Reason)
-            : Body(200, result, Json.MissionHandsResult);
-    }
-
     // ═══════════════════════════════════════════ Helpers ═══════════════════════════════════════════
 
     private static ConversationReply LocalCommandError(ConversationCommandOutcome outcome, string? reason) => outcome switch
@@ -280,24 +210,6 @@ public sealed class ConversationCommandMessages(
         slot.Length > 6 && char.IsAsciiLetter(slot[6]) &&
         slot.AsSpan(7).IndexOfAnyExcept("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") < 0;
 
-    /// <summary>Commits and verifies a command's bodies before its grain call; null when every
-    /// body is stored. <paramref name="nonBlank"/> are bodies whose text must not be blank.</summary>
-    private async Task<ConversationReply?> AdmitAsync(Guid memberId, Guid conversationId, ExpectedBody[] expected,
-        params ConversationBodyReference?[] nonBlank)
-    {
-        var intake = await new ConversationBodyIntake(bodies).CommitAsync(
-            ConversationAddress.ForMember(memberId, conversationId), expected, CancellationToken.None);
-        return intake.Outcome switch
-        {
-            BodyIntakeOutcome.Accepted when nonBlank.Any(body => body is not null && string.IsNullOrWhiteSpace(intake.Text(body))) =>
-                Error(400, "invalidRequest", "A required text is blank."),
-            BodyIntakeOutcome.Accepted => null,
-            BodyIntakeOutcome.Incomplete => Error(400, "bodyIncomplete", intake.Reason ?? "A body is incomplete."),
-            BodyIntakeOutcome.Conflict => Error(409, "commandConflict", intake.Reason ?? "A different body was already recorded."),
-            _ => Error(400, "invalidRequest", intake.Reason ?? "A body is invalid."),
-        };
-    }
-
     /// <summary>Not found when <paramref name="conversationId"/> has no conversation owned by
     /// <paramref name="memberId"/>. An empty id is left to the handler's own validation.</summary>
     private async Task<ConversationReply?> NotOwnedAsync(Guid memberId, Guid conversationId)
@@ -311,10 +223,6 @@ public sealed class ConversationCommandMessages(
 
     private IConversationGrain Grain(Guid memberId, Guid conversationId) =>
         ConversationApiEndpoints.MemberGrain(memberId, conversationId, grains);
-
-    private static ConversationReply TurnAccepted(Guid conversationId, ConversationCommandAcceptance acceptance) =>
-        Body(202, new SubmitMissionTurnResponse(conversationId, acceptance.TurnId!.Value, acceptance.RunId!.Value,
-            acceptance.AcceptedSequence, acceptance.Status), Json.SubmitMissionTurnResponse);
 
     private static ConversationReply Body<T>(int status, T body, JsonTypeInfo<T> type) =>
         new(status, JsonSerializer.Serialize(body, type), null);

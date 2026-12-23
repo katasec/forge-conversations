@@ -406,10 +406,12 @@ public class ConversationContractsRoundTripTests
     }
 
     [Fact]
-    public void ConversationMessageNames_ListsFifteenDistinctCommands()
+    public void ConversationMessageNames_ListTheActiveIngressCommands()
     {
-        Assert.Equal(15, ConversationMessageNames.All.Count);
-        Assert.Equal(15, ConversationMessageNames.All.Distinct().Count());
+        Assert.Equal([
+            "CreateMissionConversation", "CancelMissionTurn", "StageMissionContentChunk", "RenameMissionProject",
+            "StartLocalMissionTurn", "AppendLocalRunFact", "RenewLocalRun", "StageLocalRunFactChunk",
+        ], ConversationMessageNames.All);
     }
 
     [Fact]
@@ -474,9 +476,7 @@ public class ConversationContractsRoundTripTests
     [Fact]
     public void Query_names_are_distinct_from_command_names()
     {
-        Assert.Equal(5, ConversationQueryNames.All.Count);
-        Assert.Contains(ConversationQueryNames.GetMissionContent, ConversationQueryNames.All);
-        Assert.Equal(ConversationQueryNames.All.Count, ConversationQueryNames.All.Distinct().Count());
+        Assert.Equal(["GetConversation", "ListMissionConversations", "StreamConversationEvents"], ConversationQueryNames.All);
         Assert.Empty(ConversationQueryNames.All.Intersect(ConversationMessageNames.All));
     }
 

@@ -22,7 +22,7 @@ public sealed record DurableMissionLaunch(
 
 /// <summary>
 /// Immutable value package supplied with a generic durable launch. It carries the executable
-/// declaration, resolved content and an optional provider/model selection.
+/// declaration, resolved content and the pinned provider/model selections.
 /// </summary>
 [method: JsonConstructor]
 public sealed record DurableMissionPackage(
@@ -35,6 +35,7 @@ public sealed record DurableMissionPackage(
     DurableMissionAsset[]? Assets = null)
 {
     public MissionModelSelection? Selection { get; init; }
+    public MissionProviderSelection[]? ProviderSelections { get; init; }
 
     public DurableMissionPackage(int FormatVersion, string PackageHash, string MissionSource,
         string RootMissionName, string RootInputName, DurableResolvedExpert[] ResolvedExperts)
@@ -46,7 +47,10 @@ public sealed record DurableMissionPackage(
             (FormatVersion, PackageHash, MissionSource, RootMissionName, RootInputName, ResolvedExperts);
 }
 
-/// <summary>The provider and model pinned for hosted execution.</summary>
+/// <summary>One named subscription profile in a format 2 package.</summary>
+public sealed record MissionProviderSelection(string ProfileName, MissionModelSelection Selection);
+
+/// <summary>The provider and model pinned for execution.</summary>
 public sealed record MissionModelSelection(string Provider, string Model)
 {
     public bool IsSupported() => this is
@@ -106,6 +110,7 @@ public static class DurableMissionLaunchComparison
             string.Equals(left.RootMissionName, right.RootMissionName, StringComparison.Ordinal) &&
             string.Equals(left.RootInputName, right.RootInputName, StringComparison.Ordinal) &&
             left.Selection == right.Selection &&
+            SameProviderSelections(left.ProviderSelections, right.ProviderSelections) &&
             left.ResolvedExperts.Length == right.ResolvedExperts.Length &&
             left.ResolvedExperts.Zip(right.ResolvedExperts).All(pair =>
                 string.Equals(pair.First.Name, pair.Second.Name, StringComparison.Ordinal) &&
@@ -114,6 +119,13 @@ public static class DurableMissionLaunchComparison
                 string.Equals(pair.First.LockHash, pair.Second.LockHash, StringComparison.Ordinal) &&
                 string.Equals(pair.First.ExpertMarkdown, pair.Second.ExpertMarkdown, StringComparison.Ordinal)) &&
             SameAssets(left.Assets ?? [], right.Assets ?? []);
+    }
+
+    private static bool SameProviderSelections(MissionProviderSelection[]? left, MissionProviderSelection[]? right)
+    {
+        if (left is null || right is null) return left is null && right is null;
+        return left.OrderBy(entry => entry?.ProfileName, StringComparer.Ordinal)
+            .SequenceEqual(right.OrderBy(entry => entry?.ProfileName, StringComparer.Ordinal));
     }
 
     private static bool SameAssets(DurableMissionAsset[] left, DurableMissionAsset[] right)

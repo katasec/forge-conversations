@@ -77,6 +77,8 @@ public class ConversationContractsRoundTripTests
         var legacy = TestLaunches.Launch(MissionHandsProfile.NoHands);
         var oldJson = JsonSerializer.Serialize(legacy, ConversationContractsJsonContext.Default.DurableMissionLaunch);
         Assert.DoesNotContain("\"selection\"", oldJson);
+        Assert.DoesNotContain("\"providerSelections\"", oldJson);
+        Assert.False(DurableMissionLaunchComparison.SamePackage(legacy.Package, legacy.Package! with { ProviderSelections = [] }));
         var launch = LaunchWithProfiles("Researcher using review", new("anthropic", "claude-opus-5-5"));
 
         var json = JsonSerializer.Serialize(launch, ConversationContractsJsonContext.Default.DurableMissionLaunch);
@@ -89,6 +91,72 @@ public class ConversationContractsRoundTripTests
         Assert.False(DurableMissionLaunchComparison.SameLaunch(launch, changed));
         Assert.False(DurableMissionPackageAdmission.TryValidate(changed, out var reason));
         Assert.Contains("hash", reason);
+    }
+
+    [Fact]
+    public void Named_selections_round_trip_and_pin_each_name_provider_and_model_regardless_of_order()
+    {
+        var launch = TestLaunches.MixedLaunch();
+        var metadata = ConversationContractsJsonContext.Default.DurableMissionLaunch;
+        var json = JsonSerializer.SerializeToElement(launch, metadata);
+        var restored = json.Deserialize(metadata)!;
+        var package = restored.Package!;
+        var entry = json.GetProperty("package").GetProperty("providerSelections")[0];
+        Assert.Equal("default", entry.GetProperty("profileName").GetString());
+        Assert.Equal(["model", "provider"], entry.GetProperty("selection").EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
+        Assert.Null(package.Selection);
+        Assert.Equal(launch.Package!.ProviderSelections, package.ProviderSelections);
+        Assert.True(DurableMissionLaunchComparison.SameLaunch(launch, restored));
+        var first = package.ProviderSelections![0];
+        var review = package.ProviderSelections[1];
+        Assert.True(DurableMissionLaunchComparison.SamePackage(package, package with { ProviderSelections = [review, first] }));
+        Assert.False(Matches(null!));
+        Assert.False(Matches(review with { ProfileName = "Review" }));
+        Assert.False(Matches(review with { Selection = review.Selection with { Provider = "codex-cli" } }));
+        Assert.False(Matches(review with { Selection = review.Selection with { Model = "changed" } }));
+
+        bool Matches(MissionProviderSelection entry) =>
+            DurableMissionLaunchComparison.SamePackage(package, package with { ProviderSelections = [first, entry] });
+    }
+
+    [Fact]
+    public void Host_requires_NoHands_and_subscription_pins_for_each_named_profile()
+    {
+        var launch = TestLaunches.MixedLaunch();
+        Assert.True(DurableMissionPackageAdmission.TryValidate(launch, out var validated, out var reason), reason);
+        Assert.Equal(new DurableModelSelection("codex-cli", "gpt-6.3-astra"), validated!.SelectedProviders["default"]);
+        Assert.Equal(new DurableModelSelection("claude-cli", "claude-opus-5-5"), validated.SelectedProviders["review"]);
+        Assert.False(DurableMissionPackageAdmission.TryValidate(launch with { Profile = MissionHandsProfile.ProjectWorkspace }, out reason));
+        Assert.Contains("NoHands", reason);
+        Assert.False(DurableMissionPackageAdmission.TryValidate(launch with { Profile = MissionHandsProfile.ProjectWorkspaceAndTerminal }, out _));
+        Assert.False(DurableMissionPackageAdmission.TryValidate(TestLaunches.MixedLaunch(new("anthropic", "claude-opus-5-5")), out reason));
+        Assert.Contains("shape", reason);
+
+        var missing = TestLaunches.Launch(MissionHandsProfile.NoHands, pipeline: "Researcher -> Researcher using another",
+            providerSelections: launch.Package!.ProviderSelections);
+        Assert.False(DurableMissionPackageAdmission.TryValidate(missing, out reason));
+        Assert.Contains("'another' is missing", reason);
+    }
+
+    [Fact]
+    public void Host_rejects_missing_duplicate_and_null_named_bindings_through_generated_JSON()
+    {
+        var launch = TestLaunches.MixedLaunch();
+        var first = launch.Package!.ProviderSelections![0];
+        Reject(null);
+        Reject([first]);
+        Reject([first, first]);
+        Reject([first, null!]);
+        Reject([first, new("review", null!)]);
+
+        void Reject(MissionProviderSelection[]? entries)
+        {
+            var invalid = launch with { Package = launch.Package with { ProviderSelections = entries } };
+            var json = JsonSerializer.Serialize(invalid, ConversationContractsJsonContext.Default.DurableMissionLaunch);
+            var restored = JsonSerializer.Deserialize(json, ConversationContractsJsonContext.Default.DurableMissionLaunch);
+            Assert.False(DurableMissionPackageAdmission.TryValidate(restored, out var reason));
+            Assert.Contains("shape", reason);
+        }
     }
 
     [Theory]

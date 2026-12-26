@@ -207,6 +207,33 @@ public class ConversationApiTests(AzuriteFixture fixture)
     }
 
     [Fact]
+    public async Task MissionConversation_CreateReplaysReorderedNamedPinsButConflictsOnARehashedModelChange()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var launch = TestLaunches.MixedLaunch();
+        var request = new CreateMissionConversationRequest(Guid.NewGuid(), Guid.NewGuid(), launch);
+        var package = launch.Package!;
+        var json = ConversationContractsJsonContext.Default;
+        var created = await CreateAsync(package);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var original = await created.Content.ReadFromJsonAsync(json.CreateMissionConversationResponse);
+
+        var replay = await CreateAsync(package with { ProviderSelections = [.. package.ProviderSelections!.Reverse()] });
+        Assert.Equal(HttpStatusCode.Created, replay.StatusCode);
+        var repeated = await replay.Content.ReadFromJsonAsync(json.CreateMissionConversationResponse);
+        Assert.Equal(original!.ConversationId, repeated!.ConversationId);
+        Assert.True(DurableMissionLaunchComparison.SameLaunch(launch, repeated.Launch));
+
+        var changed = TestLaunches.MixedLaunch(new("claude-cli", "claude-sonnet-4-6")).Package!;
+        Assert.NotEqual(package.PackageHash, changed.PackageHash);
+        Assert.Equal(HttpStatusCode.Conflict, (await CreateAsync(changed)).StatusCode);
+
+        Task<HttpResponseMessage> CreateAsync(DurableMissionPackage pin) =>
+            host.SendCommandAsync(ConversationMessageNames.CreateMissionConversation,
+                request with { Launch = launch with { Package = pin } }, json.CreateMissionConversationRequest);
+    }
+
+    [Fact]
     public async Task MissionConversation_CreateIdempotencyComparesTheWholeImmutableLaunch()
     {
         await using var host = await fixture.StartHostAsync();

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using ForgeMission.ConversationHost.Grains;
 using ForgeMission.ConversationHost.Persistence;
@@ -42,6 +43,56 @@ public sealed partial class ConversationLocalRunTests(AzuriteFixture fixture)
         Assert.Null(state.MissionHandsExpectedCommandId);
         Assert.NotNull(await ReadReminderAsync(host, grain));
 
+    }
+
+    [Fact]
+    public async Task LocalStartReplaysThePinnedNamedProfilesAndStepReceipt()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var address = TestRuns.NewAddress();
+        var grain = host.GetConversationGrain(address);
+        var launch = TestLaunches.MixedLaunch();
+        var input = await PrepareTurnAsync(grain, address, launch);
+        var accepted = await StartAsync(grain, input);
+        var stored = await host.EventStore.FindByEventIdAsync(address, input.CommandId, default);
+        var command = JsonSerializer.Deserialize(stored!.AcceptedCommandJson!, Json.ConversationCommand);
+        Assert.True(DurableMissionLaunchComparison.SameLaunch(launch, command!.Launch));
+
+        var runId = accepted.RunId!.Value;
+        var step = await AppendFactAsync(grain, address, runId, 1, StepStarted);
+        Assert.Equal(accepted, await StartAsync(grain, input));
+        Assert.Equal(step, await AppendFactAsync(grain, address, runId, 1, StepStarted));
+        var events = await ReadEventsAsync(grain);
+        Assert.Equal(3, events.Length);
+        Assert.Equal(ConversationRunStatus.Running, events[1].RunStatus);
+        Assert.Equal(ConversationEventKind.ParticipantStarted, events[2].Kind);
+        Assert.Equal(StepKey, events[2].StepLocation?.StepKey);
+        Assert.Equal(step.AcceptedSequence, events[2].Sequence);
+    }
+
+    [Fact]
+    public async Task LocalStartCountsNamedProfilesAgainstTheCommandBudgetBeforeRecordingAnyEvents()
+    {
+        await using var host = await fixture.StartHostAsync();
+        var baseline = TestRuns.NewAddress();
+        var commandId = Guid.NewGuid();
+        var launch = TestLaunches.MixedLaunch();
+        await fixture.StartRunAsync(host, baseline, launch: launch, commandId: commandId);
+        var stored = await host.EventStore.FindByEventIdAsync(baseline, commandId, default);
+        var limit = ConversationJsonLimits.MaxStartCommandJsonBytes;
+        var padding = limit + 1 - Encoding.UTF8.GetByteCount(stored!.AcceptedCommandJson!);
+        var expert = launch.Package!.ResolvedExperts[0].ExpertMarkdown + new string('x', padding);
+        var address = TestRuns.NewAddress();
+        var grain = host.GetConversationGrain(address);
+        var input = await PrepareTurnAsync(grain, address, TestLaunches.MixedLaunch(expertMarkdown: expert));
+
+        var result = await grain.StartLocalMissionTurnAsync(input);
+        Assert.Equal(ConversationCommandOutcome.Invalid, result.Outcome);
+        Assert.Equal($"Start command JSON ({limit + 1} bytes) exceeds the {limit}-byte limit.", result.Reason);
+        Assert.Null(result.Acceptance);
+        Assert.Empty(await ReadEventsAsync(grain));
+        Assert.Null((await host.EventStore.ReadStateAsync(address, default)).State.LocalRun);
+        Assert.Null(await ReadReminderAsync(host, grain));
     }
 
     [Fact]

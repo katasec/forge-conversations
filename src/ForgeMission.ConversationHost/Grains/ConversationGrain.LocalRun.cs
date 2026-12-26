@@ -33,7 +33,7 @@ public sealed partial class ConversationGrain
         if (invalid is { } rejection)
             return rejection;
         if (launch!.Profile != MissionHandsProfile.NoHands ||
-            (package!.ProviderProfileNames.Count > 0 && !DurableMissionPackageAdmission.HasSubscriptionSelection(launch)))
+            (package!.ProviderProfileNames.Count > 0 && !DurableMissionPackageAdmission.HasSubscriptionSelection(package)))
             return CommandOutcome(ConversationCommandOutcome.Invalid,
                 "Local execution requires NoHands and a pinned subscription CLI for reachable LLM steps.");
 

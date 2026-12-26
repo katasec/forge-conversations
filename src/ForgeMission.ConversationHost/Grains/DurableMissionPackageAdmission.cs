@@ -8,8 +8,8 @@ namespace ForgeMission.ConversationHost.Grains;
 /// <summary>Maps the launch package to Core's package validator for Host admission.</summary>
 internal static class DurableMissionPackageAdmission
 {
-    internal static bool HasSubscriptionSelection(DurableMissionLaunch? launch) =>
-        DurableModelSelection.IsClientProvider(launch?.Package?.Selection?.Provider);
+    internal static bool HasSubscriptionSelection(ValidatedDurableMissionPackage package) =>
+        package.SelectedProviders.Values.Any(selection => DurableModelSelection.IsClientProvider(selection.Provider));
 
     public static bool TryValidate(DurableMissionLaunch? launch, out string? reason)
         => TryValidate(launch, out _, out reason);
@@ -27,23 +27,25 @@ internal static class DurableMissionPackageAdmission
         // bounded value rather than imposing a narrower, incompatible 1 KiB admission rule.
         if (launch.Definition.Length > 4 * 1024 || !string.Equals(launch.DefinitionHash, definitionHash, StringComparison.OrdinalIgnoreCase))
         { reason = "A generic durable launch definition is invalid or exceeds its checkpoint budget."; return false; }
-        if (HasSubscriptionSelection(launch))
-        {
-            if (launch.Profile != MissionHandsProfile.NoHands)
-            { reason = "A subscription CLI selection requires the NoHands profile."; return false; }
-        }
-        else if (package.Selection is { } selection && !selection.IsSupported())
-        { reason = "The selected provider and model are not supported for hosted execution."; return false; }
-        if (!DurableMissionPackageValidator.TryValidate(ToCorePackage(package), out validated, out reason))
+        if (!DurableMissionPackageValidator.TryValidate(ToCorePackage(package), out var candidate, out reason))
             return false;
-        if (package.Selection is null && (validated!.ProviderProfileNames.Count > 1 || validated.ProviderProfileNames.Any(
-                name => name is not (DurableMissionPackageValidator.DefaultProviderProfile or "anthropic"))))
-        {
-            validated = null;
-            reason = "Current durable execution requires at most one provider profile: default or anthropic.";
-            return false;
-        }
+        reason = ProviderRejection(launch.Profile, package, candidate!);
+        if (reason is not null) return false;
+        validated = candidate;
         return true;
+    }
+
+    private static string? ProviderRejection(MissionHandsProfile profile, DurableMissionPackage package,
+        ValidatedDurableMissionPackage validated)
+    {
+        if (HasSubscriptionSelection(validated))
+            return profile == MissionHandsProfile.NoHands ? null : "A subscription CLI selection requires the NoHands profile.";
+        if (package.Selection is { } selection)
+            return selection.IsSupported() ? null : "The selected provider and model are not supported for hosted execution.";
+        if (package.FormatVersion == DurableMissionPackageValidator.LegacyFormatVersion &&
+            validated.ProviderProfileNames is not ([] or [DurableMissionPackageValidator.DefaultProviderProfile or "anthropic"]))
+            return "Current durable execution requires at most one provider profile: default or anthropic.";
+        return null;
     }
 
     private static DurableMissionPackageInput ToCorePackage(DurableMissionPackage package) => new(
@@ -53,6 +55,11 @@ internal static class DurableMissionPackageAdmission
         package.Assets?.Select(asset => asset is null ? null! : new DurableMissionAssetInput(asset.Path, asset.ContentType,
             asset.Bytes, asset.Sha256)).ToArray())
     {
-        Selection = package.Selection is { } selection ? new(selection.Provider, selection.Model) : null,
+        Selection = ToCoreSelection(package.Selection),
+        ProviderSelections = package.ProviderSelections?.Select(entry => entry is null ? null! :
+            new DurableProviderSelection(entry.ProfileName, ToCoreSelection(entry.Selection)!)).ToArray(),
     };
+
+    private static DurableModelSelection? ToCoreSelection(MissionModelSelection? selection) =>
+        selection is null ? null : new(selection.Provider, selection.Model);
 }
